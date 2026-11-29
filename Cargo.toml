@@ -1,0 +1,68 @@
+[package]
+name = "vca"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+description = "VCA (Voice Controlled Actions) — lightweight, local-first, native Rust Windows desktop automation agent"
+readme = "README.md"
+
+[dependencies]
+# CLI / diagnostics harness (MIT OR Apache-2.0)
+clap = { version = "4.5", features = ["derive"] }
+
+# Async runtime & hierarchical cancellation (MIT)
+tokio = { version = "1.54", features = ["rt-multi-thread", "sync", "macros", "time", "io-util", "io-std", "fs", "signal"] }
+tokio-util = "0.7"
+
+# Config & typed action serialization (MIT OR Apache-2.0)
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+toml = "1.2"
+
+# Error handling & structured diagnostics (MIT / Apache-2.0)
+anyhow = "1.0"
+thiserror = "2.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+
+# Windows registry discovery (MIT)
+winreg = "0.56"
+
+# Phase 2: Audio capture, lock-free ring buffer, resampling & local ONNX STT/VAD
+cpal = "0.18"
+ringbuf = "0.6"
+rubato = "5.1"
+hound = "3.5"
+ort = { version = "2.0.0-rc.13", default-features = false, features = ["load-dynamic"] }
+transcribe-rs = { version = "0.3.12", features = ["onnx", "vad-silero"] }
+# Explicit user-triggered model & ORT DLL downloader using Windows Schannel (avoids aws-lc-rs/NASM)
+reqwest = { version = "0.13", default-features = false, features = ["native-tls"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+# Direct Win32 & COM bindings — zero C++/CMake/LLVM overhead (MIT OR Apache-2.0)
+windows = { version = "0.62.2", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

@@ -1,0 +1,144 @@
+use serde::Serialize;
+use std::time::{Duration, Instant};
+
+/// Monotonic timestamps recorded across the 10-stage VCA execution pipeline.
+#[derive(Debug, Clone)]
+pub struct StageTimestamps {
+    pub ptt_release_at: Option<Instant>,
+    pub audio_finalized_at: Option<Instant>,
+    pub transcription_done_at: Option<Instant>,
+    pub intent_resolved_at: Instant,
+    pub validation_done_at: Option<Instant>,
+    pub tool_dispatched_at: Option<Instant>,
+    pub native_api_returned_at: Option<Instant>,
+    pub app_ready_at: Option<Instant>,
+    pub completed_at: Option<Instant>,
+}
+
+impl StageTimestamps {
+    /// Creates a new trace anchored at intent resolution (`Stage 4`).
+    pub fn at_intent_resolved() -> Self {
+        Self {
+            ptt_release_at: None,
+            audio_finalized_at: None,
+            transcription_done_at: None,
+            intent_resolved_at: Instant::now(),
+            validation_done_at: None,
+            tool_dispatched_at: None,
+            native_api_returned_at: None,
+            app_ready_at: None,
+            completed_at: None,
+        }
+    }
+
+    /// Computes clean millisecond breakdowns separating dispatch from app readiness.
+    pub fn breakdown(&self) -> ActionLatencyBreakdown {
+        let end = self.completed_at.unwrap_or(self.intent_resolved_at);
+        ActionLatencyBreakdown {
+            intent_to_validation_ms: delta_ms(self.intent_resolved_at, self.validation_done_at),
+            validation_to_dispatch_ms: self
+                .validation_done_at
+                .and_then(|v| delta_ms(v, self.tool_dispatched_at)),
+            dispatch_to_native_api_ms: self
+                .tool_dispatched_at
+                .and_then(|d| delta_ms(d, self.native_api_returned_at)),
+            intent_to_native_dispatch_ms: delta_ms(
+                self.intent_resolved_at,
+                self.native_api_returned_at.or(self.tool_dispatched_at),
+            ),
+            app_readiness_ms: self
+                .native_api_returned_at
+                .or(self.tool_dispatched_at)
+                .and_then(|s| delta_ms(s, self.app_ready_at)),
+            end_to_end_ms: duration_to_ms(end.saturating_duration_since(self.intent_resolved_at)),
+        }
+    }
+}
+
+fn delta_ms(start: Instant, end: Option<Instant>) -> Option<f64> {
+    end.map(|e| duration_to_ms(e.saturating_duration_since(start)))
+}
+
+fn duration_to_ms(d: Duration) -> f64 {
+    d.as_secs_f64() * 1000.0
+}
+
+/// Serializable per-action latency breakdown in milliseconds.
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct ActionLatencyBreakdown {
+    pub intent_to_validation_ms: Option<f64>,
+    pub validation_to_dispatch_ms: Option<f64>,
+    pub dispatch_to_native_api_ms: Option<f64>,
+    /// Key 200-300 ms SLA metric: resolved intent through native OS dispatch call.
+    pub intent_to_native_dispatch_ms: Option<f64>,
+    pub app_readiness_ms: Option<f64>,
+    pub end_to_end_ms: f64,
+}
+
+/// Summary distribution metrics (in milliseconds) for benchmark reporting.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct LatencyStats {
+    pub count: usize,
+    pub min_ms: f64,
+    pub p50_ms: f64,
+    pub p95_ms: f64,
+    pub max_ms: f64,
+    pub mean_ms: f64,
+}
+
+/// Computes `min`, `p50`, `p95`, `max`, and `mean` from raw millisecond samples.
+pub fn compute_stats_ms(samples: &[f64]) -> Option<LatencyStats> {
+    if samples.is_empty() {
+        return None;
+    }
+    let mut sorted = samples.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let count = sorted.len();
+    let sum: f64 = sorted.iter().sum();
+
+    Some(LatencyStats {
+        count,
+        min_ms: sorted[0],
+        p50_ms: percentile(&sorted, 0.50),
+        p95_ms: percentile(&sorted, 0.95),
+        max_ms: sorted[count - 1],
+        mean_ms: sum / (count as f64),
+    })
+}
+
+fn percentile(sorted: &[f64], q: f64) -> f64 {
+    let idx = ((sorted.len() - 1) as f64 * q).ceil() as usize;
+    sorted[idx.min(sorted.len() - 1)]
+}
+
+/// Snapshot of VCA's own process memory usage.
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct ProcessMemoryMetrics {
+    pub working_set_mb: f64,
+    pub private_bytes_mb: f64,
+}
+
+/// Queries current process memory via Win32 `GetProcessMemoryInfo`.
+#[cfg(target_os = "windows")]
+pub fn sample_process_memory() -> ProcessMemoryMetrics {
+    use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
+    use windows::Win32::System::Threading::GetCurrentProcess;
+
+    let mut counters = PROCESS_MEMORY_COUNTERS_EX::default();
+    let cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+    let ok = unsafe { GetProcessMemoryInfo(GetCurrentProcess(), (&raw mut counters).cast(), cb) };
+    if ok.is_ok() {
+        const MB: f64 = 1024.0 * 1024.0;
+        ProcessMemoryMetrics {
+            working_set_mb: (counters.WorkingSetSize as f64) / MB,
+            private_bytes_mb: (counters.PrivateUsage as f64) / MB,
+        }
+    } else {
+        ProcessMemoryMetrics::default()
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn sample_process_memory() -> ProcessMemoryMetrics {
+    ProcessMemoryMetrics::default()
+}

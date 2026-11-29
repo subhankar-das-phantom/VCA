@@ -1,0 +1,64 @@
+# Copy this file to `config/applications.toml` to customize registered apps and project folders.
+# VCA also auto-discovers installed Windows apps from App Paths, Start Menu shortcuts,
+# WindowsApps aliases, and PATH — no machine-specific paths need to be hardcoded in source.
+
+[applications.chrome]
+display_name = "Google Chrome"
+aliases = ["chrome", "google chrome", "browser"]
+# executable = "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"
+process_names = ["chrome.exe"]
+window_title_contains = ["Google Chrome"]
+
+[applications.edge]
+display_name = "Microsoft Edge"
+aliases = ["edge", "microsoft edge", "msedge"]
+process_names = ["msedge.exe"]
+window_title_contains = ["Edge"]
+
+[applications.firefox]
+display_name = "Mozilla Firefox"
+aliases = ["firefox", "mozilla firefox"]
+process_names = ["firefox.exe"]
+window_title_contains = ["Mozilla Firefox"]
+
+[applications.vscode]
+display_name = "Visual Studio Code"
+aliases = ["vs code", "vscode", "visual studio code", "code"]
+process_names = ["Code.exe"]
+window_title_contains = ["Visual Studio Code"]
+
+[applications.antigravity]
+display_name = "Antigravity IDE"
+aliases = ["antigravity", "antigravity ide"]
+process_names = ["Antigravity IDE.exe", "Antigravity.exe"]
+window_title_contains = ["Antigravity"]
+
+[applications.terminal]
+display_name = "Windows Terminal"
+aliases = ["terminal", "windows terminal", "wt"]
+process_names = ["WindowsTerminal.exe"]
+window_title_contains = ["Windows PowerShell", "Command Prompt", "Terminal"]
+
+[applications.explorer]
+display_name = "File Explorer"
+aliases = ["explorer", "file explorer", "files"]
+executable = "explorer.exe"
+process_names = ["explorer.exe"]
+
+[applications.notepad]
+display_name = "Notepad"
+aliases = ["notepad"]
+executable = "notepad.exe"
+process_names = ["notepad.exe"]
+window_title_contains = ["Notepad"]
+
+# Example user project folder registrations (update paths to match your machine):
+# [folders.bharat_billing]
+# display_name = "Bharat Billing"
+# aliases = ["bharat billing", "bharat billing project", "billing project"]
+# path = "D:\\Projects\\BharatBilling"
+#
+# [folders.vca]
+# display_name = "VCA"
+# aliases = ["vca", "vca project", "voice controlled actions"]
+# path = "D:\\SIDE PROJECTS\\VCA"

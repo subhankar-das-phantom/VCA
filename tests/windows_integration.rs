@@ -1,0 +1,285 @@
+//! Opt-in live Windows 11 integration tests.
+//! Run explicitly with: `cargo test --test windows_integration -- --ignored --nocapture`
+
+#[cfg(target_os = "windows")]
+mod win_tests {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use vca::automation::NativePlatform;
+    use vca::automation::application::ApplicationRegistry;
+    use vca::automation::platform::PlatformAutomation;
+    use vca::automation::windows::discovery::discover_applications;
+    use vca::config::{ApplicationsConfig, FolderConfigEntry, VcaConfig, built_in_app_defaults};
+    use vca::diagnostics::compute_stats_ms;
+    use vca::execution::action::ExecutionLifecycle;
+    use vca::planner::VcaSession;
+
+    #[test]
+    #[ignore = "Requires live Windows desktop environment"]
+    fn discovers_installed_windows_apps_without_hardcoded_paths() {
+        let apps = built_in_app_defaults();
+        let discovered = discover_applications(&apps);
+
+        println!("Discovered {} applications:", discovered.len());
+        for (id, (path, src)) in &discovered {
+            println!("  {id}: {} [{src}]", path.display());
+            assert!(
+                path.exists(),
+                "discovered path does not exist: {}",
+                path.display()
+            );
+        }
+
+        // At minimum Edge or Chrome should be resolvable on standard Windows 11.
+        assert!(discovered.contains_key("edge") || discovered.contains_key("chrome"));
+    }
+
+    #[tokio::test]
+    #[ignore = "Opens real Notepad & temporary folder on live Windows desktop"]
+    async fn live_launch_wait_focus_type_and_close_notepad_and_open_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = ApplicationsConfig {
+            applications: built_in_app_defaults(),
+            folders: BTreeMap::new(),
+        };
+        cfg.folders.insert(
+            "temp_project".to_string(),
+            FolderConfigEntry {
+                display_name: "Temp Project".to_string(),
+                aliases: vec!["temp project".to_string()],
+                path: tmp.path().to_path_buf(),
+            },
+        );
+        let discovered = discover_applications(&cfg.applications);
+        let registry = ApplicationRegistry::from_config(&cfg, &discovered);
+
+        let platform = Arc::new(NativePlatform::new());
+        let mut session = VcaSession::new(platform.clone(), VcaConfig::default(), registry);
+
+        // 1. Launch Notepad & measure real ShellExecuteExW dispatch latency
+        let launch_rep = session.handle_utterance("Open Notepad").await.unwrap();
+        assert!(launch_rep.outcomes[0].is_completed());
+        let dispatch = launch_rep.outcomes[0]
+            .latencies
+            .intent_to_native_dispatch_ms
+            .unwrap();
+        println!("Notepad native ShellExecuteExW dispatch latency: {dispatch:.3} ms");
+
+        // 2. Wait until Notepad window is ready
+        let wait_rep = session
+            .handle_utterance("Wait until Notepad is ready")
+            .await
+            .unwrap();
+        assert!(wait_rep.outcomes[0].is_completed());
+
+        // 3. Verify EnumWindows sees at least one visible window while Notepad is running
+        let mut enum_times = Vec::new();
+        for _ in 0..10 {
+            let t0 = std::time::Instant::now();
+            let wins = platform.enumerate_windows().unwrap();
+            assert!(!wins.is_empty());
+            enum_times.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        let stats = compute_stats_ms(&enum_times).unwrap();
+        println!("Live EnumWindows stats: {stats:?}");
+
+        // 4. Attempt verified FocusWindow; in inactive headless Win32 desktops Windows rejects SetForegroundWindow,
+        // and VCA must refuse to type blindly when focus verification fails.
+        let focus_rep = session.handle_utterance("Focus Notepad").await.unwrap();
+        if focus_rep.outcomes[0].is_completed() {
+            session.handle_utterance("Type the prompt").await.unwrap();
+            let type_rep = session
+                .handle_utterance("VCA Windows integration test text")
+                .await
+                .unwrap();
+            assert!(type_rep.outcomes[0].is_completed());
+            session.handle_utterance("Finish dictation").await.unwrap();
+            session.handle_utterance("Press Ctrl+A").await.unwrap();
+            session.handle_utterance("Press Backspace").await.unwrap();
+        } else {
+            assert!(
+                matches!(
+                    &focus_rep.outcomes[0].record.lifecycle,
+                    ExecutionLifecycle::Failed { error }
+                        if error.contains("failed to acquire verified foreground focus")
+                ),
+                "unexpected focus error: {:?}",
+                focus_rep.outcomes[0].record.lifecycle
+            );
+            println!(
+                "Verified focus guard triggered cleanly in non-active desktop: {}",
+                focus_rep.outcomes[0].message
+            );
+            // Confirm TypeText also refuses to send keystrokes when foreground verification fails.
+            session.handle_utterance("Type the prompt").await.unwrap();
+            let blocked_type = session.handle_utterance("must not type").await.unwrap();
+            assert!(matches!(
+                blocked_type.outcomes[0].record.lifecycle,
+                ExecutionLifecycle::Failed { .. }
+            ));
+            session.handle_utterance("Finish dictation").await.unwrap();
+        }
+
+        // 5. Close Notepad cleanly
+        let close_rep = session.handle_utterance("Close Notepad").await.unwrap();
+        assert!(close_rep.outcomes[0].is_completed());
+    }
+
+    #[test]
+    #[ignore = "Installs and cleanly tears down WH_KEYBOARD_LL hook thread on live Windows"]
+    fn wh_keyboard_ll_hook_lifecycle_installs_and_unhooks_cleanly() {
+        use vca::automation::windows::hotkey::WindowsHotkeyListener;
+        use vca::config::HotkeyConfig;
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let listener = WindowsHotkeyListener::start(&HotkeyConfig::default(), tx).unwrap();
+        listener.set_dictation_active(true);
+        listener.set_dictation_active(false);
+        drop(listener);
+    }
+
+    #[test]
+    fn cpal_device_enumeration_and_missing_device_error_handling() {
+        use vca::audio::AudioError;
+        use vca::audio::capture::{AudioCaptureBackend, CpalAudioCapture};
+        use vca::config::AudioConfig;
+
+        let cap = CpalAudioCapture::new();
+        let devices = cap.list_input_devices().unwrap();
+        println!("CPAL input devices detected: {}", devices.len());
+        for d in &devices {
+            println!(
+                "  {} ({} Hz, {} ch, default={})",
+                d.name, d.default_sample_rate, d.default_channels, d.is_default
+            );
+        }
+
+        let cfg = AudioConfig {
+            preferred_device: Some("__VCA_NONEXISTENT_MICROPHONE__".to_string()),
+            ..Default::default()
+        };
+        let err = cap.start_capture(&cfg);
+        assert!(matches!(err, Err(AudioError::DeviceNotFound(_))));
+    }
+
+    #[test]
+    #[ignore = "Requires a connected physical microphone on Windows 11"]
+    fn live_real_microphone_capture_and_disconnect_recovery() {
+        use vca::audio::capture::{AudioCaptureBackend, CpalAudioCapture};
+        use vca::config::AudioConfig;
+
+        let cap = CpalAudioCapture::new();
+        let devices = cap.list_input_devices().unwrap();
+        assert!(
+            !devices.is_empty(),
+            "no physical microphone connected for live capture test"
+        );
+        let handle = cap.start_capture(&AudioConfig::default()).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        assert!(handle.is_healthy());
+        let captured = handle.stop_and_drain().unwrap();
+        assert!(!captured.samples_interleaved.is_empty());
+    }
+
+    #[tokio::test]
+    #[ignore = "Requires connected microphone, physical PTT keypress, and downloaded ONNX models"]
+    async fn live_physical_ptt_to_transcript_workflow() {
+        use std::sync::Arc;
+        use vca::audio::capture::CpalAudioCapture;
+        use vca::automation::windows::hotkey::{HotkeySignal, WindowsHotkeyListener};
+        use vca::planner::{VoiceCycleResult, VoicePipelineCoordinator};
+        use vca::speech::{SpeechPipelineWorker, inspect_models};
+
+        let cfg = VcaConfig::default();
+        assert!(
+            inspect_models(&cfg.speech).all_ready(),
+            "run `cargo run -- models download` first"
+        );
+        let worker = SpeechPipelineWorker::spawn_default(cfg.audio.clone(), cfg.speech.clone());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let _listener = WindowsHotkeyListener::start(&cfg.hotkeys, tx).unwrap();
+        let session = VcaSession::new(
+            Arc::new(NativePlatform::new()),
+            cfg.clone(),
+            ApplicationRegistry::default(),
+        );
+        let mut coord =
+            VoicePipelineCoordinator::new(session, Arc::new(CpalAudioCapture::new()), worker);
+
+        println!(
+            "Hold and release {} within 10s...",
+            cfg.hotkeys.push_to_talk
+        );
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut got_transcript = false;
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Some(sig)) =
+                tokio::time::timeout(std::time::Duration::from_millis(200), rx.recv()).await
+            {
+                match sig {
+                    HotkeySignal::PushToTalkPressed => {
+                        coord.on_ptt_pressed();
+                    }
+                    HotkeySignal::PushToTalkReleased => {
+                        let res = coord.on_ptt_released().await;
+                        println!("PTT cycle result: {res:?}");
+                        got_transcript = matches!(
+                            res,
+                            VoiceCycleResult::Executed { .. }
+                                | VoiceCycleResult::UnresolvedTranscript { .. }
+                        );
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(got_transcript, "did not observe physical PTT press+release");
+    }
+
+    #[tokio::test]
+    #[ignore = "Requires downloaded Silero VAD v4 & Moonshine Tiny INT8 models"]
+    async fn live_moonshine_tiny_and_silero_vad_transcribe_local_speech_wav() {
+        use vca::audio::resampler::AudioFormatSpec;
+        use vca::speech::{SpeechJobOutcome, SpeechPipelineWorker, inspect_models};
+
+        let cfg = VcaConfig::default();
+        assert!(inspect_models(&cfg.speech).all_ready());
+        let wav = std::path::Path::new("target/test_open_chrome.wav");
+        assert!(wav.exists(), "generate fixture WAV first");
+
+        let mut reader = hound::WavReader::open(wav).unwrap();
+        let spec = reader.spec();
+        let samples: Vec<f32> = reader
+            .samples::<i16>()
+            .map(|s| f32::from(s.unwrap()) / 32768.0)
+            .collect();
+
+        let worker = SpeechPipelineWorker::spawn_default(cfg.audio.clone(), cfg.speech.clone());
+        assert!(worker.init_stats().models_loaded);
+        let session = VcaSession::new(
+            Arc::new(NativePlatform::new()),
+            cfg,
+            ApplicationRegistry::default(),
+        );
+        let tok = session.cancellation.begin_task(None);
+        let out = worker
+            .process_audio(
+                samples,
+                AudioFormatSpec {
+                    sample_rate: spec.sample_rate,
+                    channels: spec.channels,
+                },
+                tok,
+            )
+            .await
+            .unwrap();
+        match out {
+            SpeechJobOutcome::Transcript { outcome, .. } => {
+                println!("Moonshine Tiny INT8 transcript: \"{}\"", outcome.text);
+                assert!(!outcome.text.is_empty());
+            }
+            other => panic!("expected transcript, got {other:?}"),
+        }
+    }
+}

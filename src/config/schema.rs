@@ -1,0 +1,330 @@
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+/// Root configuration loaded from `config/default.toml` (or user override).
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct VcaConfig {
+    pub general: GeneralConfig,
+    pub hotkeys: HotkeyConfig,
+    pub dictation: DictationConfig,
+    pub safety: SafetyConfig,
+    pub diagnostics: DiagnosticsConfig,
+    pub audio: AudioConfig,
+    pub speech: SpeechConfig,
+}
+
+/// Microphone capture and buffering settings.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AudioConfig {
+    pub preferred_device: Option<String>,
+    pub target_sample_rate: u32,
+    pub ring_buffer_capacity_ms: u32,
+    pub max_recording_secs: u32,
+    pub min_speech_ms: u32,
+}
+
+impl Default for AudioConfig {
+    fn default() -> Self {
+        Self {
+            preferred_device: None,
+            target_sample_rate: 16_000,
+            ring_buffer_capacity_ms: 4000,
+            max_recording_secs: 45,
+            min_speech_ms: 120,
+        }
+    }
+}
+
+/// Local VAD and Moonshine ONNX speech-to-text configuration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SpeechConfig {
+    pub enabled: bool,
+    pub models_dir: PathBuf,
+    pub moonshine_variant: String,
+    pub quantization: String,
+    pub vad_threshold: f32,
+    pub vad_pre_pad_ms: u32,
+    pub vad_post_pad_ms: u32,
+    pub vad_onset_frames: usize,
+    pub vad_hangover_frames: usize,
+    pub ort_intra_threads: usize,
+    pub preload_on_startup: bool,
+    pub language: String,
+}
+
+impl Default for SpeechConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            models_dir: PathBuf::from("models"),
+            moonshine_variant: "tiny".to_string(),
+            quantization: "int8".to_string(),
+            vad_threshold: 0.3,
+            vad_pre_pad_ms: 300,
+            vad_post_pad_ms: 300,
+            vad_onset_frames: 2,
+            vad_hangover_frames: 10,
+            ort_intra_threads: 4,
+            preload_on_startup: true,
+            language: "en".to_string(),
+        }
+    }
+}
+
+/// Dictation isolation and exit behavior configuration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DictationConfig {
+    pub allow_spoken_exit: bool,
+    pub spoken_exit_phrases: Vec<String>,
+}
+
+impl Default for DictationConfig {
+    fn default() -> Self {
+        Self {
+            allow_spoken_exit: true,
+            spoken_exit_phrases: vec![
+                "finish dictation".to_string(),
+                "stop dictation".to_string(),
+                "end dictation".to_string(),
+                "done dictating".to_string(),
+                "exit dictation".to_string(),
+            ],
+        }
+    }
+}
+
+/// General runtime and automation defaults.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GeneralConfig {
+    pub app_name: String,
+    pub default_browser: String,
+    pub window_wait_timeout_ms: u64,
+    pub poll_interval_ms: u64,
+    pub verify_foreground_before_typing: bool,
+    pub restore_clipboard_after_paste: bool,
+}
+
+impl Default for GeneralConfig {
+    fn default() -> Self {
+        Self {
+            app_name: "VCA".to_string(),
+            default_browser: "chrome".to_string(),
+            window_wait_timeout_ms: 5000,
+            poll_interval_ms: 25,
+            verify_foreground_before_typing: true,
+            restore_clipboard_after_paste: true,
+        }
+    }
+}
+
+/// Configurable global keyboard shortcuts.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HotkeyConfig {
+    pub push_to_talk: String,
+    pub cancel: String,
+    pub finish_dictation: String,
+}
+
+impl Default for HotkeyConfig {
+    fn default() -> Self {
+        Self {
+            push_to_talk: "Ctrl+Space".to_string(),
+            cancel: "Ctrl+Shift+Escape".to_string(),
+            finish_dictation: "Escape".to_string(),
+        }
+    }
+}
+
+/// Authoritative safety configuration enforced by the Rust safety layer.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SafetyConfig {
+    pub require_confirm_for_close: bool,
+    pub require_confirm_for_submit: bool,
+    pub allow_unregistered_folder_paths: bool,
+}
+
+impl Default for SafetyConfig {
+    fn default() -> Self {
+        Self {
+            require_confirm_for_close: false,
+            require_confirm_for_submit: false,
+            allow_unregistered_folder_paths: true,
+        }
+    }
+}
+
+/// Diagnostics and telemetry settings (strictly local).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DiagnosticsConfig {
+    pub log_level: String,
+    pub record_stage_timings: bool,
+}
+
+impl Default for DiagnosticsConfig {
+    fn default() -> Self {
+        Self {
+            log_level: "info".to_string(),
+            record_stage_timings: true,
+        }
+    }
+}
+
+/// Application and project folder registrations loaded from TOML.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ApplicationsConfig {
+    pub applications: BTreeMap<String, AppConfigEntry>,
+    pub folders: BTreeMap<String, FolderConfigEntry>,
+}
+
+/// User-configurable or built-in application metadata (paths discovered dynamically when omitted).
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct AppConfigEntry {
+    pub display_name: String,
+    pub aliases: Vec<String>,
+    pub executable: Option<PathBuf>,
+    pub process_names: Vec<String>,
+    pub window_title_contains: Vec<String>,
+    pub default_args: Vec<String>,
+}
+
+/// Registered local project or workspace folder.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct FolderConfigEntry {
+    pub display_name: String,
+    pub aliases: Vec<String>,
+    pub path: PathBuf,
+}
+
+/// Built-in cross-machine metadata for standard applications (zero hardcoded machine-specific paths).
+pub fn built_in_app_defaults() -> BTreeMap<String, AppConfigEntry> {
+    let mut map = BTreeMap::new();
+    map.insert(
+        "chrome".to_string(),
+        AppConfigEntry {
+            display_name: "Google Chrome".to_string(),
+            aliases: vec![
+                "chrome".to_string(),
+                "google chrome".to_string(),
+                "browser".to_string(),
+            ],
+            executable: None,
+            process_names: vec!["chrome.exe".to_string()],
+            window_title_contains: vec!["Google Chrome".to_string()],
+            default_args: Vec::new(),
+        },
+    );
+    map.insert(
+        "edge".to_string(),
+        AppConfigEntry {
+            display_name: "Microsoft Edge".to_string(),
+            aliases: vec![
+                "edge".to_string(),
+                "microsoft edge".to_string(),
+                "msedge".to_string(),
+            ],
+            executable: None,
+            process_names: vec!["msedge.exe".to_string()],
+            window_title_contains: vec!["Edge".to_string()],
+            default_args: Vec::new(),
+        },
+    );
+    map.insert(
+        "firefox".to_string(),
+        AppConfigEntry {
+            display_name: "Mozilla Firefox".to_string(),
+            aliases: vec!["firefox".to_string(), "mozilla firefox".to_string()],
+            executable: None,
+            process_names: vec!["firefox.exe".to_string()],
+            window_title_contains: vec!["Mozilla Firefox".to_string()],
+            default_args: Vec::new(),
+        },
+    );
+    map.insert(
+        "vscode".to_string(),
+        AppConfigEntry {
+            display_name: "Visual Studio Code".to_string(),
+            aliases: vec![
+                "vscode".to_string(),
+                "vs code".to_string(),
+                "visual studio code".to_string(),
+                "code".to_string(),
+            ],
+            executable: None,
+            process_names: vec!["Code.exe".to_string()],
+            window_title_contains: vec!["Visual Studio Code".to_string()],
+            default_args: Vec::new(),
+        },
+    );
+    map.insert(
+        "antigravity".to_string(),
+        AppConfigEntry {
+            display_name: "Antigravity IDE".to_string(),
+            aliases: vec!["antigravity".to_string(), "antigravity ide".to_string()],
+            executable: None,
+            process_names: vec![
+                "Antigravity IDE.exe".to_string(),
+                "Antigravity.exe".to_string(),
+            ],
+            window_title_contains: vec!["Antigravity".to_string()],
+            default_args: Vec::new(),
+        },
+    );
+    map.insert(
+        "terminal".to_string(),
+        AppConfigEntry {
+            display_name: "Windows Terminal".to_string(),
+            aliases: vec![
+                "terminal".to_string(),
+                "windows terminal".to_string(),
+                "wt".to_string(),
+            ],
+            executable: None,
+            process_names: vec!["WindowsTerminal.exe".to_string()],
+            window_title_contains: vec![
+                "Terminal".to_string(),
+                "Windows PowerShell".to_string(),
+                "Command Prompt".to_string(),
+            ],
+            default_args: Vec::new(),
+        },
+    );
+    map.insert(
+        "explorer".to_string(),
+        AppConfigEntry {
+            display_name: "File Explorer".to_string(),
+            aliases: vec![
+                "explorer".to_string(),
+                "file explorer".to_string(),
+                "files".to_string(),
+            ],
+            executable: Some(PathBuf::from("explorer.exe")),
+            process_names: vec!["explorer.exe".to_string()],
+            window_title_contains: vec!["File Explorer".to_string()],
+            default_args: Vec::new(),
+        },
+    );
+    map.insert(
+        "notepad".to_string(),
+        AppConfigEntry {
+            display_name: "Notepad".to_string(),
+            aliases: vec!["notepad".to_string()],
+            executable: Some(PathBuf::from("notepad.exe")),
+            process_names: vec!["notepad.exe".to_string()],
+            window_title_contains: vec!["Notepad".to_string()],
+            default_args: Vec::new(),
+        },
+    );
+    map
+}

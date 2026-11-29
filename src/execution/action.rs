@@ -1,0 +1,264 @@
+use crate::diagnostics::StageTimestamps;
+use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::path::PathBuf;
+
+/// Monotonic identifier for a single atomic action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ActionId(pub u64);
+
+/// Monotonic identifier for a planned multi-step or single-step task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct TaskId(pub u64);
+
+/// Explicit action lifecycle states required by the execution engine.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ExecutionLifecycle {
+    Created,
+    Planned,
+    Validated,
+    Dispatched,
+    Executing,
+    Verifying,
+    Completed,
+    Cancelled { reason: String },
+    Failed { error: String },
+}
+
+/// Post-execution verification state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VerificationStatus {
+    Pending,
+    Verified { detail: String },
+    DispatchedOnly { detail: String },
+    Skipped { reason: String },
+    Failed { reason: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ScrollDirection {
+    Up,
+    Down,
+    Left,
+    Right,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Modifier {
+    Ctrl,
+    Alt,
+    Shift,
+    Win,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum KeyCode {
+    Char(char),
+    Enter,
+    Escape,
+    Tab,
+    Space,
+    Backspace,
+    Delete,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+    Up,
+    Down,
+    Left,
+    Right,
+    F(u8),
+}
+
+/// Normalized keyboard shortcut representation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyChord {
+    pub modifiers: Vec<Modifier>,
+    pub key: KeyCode,
+}
+
+impl KeyChord {
+    /// Parses human-readable shortcut strings such as `"Ctrl+L"`, `"Ctrl+Shift+V"`, or `"Enter"`.
+    pub fn parse(spec: &str) -> Result<Self, String> {
+        let mut modifiers = Vec::new();
+        let mut key: Option<KeyCode> = None;
+
+        for raw_part in spec.split('+').map(str::trim).filter(|s| !s.is_empty()) {
+            let lower = raw_part.to_ascii_lowercase();
+            match lower.as_str() {
+                "ctrl" | "control" => modifiers.push(Modifier::Ctrl),
+                "alt" | "menu" => modifiers.push(Modifier::Alt),
+                "shift" => modifiers.push(Modifier::Shift),
+                "win" | "super" | "meta" => modifiers.push(Modifier::Win),
+                _ => {
+                    if key.is_some() {
+                        return Err(format!("multiple primary keys in chord '{spec}'"));
+                    }
+                    key = Some(parse_key_code(&lower)?);
+                }
+            }
+        }
+
+        let key = key.ok_or_else(|| format!("missing primary key in chord '{spec}'"))?;
+        Ok(Self { modifiers, key })
+    }
+}
+
+impl fmt::Display for KeyChord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for m in &self.modifiers {
+            write!(f, "{m:?}+")?;
+        }
+        write!(f, "{:?}", self.key)
+    }
+}
+
+fn parse_key_code(lower: &str) -> Result<KeyCode, String> {
+    let code = match lower {
+        "enter" | "return" => KeyCode::Enter,
+        "esc" | "escape" => KeyCode::Escape,
+        "tab" => KeyCode::Tab,
+        "space" | "spacebar" => KeyCode::Space,
+        "backspace" | "bs" => KeyCode::Backspace,
+        "del" | "delete" => KeyCode::Delete,
+        "home" => KeyCode::Home,
+        "end" => KeyCode::End,
+        "pageup" | "pgup" => KeyCode::PageUp,
+        "pagedown" | "pgdn" => KeyCode::PageDown,
+        "up" => KeyCode::Up,
+        "down" => KeyCode::Down,
+        "left" => KeyCode::Left,
+        "right" => KeyCode::Right,
+        s if s.starts_with('f') && s.len() <= 3 => {
+            let num: u8 = s[1..]
+                .parse()
+                .map_err(|_| format!("invalid function key '{lower}'"))?;
+            if (1..=24).contains(&num) {
+                KeyCode::F(num)
+            } else {
+                return Err(format!("function key out of range: '{lower}'"));
+            }
+        }
+        s if s.chars().count() == 1 => {
+            let ch = s.chars().next().expect("checked len == 1");
+            KeyCode::Char(ch.to_ascii_uppercase())
+        }
+        _ => return Err(format!("unsupported key code '{lower}'")),
+    };
+    Ok(code)
+}
+
+/// Typed, strongly validated action primitives handled by the execution engine.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ActionKind {
+    OpenApplication {
+        app_id: String,
+        args: Vec<String>,
+    },
+    CloseApplication {
+        app_id: String,
+    },
+    FocusApplication {
+        app_id: String,
+    },
+    OpenFolder {
+        target: String,
+    },
+    OpenFile {
+        path: PathBuf,
+    },
+    SearchWeb {
+        query: String,
+        browser_id: String,
+    },
+    NavigateBrowser {
+        url: String,
+        browser_id: String,
+    },
+    ClickElement {
+        target: String,
+    },
+    TypeText {
+        text: String,
+        expected_app_id: Option<String>,
+    },
+    PressKey {
+        chord: KeyChord,
+        expected_app_id: Option<String>,
+    },
+    Scroll {
+        direction: ScrollDirection,
+        amount: i32,
+    },
+    WaitForWindow {
+        app_id: String,
+        timeout_ms: u64,
+    },
+    WaitForElement {
+        selector: String,
+        timeout_ms: u64,
+    },
+    ReadPage {
+        max_chars: usize,
+    },
+    SubmitPrompt {
+        expected_app_id: Option<String>,
+    },
+    EnterDictation {
+        target_app_id: Option<String>,
+    },
+    ExitDictation,
+    CancelTask {
+        reason: String,
+    },
+    // Guarded high-risk primitives so parser + SafetyPolicy can detect and block/confirm cleanly:
+    DeletePath {
+        target: String,
+    },
+    OverwriteFile {
+        path: PathBuf,
+    },
+    RunShellCommand {
+        command: String,
+    },
+    ModifySecuritySetting {
+        setting: String,
+    },
+    ExternalPurchaseOrSend {
+        description: String,
+    },
+}
+
+/// Full execution record for one action, including lifecycle trace and latency timings.
+#[derive(Debug, Clone)]
+pub struct ActionRecord {
+    pub id: ActionId,
+    pub task_id: TaskId,
+    pub generation: u64,
+    pub kind: ActionKind,
+    pub lifecycle: ExecutionLifecycle,
+    pub lifecycle_history: Vec<ExecutionLifecycle>,
+    pub timestamps: StageTimestamps,
+    pub verification: VerificationStatus,
+}
+
+impl ActionRecord {
+    pub fn new(id: ActionId, task_id: TaskId, generation: u64, kind: ActionKind) -> Self {
+        Self {
+            id,
+            task_id,
+            generation,
+            kind,
+            lifecycle: ExecutionLifecycle::Created,
+            lifecycle_history: vec![ExecutionLifecycle::Created],
+            timestamps: StageTimestamps::at_intent_resolved(),
+            verification: VerificationStatus::Pending,
+        }
+    }
+
+    pub fn transition(&mut self, next: ExecutionLifecycle) {
+        self.lifecycle = next.clone();
+        self.lifecycle_history.push(next);
+    }
+}

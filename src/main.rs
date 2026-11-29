@@ -1,0 +1,855 @@
+use anyhow::Result;
+use clap::{Parser, Subcommand};
+use std::io::{self, BufRead, Write};
+use std::path::PathBuf;
+use std::sync::Arc;
+use vca::automation::application::ApplicationRegistry;
+use vca::automation::platform::PlatformAutomation;
+use vca::config::{load_applications_config, load_vca_config};
+use vca::diagnostics::{compute_stats_ms, init_tracing, sample_process_memory};
+use vca::execution::action::{ActionKind, TaskId};
+use vca::planner::VcaSession;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "vca",
+    version,
+    about = "VCA — Native Rust Voice Controlled Actions"
+)]
+struct Cli {
+    #[arg(long)]
+    config: Option<PathBuf>,
+
+    #[arg(long)]
+    apps_config: Option<PathBuf>,
+
+    #[arg(long, global = true)]
+    json: bool,
+
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Debug, Subcommand)]
+enum Commands {
+    /// Report compile-time platform backend capabilities.
+    Capabilities,
+    /// Discover and list registered applications and project folders.
+    ListApps,
+    /// Enumerate currently visible top-level OS windows.
+    ListWindows,
+    /// Execute a single typed/spoken command through the deterministic engine.
+    Run {
+        /// Command utterance, e.g. "Open Chrome"
+        utterance: String,
+    },
+    /// Run an interactive command session supporting corrections, dictation mode, and cancellation.
+    Interactive,
+    /// Listen briefly for global push-to-talk / cancel hotkeys to verify Windows WH_KEYBOARD_LL hooks.
+    HotkeyTest {
+        #[arg(long, default_value_t = 15)]
+        seconds: u64,
+    },
+    /// Benchmark deterministic intent resolution, safety validation, and native Win32 dispatch latency.
+    Bench {
+        #[arg(long, default_value_t = 25)]
+        iterations: usize,
+        #[arg(long, alias = "include-live-launch")]
+        live: bool,
+    },
+    /// List available CPAL/WASAPI audio input devices and default stream formats.
+    AudioDevices,
+    /// Inspect or explicitly download optional Silero VAD v4 and Moonshine Tiny INT8 ONNX models.
+    Models {
+        #[command(subcommand)]
+        action: ModelCommands,
+    },
+    /// Transcribe a local WAV file through the VAD + Moonshine pipeline (optionally execute).
+    TranscribeWav {
+        path: PathBuf,
+        #[arg(long)]
+        execute: bool,
+    },
+    /// Benchmark resampling, ring buffer, Silero VAD v4, and Moonshine Tiny INT8 latency/memory.
+    SpeechBench {
+        #[arg(long)]
+        short_wav: Option<PathBuf>,
+        #[arg(long)]
+        medium_wav: Option<PathBuf>,
+        #[arg(long)]
+        long_wav: Option<PathBuf>,
+        #[arg(long, default_value_t = 5)]
+        iterations: usize,
+    },
+    /// Start the live global push-to-talk voice agent loop.
+    Listen,
+}
+
+#[derive(Debug, Subcommand)]
+enum ModelCommands {
+    /// Show presence and sizes of local optional model weights.
+    Status,
+    /// Explicitly download Silero VAD v4 (MIT) and Moonshine Tiny INT8 ONNX (MIT).
+    Download,
+}
+
+#[tokio::main(worker_threads = 4)]
+async fn main() -> Result<()> {
+    let cli = Cli::parse();
+    let config = load_vca_config(cli.config.as_deref())?;
+    init_tracing(&config.diagnostics.log_level);
+
+    let apps_cfg = load_applications_config(cli.apps_config.as_deref())?;
+    let discovered = discover_os_apps(&apps_cfg.applications);
+    let registry = ApplicationRegistry::from_config(&apps_cfg, &discovered);
+
+    #[cfg(target_os = "windows")]
+    let platform = Arc::new(vca::automation::NativePlatform::new());
+
+    match cli.command {
+        Commands::Capabilities => {
+            let caps = platform.capabilities();
+            println!("{caps:#?}");
+        }
+
+        Commands::ListApps => {
+            println!("=== Registered Applications ===");
+            for app in registry.apps() {
+                let exe = app
+                    .executable
+                    .as_ref()
+                    .map_or_else(|| "<not found>".to_string(), |p| p.display().to_string());
+                let src = app.discovery_source.as_deref().unwrap_or("none");
+                println!(
+                    "  {:12} | {:20} | {} [source: {}]",
+                    app.id, app.display_name, exe, src
+                );
+            }
+            println!("\n=== Registered Project Folders ===");
+            if registry.folders().count() == 0 {
+                println!(
+                    "  (none configured — copy config/applications.example.toml to config/applications.toml)"
+                );
+            } else {
+                for folder in registry.folders() {
+                    println!(
+                        "  {:16} | {:20} | {}",
+                        folder.id,
+                        folder.display_name,
+                        folder.path.display()
+                    );
+                }
+            }
+        }
+
+        Commands::ListWindows => {
+            let windows = platform.enumerate_windows()?;
+            for w in windows {
+                if w.title.trim().is_empty() {
+                    continue;
+                }
+                println!(
+                    "hwnd={:<10} pid={:<6} elev={:<5} proc={:<24} title={}",
+                    w.hwnd, w.pid, w.is_elevated, w.process_name, w.title
+                );
+            }
+        }
+
+        Commands::Run { utterance } => {
+            let mut session = VcaSession::new(Arc::clone(&platform), config, registry);
+            let res = session.handle_utterance(&utterance).await;
+            if cli.json {
+                match res {
+                    Ok(report) => {
+                        let summaries: Vec<_> = report
+                            .outcomes
+                            .iter()
+                            .map(|o| {
+                                serde_json::json!({
+                                    "action_id": o.record.id.0,
+                                    "lifecycle": o.record.lifecycle,
+                                    "message": o.message,
+                                    "latencies": o.latencies,
+                                })
+                            })
+                            .collect();
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "task_id": report.task_id.0,
+                                "generation": report.generation,
+                                "cancelled": report.cancelled,
+                                "blocked_reason": report.blocked_reason,
+                                "confirmation_prompt": report.confirmation_prompt,
+                                "outcomes": summaries,
+                            }))?
+                        );
+                    }
+                    Err(err) => {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "error": err,
+                            }))?
+                        );
+                    }
+                }
+            } else {
+                print_report(res);
+            }
+        }
+
+        Commands::Interactive => {
+            let mut session = VcaSession::new(Arc::clone(&platform), config, registry);
+            println!("VCA Phase 1 Interactive Shell (type 'quit' to exit)");
+            let stdin = io::stdin();
+            loop {
+                print!("[{}] > ", session.state_machine.state());
+                io::stdout().flush()?;
+                let mut line = String::new();
+                if stdin.lock().read_line(&mut line)? == 0 {
+                    break;
+                }
+                let trimmed = line.trim();
+                if trimmed.eq_ignore_ascii_case("quit") || trimmed.eq_ignore_ascii_case("exit") {
+                    break;
+                }
+                if trimmed.is_empty() {
+                    continue;
+                }
+                print_report(session.handle_utterance(trimmed).await);
+            }
+        }
+
+        Commands::HotkeyTest { seconds } => {
+            #[cfg(target_os = "windows")]
+            {
+                use vca::automation::windows::hotkey::{HotkeySignal, WindowsHotkeyListener};
+                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+                let _listener = WindowsHotkeyListener::start(&config.hotkeys, tx)?;
+                println!(
+                    "Listening for PTT '{}' and Cancel '{}' for {}s...",
+                    config.hotkeys.push_to_talk, config.hotkeys.cancel, seconds
+                );
+                let deadline =
+                    tokio::time::Instant::now() + std::time::Duration::from_secs(seconds);
+                loop {
+                    tokio::select! {
+                        _ = tokio::time::sleep_until(deadline) => break,
+                        sig = rx.recv() => {
+                            match sig {
+                                Some(HotkeySignal::PushToTalkPressed) => println!("  [HOTKEY] PTT Pressed"),
+                                Some(HotkeySignal::PushToTalkReleased) => println!("  [HOTKEY] PTT Released"),
+                                Some(HotkeySignal::CancelPressed) => println!("  [HOTKEY] Cancel Pressed"),
+                                Some(HotkeySignal::FinishDictationPressed) => println!("  [HOTKEY] Finish Dictation Pressed"),
+                                None => break,
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Commands::Bench { iterations, live } => {
+            run_benchmark(platform, config, registry, iterations, live).await;
+        }
+
+        Commands::AudioDevices => {
+            use vca::audio::capture::{AudioCaptureBackend, CpalAudioCapture};
+            let cap = CpalAudioCapture::new();
+            let devices = cap.list_input_devices()?;
+            if devices.is_empty() {
+                println!("No audio input devices detected.");
+            } else {
+                for d in devices {
+                    println!(
+                        "  {} | rate={} Hz | ch={} | default={}",
+                        d.name, d.default_sample_rate, d.default_channels, d.is_default
+                    );
+                }
+            }
+        }
+
+        Commands::Models { action } => match action {
+            ModelCommands::Status => {
+                let st = vca::speech::inspect_models(&config.speech);
+                println!("Models dir: {}", config.speech.models_dir.display());
+                println!(
+                    "  ONNX Runtime DLL: {} ({} bytes) [{}]",
+                    st.ort_dll_present,
+                    st.ort_dll_bytes,
+                    st.paths.ort_dll_path.display()
+                );
+                println!(
+                    "  Silero VAD v4: {} ({} bytes) [{}]",
+                    st.vad_present,
+                    st.vad_bytes,
+                    st.paths.vad_path.display()
+                );
+                println!(
+                    "  Moonshine Encoder: {} ({} bytes) [{}]",
+                    st.encoder_present,
+                    st.encoder_bytes,
+                    st.paths.encoder_path.display()
+                );
+                println!(
+                    "  Moonshine Decoder: {} ({} bytes) [{}]",
+                    st.decoder_present,
+                    st.decoder_bytes,
+                    st.paths.decoder_path.display()
+                );
+                println!(
+                    "  Tokenizer: {} ({} bytes) [{}]",
+                    st.tokenizer_present,
+                    st.tokenizer_bytes,
+                    st.paths.tokenizer_path.display()
+                );
+                println!("All models ready: {}", st.all_ready());
+            }
+            ModelCommands::Download => {
+                println!("Downloading optional MIT speech models...");
+                let st = vca::speech::download_default_models(&config.speech).await?;
+                println!("Download complete. All models ready: {}", st.all_ready());
+            }
+        },
+
+        Commands::TranscribeWav { path, execute } => {
+            let (samples, spec) = read_wav_f32(&path)?;
+            let worker = vca::speech::SpeechPipelineWorker::spawn_default(
+                config.audio.clone(),
+                config.speech.clone(),
+            );
+            let init = worker.init_stats();
+            if !init.models_loaded {
+                anyhow::bail!(
+                    "{}",
+                    init.load_error.as_deref().unwrap_or("models not loaded")
+                );
+            }
+            println!(
+                "Loaded & warmed models (load={:.2} ms, warmup={:.2} ms)",
+                init.model_load_ms, init.warmup_ms
+            );
+
+            let session = VcaSession::new(Arc::clone(&platform), config, registry);
+            let token = session.cancellation.begin_task(None);
+            let outcome = worker.process_audio(samples, spec, token).await?;
+            match outcome {
+                vca::speech::SpeechJobOutcome::Transcript {
+                    outcome,
+                    resample_ms,
+                    vad_ms,
+                    trimmed_samples,
+                    speech_frames,
+                    total_frames,
+                } => {
+                    println!("Transcript: \"{}\"", outcome.text);
+                    println!(
+                        "Metrics: resample={:.2} ms, vad={:.2} ms ({}/{} frames, {} trimmed samples), stt={:.2} ms, audio={:.1} ms, rtf={:.3}, cold={}",
+                        resample_ms,
+                        vad_ms,
+                        speech_frames,
+                        total_frames,
+                        trimmed_samples,
+                        outcome.inference_ms,
+                        outcome.audio_duration_ms,
+                        outcome.rtf,
+                        outcome.was_cold
+                    );
+                    if execute {
+                        let mut session = session;
+                        print_report(session.handle_utterance(&outcome.text).await);
+                    }
+                }
+                vca::speech::SpeechJobOutcome::NoSpeech {
+                    reason,
+                    resample_ms,
+                    vad_ms,
+                } => {
+                    println!(
+                        "No speech detected: {reason} (resample={resample_ms:.2} ms, vad={vad_ms:.2} ms)"
+                    );
+                }
+                vca::speech::SpeechJobOutcome::Cancelled { reason } => {
+                    println!("Cancelled: {reason}");
+                }
+            }
+        }
+
+        Commands::SpeechBench {
+            short_wav,
+            medium_wav,
+            long_wav,
+            iterations,
+        } => {
+            run_speech_benchmark(
+                &config,
+                short_wav.as_deref(),
+                medium_wav.as_deref(),
+                long_wav.as_deref(),
+                iterations,
+            )
+            .await?;
+        }
+
+        Commands::Listen => {
+            #[cfg(target_os = "windows")]
+            {
+                use vca::audio::capture::CpalAudioCapture;
+                use vca::automation::windows::hotkey::{HotkeySignal, WindowsHotkeyListener};
+                use vca::planner::{VoiceCycleResult, VoicePipelineCoordinator};
+
+                let worker = vca::speech::SpeechPipelineWorker::spawn_default(
+                    config.audio.clone(),
+                    config.speech.clone(),
+                );
+                let init = worker.init_stats().clone();
+                if let Some(ref err) = init.load_error {
+                    eprintln!("Speech worker notice: {err}");
+                } else {
+                    println!(
+                        "Models preloaded (load={:.1} ms, warmup={:.1} ms, threads={})",
+                        init.model_load_ms, init.warmup_ms, config.speech.ort_intra_threads
+                    );
+                }
+
+                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+                let listener = WindowsHotkeyListener::start(&config.hotkeys, tx)?;
+                let session = VcaSession::new(Arc::clone(&platform), config.clone(), registry);
+                let audio = Arc::new(CpalAudioCapture::new());
+                let mut coord = VoicePipelineCoordinator::new(session, audio, worker);
+
+                println!(
+                    "VCA listening! Hold '{}' to speak, '{}' to cancel, '{}' in DictationMode (Ctrl+C to exit).",
+                    config.hotkeys.push_to_talk,
+                    config.hotkeys.cancel,
+                    config.hotkeys.finish_dictation
+                );
+
+                loop {
+                    tokio::select! {
+                        _ = tokio::signal::ctrl_c() => {
+                            println!("Shutting down VCA...");
+                            break;
+                        }
+                        Some(sig) = rx.recv() => {
+                            match sig {
+                                HotkeySignal::PushToTalkPressed => {
+                                    if let VoiceCycleResult::RecoveredError { message } = coord.on_ptt_pressed() {
+                                        eprintln!("[AUDIO ERROR] {message}");
+                                    }
+                                }
+                                HotkeySignal::PushToTalkReleased => {
+                                    let res = coord.on_ptt_released().await;
+                                    listener.set_dictation_active(coord.session.state_machine.is_dictating());
+                                    match res {
+                                        VoiceCycleResult::Executed { transcript, inference_ms, release_to_transcript_ms, report, .. } => {
+                                            println!("[TRANSCRIPT] \"{transcript}\" (stt={inference_ms:.1} ms, release_to_transcript={release_to_transcript_ms:.1} ms)");
+                                            print_report(Ok(report));
+                                        }
+                                        VoiceCycleResult::UnresolvedTranscript { transcript, reason, .. } => {
+                                            println!("[TRANSCRIPT] \"{transcript}\" -> {reason}");
+                                        }
+                                        VoiceCycleResult::NoSpeech { reason } => {
+                                            println!("[NO SPEECH] {reason}");
+                                        }
+                                        VoiceCycleResult::Cancelled { reason } => {
+                                            println!("[CANCELLED] {reason}");
+                                        }
+                                        VoiceCycleResult::RecoveredError { message } => {
+                                            eprintln!("[ERROR] {message}");
+                                        }
+                                        VoiceCycleResult::CaptureStarted { .. } => {}
+                                    }
+                                }
+                                HotkeySignal::CancelPressed => {
+                                    let _ = coord.on_cancel("global cancel hotkey");
+                                    listener.set_dictation_active(false);
+                                    println!("[CANCELLED] active operation aborted");
+                                }
+                                HotkeySignal::FinishDictationPressed => {
+                                    coord.on_finish_dictation_hotkey();
+                                    listener.set_dictation_active(false);
+                                    println!("[DICTATION] exited cleanly (not submitted)");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn discover_os_apps(
+    apps: &std::collections::BTreeMap<String, vca::config::AppConfigEntry>,
+) -> std::collections::BTreeMap<String, (PathBuf, String)> {
+    vca::automation::windows::discovery::discover_applications(apps)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn discover_os_apps(
+    _apps: &std::collections::BTreeMap<String, vca::config::AppConfigEntry>,
+) -> std::collections::BTreeMap<String, (PathBuf, String)> {
+    Default::default()
+}
+
+fn print_report(res: Result<vca::execution::TaskReport, String>) {
+    match res {
+        Ok(report) => {
+            if report.cancelled {
+                println!(
+                    "Task #{} (gen {}) CANCELLED",
+                    report.task_id.0, report.generation
+                );
+            }
+            for o in &report.outcomes {
+                println!(
+                    "  [{}] {:?} -> {} (dispatch={:.3} ms, total={:.3} ms)",
+                    o.record.id.0,
+                    o.record.lifecycle,
+                    o.message,
+                    o.latencies.intent_to_native_dispatch_ms.unwrap_or(0.0),
+                    o.latencies.end_to_end_ms
+                );
+            }
+            if let Some(reason) = report.blocked_reason {
+                println!("  SAFETY BLOCKED: {reason}");
+            }
+            if let Some(prompt) = report.confirmation_prompt {
+                println!("  CONFIRMATION REQUIRED: {prompt}");
+            }
+        }
+        Err(err) => eprintln!("Error: {err}"),
+    }
+}
+
+async fn run_benchmark<P: PlatformAutomation>(
+    platform: Arc<P>,
+    config: vca::config::VcaConfig,
+    registry: ApplicationRegistry,
+    iterations: usize,
+    live: bool,
+) {
+    let mut session = VcaSession::new(platform, config, registry);
+    let mut route_samples = Vec::with_capacity(iterations);
+    let mut enum_samples = Vec::with_capacity(iterations);
+
+    for i in 0..iterations {
+        let t0 = std::time::Instant::now();
+        let token = session.cancellation.begin_task(None);
+        let outcome = session
+            .engine
+            .execute_single(
+                TaskId(i as u64 + 1),
+                ActionKind::EnterDictation {
+                    target_app_id: Some("notepad".to_string()),
+                },
+                &session.registry,
+                &session.cancellation,
+                &token,
+            )
+            .await;
+        route_samples.push(t0.elapsed().as_secs_f64() * 1000.0);
+        let _ = outcome;
+
+        let tw = std::time::Instant::now();
+        let _ = session.engine.platform().enumerate_windows();
+        enum_samples.push(tw.elapsed().as_secs_f64() * 1000.0);
+    }
+
+    if let Some(stats) = compute_stats_ms(&route_samples) {
+        println!(
+            "Engine validate+dispatch (p50={:.3} ms, p95={:.3} ms, max={:.3} ms, n={})",
+            stats.p50_ms, stats.p95_ms, stats.max_ms, stats.count
+        );
+    }
+    if let Some(stats) = compute_stats_ms(&enum_samples) {
+        println!(
+            "Win32 EnumWindows snapshot (p50={:.3} ms, p95={:.3} ms, max={:.3} ms, n={})",
+            stats.p50_ms, stats.p95_ms, stats.max_ms, stats.count
+        );
+    }
+
+    if live {
+        let live_runs = iterations.clamp(1, 5);
+        let mut launch_dispatch_ms = Vec::with_capacity(live_runs);
+        let mut app_ready_ms = Vec::with_capacity(live_runs);
+        let mut focus_verify_ms = Vec::with_capacity(live_runs);
+        let mut send_input_ms = Vec::with_capacity(live_runs);
+        let mut focus_rejected = 0usize;
+
+        for _ in 0..live_runs {
+            if let Ok(rep) = session.handle_utterance("Open Notepad").await
+                && let Some(ms) = rep
+                    .outcomes
+                    .first()
+                    .and_then(|o| o.latencies.intent_to_native_dispatch_ms)
+            {
+                launch_dispatch_ms.push(ms);
+            }
+
+            if let Ok(wait_rep) = session
+                .handle_utterance("Wait until Notepad is ready")
+                .await
+                && let Some(ms) = wait_rep
+                    .outcomes
+                    .first()
+                    .and_then(|o| o.latencies.app_readiness_ms)
+            {
+                app_ready_ms.push(ms);
+            }
+
+            if let Ok(focus_rep) = session.handle_utterance("Focus Notepad").await
+                && let Some(first) = focus_rep.outcomes.first()
+            {
+                if first.is_completed() {
+                    if let Some(ms) = first.latencies.intent_to_native_dispatch_ms {
+                        focus_verify_ms.push(ms);
+                    }
+                    let _ = session.handle_utterance("Type the prompt").await;
+                    if let Ok(type_rep) = session.handle_utterance("vca bench").await
+                        && let Some(tf) = type_rep.outcomes.first()
+                        && tf.is_completed()
+                        && let Some(ms) = tf.latencies.intent_to_native_dispatch_ms
+                    {
+                        send_input_ms.push(ms);
+                    }
+                    let _ = session.handle_utterance("Finish dictation").await;
+                    let _ = session.handle_utterance("Press Ctrl+A").await;
+                    let _ = session.handle_utterance("Press Backspace").await;
+                } else {
+                    focus_rejected += 1;
+                }
+            }
+            let _ = session.handle_utterance("Close Notepad").await;
+            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        }
+
+        if let Some(stats) = compute_stats_ms(&launch_dispatch_ms) {
+            println!(
+                "Live Win32 ShellExecuteExW launch dispatch (p50={:.3} ms, p95={:.3} ms, max={:.3} ms, n={})",
+                stats.p50_ms, stats.p95_ms, stats.max_ms, stats.count
+            );
+        }
+        if let Some(stats) = compute_stats_ms(&app_ready_ms) {
+            println!(
+                "External Notepad WaitForWindow readiness (p50={:.3} ms, p95={:.3} ms, max={:.3} ms, n={})",
+                stats.p50_ms, stats.p95_ms, stats.max_ms, stats.count
+            );
+        }
+        if let Some(stats) = compute_stats_ms(&focus_verify_ms) {
+            println!(
+                "Live Win32 FocusWindow+Verify (p50={:.3} ms, p95={:.3} ms, max={:.3} ms, n={})",
+                stats.p50_ms, stats.p95_ms, stats.max_ms, stats.count
+            );
+        }
+        if let Some(stats) = compute_stats_ms(&send_input_ms) {
+            println!(
+                "Live Win32 SendInput verified TypeText (p50={:.3} ms, p95={:.3} ms, max={:.3} ms, n={})",
+                stats.p50_ms, stats.p95_ms, stats.max_ms, stats.count
+            );
+        }
+        if focus_rejected > 0 {
+            println!(
+                "Note: FocusWindow verification cleanly blocked {focus_rejected}/{live_runs} foreground activations (expected in non-interactive headless desktop session)"
+            );
+        }
+    }
+
+    let mem = sample_process_memory();
+    println!(
+        "Process Memory: working_set={:.2} MB, private_bytes={:.2} MB",
+        mem.working_set_mb, mem.private_bytes_mb
+    );
+}
+
+fn read_wav_f32(path: &std::path::Path) -> Result<(Vec<f32>, vca::audio::AudioFormatSpec)> {
+    let mut reader = hound::WavReader::open(path)?;
+    let spec = reader.spec();
+    let samples = match (spec.sample_format, spec.bits_per_sample) {
+        (hound::SampleFormat::Float, 32) => reader
+            .samples::<f32>()
+            .collect::<std::result::Result<Vec<_>, _>>()?,
+        (hound::SampleFormat::Int, 16) => reader
+            .samples::<i16>()
+            .map(|r| r.map(|s| f32::from(s) / 32768.0))
+            .collect::<std::result::Result<Vec<_>, _>>()?,
+        (hound::SampleFormat::Int, 32) => reader
+            .samples::<i32>()
+            .map(|r| r.map(|s| (s as f64 / 2_147_483_648.0) as f32))
+            .collect::<std::result::Result<Vec<_>, _>>()?,
+        other => anyhow::bail!("unsupported WAV format: {other:?}"),
+    };
+    Ok((
+        samples,
+        vca::audio::AudioFormatSpec {
+            sample_rate: spec.sample_rate,
+            channels: spec.channels,
+        },
+    ))
+}
+
+async fn run_speech_benchmark(
+    config: &vca::config::VcaConfig,
+    short_wav: Option<&std::path::Path>,
+    medium_wav: Option<&std::path::Path>,
+    long_wav: Option<&std::path::Path>,
+    iterations: usize,
+) -> Result<()> {
+    use vca::audio::resampler::{AudioFormatSpec, MonoResampler};
+    use vca::audio::ring_buffer::BoundedAudioRing;
+    use vca::speech::{
+        SileroVadBackend, TranscriptionEngine, VadTrimConfig, inspect_models, trim_with_vad,
+    };
+
+    // 1. Ring-buffer & callback microbenchmark (48kHz stereo 10ms block)
+    let (mut prod, mut cons, metrics) = BoundedAudioRing::with_capacity(48_000 * 2 * 4);
+    let block = vec![0.01f32; 960];
+    let mut cb_us = Vec::with_capacity(iterations.max(20));
+    for _ in 0..iterations.max(20) {
+        let t0 = std::time::Instant::now();
+        prod.push_nonblocking(&block);
+        let us = t0.elapsed().as_micros() as u64;
+        metrics.record_callback_duration_us(us);
+        cb_us.push(us as f64 / 1000.0);
+        let mut sink = Vec::new();
+        let _ = cons.drain_all(&mut sink);
+    }
+    if let Some(st) = compute_stats_ms(&cb_us) {
+        println!(
+            "Ring-buffer callback push (p50={:.4} ms, p95={:.4} ms, max={:.4} ms, overflows={})",
+            st.p50_ms,
+            st.p95_ms,
+            st.max_ms,
+            metrics.snapshot().overflow_events
+        );
+    }
+
+    // 2. 48kHz stereo -> 16kHz mono resampling benchmark (3s clip)
+    let synth_3s_48k = vec![0.02f32; 48_000 * 2 * 3];
+    let mut resamp_ms = Vec::with_capacity(iterations);
+    for _ in 0..iterations {
+        let t0 = std::time::Instant::now();
+        let mut resampler = MonoResampler::new(48_000, 16_000)?;
+        let out = resampler.process_interleaved(&synth_3s_48k, 2)?;
+        assert!(!out.is_empty());
+        resamp_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    if let Some(st) = compute_stats_ms(&resamp_ms) {
+        println!(
+            "Resample 3s 48kHz stereo->16kHz mono (p50={:.3} ms, p95={:.3} ms, max={:.3} ms, n={})",
+            st.p50_ms, st.p95_ms, st.max_ms, st.count
+        );
+    }
+
+    let status = inspect_models(&config.speech);
+    if !status.all_ready() {
+        println!("Speech models not installed yet (run `vca models download` to benchmark ONNX).");
+        return Ok(());
+    }
+
+    let mem_before = sample_process_memory();
+    let t_vad_load = std::time::Instant::now();
+    let mut vad = SileroVadBackend::load_with_threads(
+        &status.paths.vad_path,
+        config.speech.vad_threshold,
+        config.speech.ort_intra_threads,
+    )?;
+    let vad_load_ms = t_vad_load.elapsed().as_secs_f64() * 1000.0;
+
+    let t_stt_load = std::time::Instant::now();
+    let mut engine =
+        vca::speech::MoonshineOnnxEngine::load(&status.paths.moonshine_dir, &config.speech)?;
+    let stt_load_ms = t_stt_load.elapsed().as_secs_f64() * 1000.0;
+    println!(
+        "Model cold load: SileroVad={vad_load_ms:.2} ms, MoonshineTinyInt8={stt_load_ms:.2} ms (ort_intra_threads={})",
+        config.speech.ort_intra_threads
+    );
+
+    // Measure cold first inference vs warm warmup
+    let cold_probe = vec![0.0f32; 16_000];
+    let cold_res = engine.transcribe(&cold_probe)?;
+    println!(
+        "Cold first inference (1.0s audio): {:.2} ms",
+        cold_res.inference_ms
+    );
+
+    let trim_cfg = VadTrimConfig {
+        pre_pad_ms: config.speech.vad_pre_pad_ms,
+        post_pad_ms: config.speech.vad_post_pad_ms,
+        onset_frames: config.speech.vad_onset_frames,
+        hangover_frames: config.speech.vad_hangover_frames,
+        min_speech_ms: config.audio.min_speech_ms,
+        ..Default::default()
+    };
+
+    let cases: [(&str, Option<&std::path::Path>, usize); 3] = [
+        ("short (~1s)", short_wav, 16_000),
+        ("medium (~3s)", medium_wav, 16_000 * 3),
+        ("long (~10s)", long_wav, 16_000 * 10),
+    ];
+
+    for (label, opt_path, fallback_len) in cases {
+        let (raw, spec) = if let Some(p) = opt_path {
+            read_wav_f32(p)?
+        } else {
+            (
+                vec![0.05f32; fallback_len],
+                AudioFormatSpec {
+                    sample_rate: 16_000,
+                    channels: 1,
+                },
+            )
+        };
+        let mut resampler = MonoResampler::new(spec.sample_rate, 16_000)?;
+        let mono_16k = resampler.process_interleaved(&raw, spec.channels)?;
+
+        let mut vad_times = Vec::with_capacity(iterations);
+        let mut stt_times = Vec::with_capacity(iterations);
+        let mut last_text = String::new();
+        let mut last_rtf = 0.0;
+
+        for _ in 0..iterations {
+            let trimmed = match trim_with_vad(&mut vad, &mono_16k, &trim_cfg)? {
+                vca::speech::VadTrimResult::Speech {
+                    samples, vad_ms, ..
+                } => {
+                    vad_times.push(vad_ms);
+                    samples
+                }
+                vca::speech::VadTrimResult::Silence { vad_ms, .. }
+                | vca::speech::VadTrimResult::TooShort { vad_ms } => {
+                    vad_times.push(vad_ms);
+                    mono_16k.clone()
+                }
+            };
+            let out = engine.transcribe(&trimmed)?;
+            stt_times.push(out.inference_ms);
+            last_text = out.text;
+            last_rtf = out.rtf;
+        }
+
+        if let Some(vs) = compute_stats_ms(&vad_times)
+            && let Some(ss) = compute_stats_ms(&stt_times)
+        {
+            println!(
+                "Case {label}: VAD(p50={:.2} ms, max={:.2} ms) | Warm STT(p50={:.2} ms, p95={:.2} ms, max={:.2} ms, rtf={:.3}) | text=\"{}\"",
+                vs.p50_ms, vs.max_ms, ss.p50_ms, ss.p95_ms, ss.max_ms, last_rtf, last_text
+            );
+        }
+    }
+
+    let mem_after = sample_process_memory();
+    println!(
+        "Process Memory: before(ws={:.2} MB, priv={:.2} MB) -> loaded(ws={:.2} MB, priv={:.2} MB)",
+        mem_before.working_set_mb,
+        mem_before.private_bytes_mb,
+        mem_after.working_set_mb,
+        mem_after.private_bytes_mb
+    );
+    Ok(())
+}

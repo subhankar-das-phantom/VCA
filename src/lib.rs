@@ -1,0 +1,10 @@
+pub mod audio;
+pub mod automation;
+pub mod config;
+pub mod conversation;
+pub mod diagnostics;
+pub mod execution;
+pub mod intent;
+pub mod planner;
+pub mod safety;
+pub mod speech;

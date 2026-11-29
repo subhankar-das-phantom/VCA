@@ -1,0 +1,75 @@
+# VCA Implementation Roadmap
+
+## Phase 0 — Research, Environment & Architecture (Completed)
+- [x] Inspect workspace & verify hardware (`Ryzen 5 4600G`, `15,744 MB RAM`, `Windows 11 Build 26300`).
+- [x] Install and verify Rust toolchain (`rustc 1.100.1`, `cargo 1.100.1`, `clippy`, `rustfmt`, `x86_64-pc-windows-msvc`).
+- [x] Audit 6 reference repos (`Handy`, `Pengu`, `Iris`, `Ari-VoiceCommand`, `GriffinX`, `Greninja`) + 5 newer Rust projects.
+- [x] Audit all 87 transitive Rust crate licenses (`docs/LICENSES.md`) and model weight / ONNX Runtime licenses.
+- [x] Update `ARCHITECTURE.md`, `PERFORMANCE.md`, `SECURITY.md`, and `DEVELOPMENT.md` for all 10 architecture review amendments.
+
+---
+
+## Phase 1 — Native Windows Action Engine (Completed & Verified)
+- [x] Core crate skeleton (`Cargo.toml`, `config/default.toml`, `config/applications.example.toml`, `models/README.md`, `LICENSE`, `README.md`).
+- [x] Dynamic Windows app discovery (`HKLM`/`HKCU` `App Paths`, `WindowsApps` aliases, Start Menu `.lnk` via `IShellLinkW`, `Uninstall` registry, `PATH`) — zero hardcoded paths.
+- [x] Native Win32 launcher (`ShellExecuteExW` immediate dispatch), `EnumWindows` inspection, verified `focus_window` (checks actual `GetForegroundWindow` and returns recoverable error if focus fails), bounded async `WaitForWindow`, and target-verified/elevation-checked `SendInput`.
+- [x] Native `WH_KEYBOARD_LL` push-to-talk key-down & key-up detection with dedicated hook thread ownership, clean `UnhookWindowsHookEx`, dynamic `Escape` dictation exit, and `GetAsyncKeyState` missed-release recovery (+ `RegisterHotKey` UIPI Cancel fallback).
+- [x] Thin `PlatformAutomation` trait + `PlatformCapabilities` reporting for Windows & future Wayland/Linux transparency.
+- [x] Deterministic fast-path command router, bounded conversation context, generation-stamped cancellation, authoritative `SafetyPolicy`, and real native Win32 `p50`/`p95`/`max` benchmark harness.
+
+### Phase 1 Verified Metrics & Known Limitations
+- **Verified Metrics (AMD Ryzen 5 4600G, Windows 11 Build 26300, `--release`):**
+  - `cargo fmt --all -- --check`: passed; `cargo clippy --all-targets -- -D warnings`: passed (0 warnings).
+  - Unit & mock test suite: `16/16` passed (`2` unit + `14` integration tests across `intent`, `context`, `cancellation`, `safety`, `latency`).
+  - Live Windows integration (`tests/windows_integration.rs`): `3/3` passed.
+  - Real `ShellExecuteExW` Notepad launch dispatch: `p50 = 46.207 ms`, `p95 = 116.728 ms`, `max = 116.728 ms` (`n = 5`).
+  - Engine validate + dispatch overhead: `p50 = 0.001 ms`, `p95 = 0.037 ms`, `max = 0.037 ms` (`n = 15`).
+  - Process memory footprint: `WorkingSet = 26.57 MB`, `PrivateBytes = 4.43 MB`.
+- **Known Phase 1 Limitations:**
+  - Speech capture, VAD, and STT (`cpal` + `transcribe-rs` ONNX) begin in Phase 2 (`vca` currently accepts typed/CLI commands and tests `WH_KEYBOARD_LL` hotkeys via `vca hotkey-test`).
+  - UI Automation (`uiautomation`) and CDP browser DOM control begin in Phases 4 and 5 (`SearchWeb`/`NavigateBrowser` currently dispatch native browser URL launches).
+  - Inside non-interactive sandboxed Win32 desktops (`WinSta0\exebox-...`), Windows denies `SetForegroundWindow`, so live `FocusApplication` + `SendInput` paths verify the recoverable focus-guard rejection; running `cargo run --release -- bench --iterations 15 --live` from a regular interactive user terminal exercises interactive focus + `SendInput`.
+
+---
+
+## Phase 2 — Local Speech Input & VAD (Implemented; Hardware Mic & Physical PTT Pending Manual Verification)
+- [x] `cpal` WASAPI capture (`f32`/`i16`/`i32`/`u16` format negotiation, zero-alloc non-blocking callback) + lock-free `BoundedAudioRing` (`ringbuf`) + `rubato::Fft` 16 kHz mono resampler.
+- [x] `transcribe-rs` (`onnx`, `vad-silero`) + dynamic `ort` (`load-dynamic` loading official MIT `onnxruntime.dll` 1.28.0) preloaded once on dedicated `vca-speech-worker` (`ort_intra_threads = 4`) with Silero VAD v4 (`1.81 MB`, MIT) and Moonshine Tiny INT8 (`~31.9 MB`, MIT).
+- [x] `VoicePipelineCoordinator` wiring `WH_KEYBOARD_LL` press/release + `CancellationController` + `TaskToken` + `VcaSession` finalized-transcript handoff & dictation isolation.
+- [x] Measured Ryzen 5 4600G `--release` WAV benchmarks (cold load, short/medium/long warm STT, VAD, resampling, ring buffer, working-set & private memory).
+- [ ] Manual verification with a connected physical microphone in an interactive desktop session (`vca listen` and `cargo test --test windows_integration live_real_microphone_capture_and_disconnect_recovery live_physical_ptt_to_transcript_workflow -- --ignored --nocapture`). Note: only a virtual `WO Mic Device` endpoint was present during automated testing, and WASAPI capture returned `Access is denied (0x80070005)` in the non-interactive sandbox session.
+
+---
+
+## Phase 3 — Deterministic Command Engine & Context Resolution
+- [ ] Expand multi-step compound parsing, fuzzy app/folder matching, and bounded context corrections.
+- [ ] Complete unit coverage for Tests A–H and adversarial edge cases.
+
+---
+
+## Phase 4 — Dictation Mode & Isolated UI Automation
+- [ ] Dedicated COM STA worker thread for `uiautomation` (`0.25.3`) with bounded searches, timeouts, and `TaskToken` cancellation (never on the launch fast path).
+- [ ] Verified IDE/editor prompt field targeting (Antigravity IDE, VS Code), literal dictation isolated by `Escape`/shortcut + configurable spoken exit phrases, and frictionless separate `"Submit the prompt"` execution.
+
+---
+
+## Phase 5 — Local Browser Automation (Dedicated CDP Profile)
+- [ ] Launch Chrome/Edge with dedicated persistent automation profile (`%LOCALAPPDATA%\VCA\browser-profiles\<browser>`) and loopback-only `--remote-debugging-address=127.0.0.1` so users retain manual logins without touching their primary profile.
+- [ ] Raw CDP client (`tokio-tungstenite` + minimal `reqwest`) for ARIA/AX tree lookup, readiness wait, and `ReadPage` wrapped as untrusted data.
+- [ ] Graceful fallback to `ShellExecuteExW` URL launch when CDP is unavailable.
+
+---
+
+## Phase 6 — Optional Local CPU Reasoning Model
+- [ ] Optional `llama-cpp-2` / managed loopback `llama-server` fallback strictly for unresolved utterances, with `<untrusted_data>` isolation and Rust `SafetyPolicy` gate.
+
+---
+
+## Phase 7 — Native UI, System Tray & Packaging
+- [ ] Lightweight `eframe`/`egui` status overlay + `tray-icon` menu + settings & model manager + opt-in Windows startup (disabled by default).
+
+---
+
+## Phase 8 — Hardening, Stress Testing & Future Linux Backend
+- [ ] Long-running soak tests, rapid cancel/correction races, UIPI/focus recovery, and full Ryzen 5 4600G profiling.
+- [ ] Future Linux backend (`#[cfg(target_os = "linux")]`) reporting exact `PlatformCapabilities` (e.g., restricted Wayland focus/injection limitations).

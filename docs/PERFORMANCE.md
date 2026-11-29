@@ -1,0 +1,58 @@
+# VCA Performance Architecture & Ryzen 5 4600G Verification
+
+## 1. Target Hardware Profile
+
+| Component | Specification | Design Implication |
+|---|---|---|
+| CPU | AMD Ryzen 5 4600G (6 cores / 12 threads, Zen 2, AVX2) | Reserve ≥2–4 threads for OS, browser, and UI; cap ONNX/GGML threads at `4–6` physical cores. |
+| RAM | 16 GB DDR4-3200 (shared with Radeon iGPU) | Keep Phase 1 RSS `< 30 MB`, STT-loaded RSS `< 500 MB`, peak `< 2.5 GB`. |
+| GPU | Integrated Radeon (no CUDA) | CPU-first execution; no CUDA/TensorRT dependencies. |
+| OS | Windows 11 Enterprise (`10.0.26300`, x64) | Native Win32/COM/UIA; strict focus & elevation verification. |
+
+---
+
+## 2. 10-Stage Latency Model & Target Window
+
+The **200–300 ms** performance target covers **Stage 4 (Intent Resolution) through Stage 8 (Native Win32 Dispatch)** for deterministic commands. Speech transcription (`Stages 1–3`) and external app boot/page load (`Stage 9`) are measured and reported separately so metrics stay honest and diagnostic.
+
+| Stage | Target Budget | Mechanism |
+|---|---|---|
+| 1. Audio capture | `< 20 ms` ring drain | `cpal` WASAPI -> lock-free `ringbuf` -> `rubato` 16 kHz mono |
+| 2. End-of-utterance | `< 1 ms` hotkey release (`WH_KEYBOARD_LL`) + `< 15 ms` VAD trim | Event-driven `WM_KEYUP` + `GetAsyncKeyState` recovery; Silero VAD v4 |
+| 3. Speech transcription | Measured per utterance on Ryzen 5 4600G | Preloaded ONNX Moonshine Tiny/Base INT8 (Phase 2) |
+| 4. Intent resolution | **`< 1 ms`** | Pure Rust deterministic parser + alias registry |
+| 5. Context resolution | **`< 0.5 ms`** | Bounded in-memory `TaskContext` |
+| 6. Validation & safety | **`< 1 ms`** | `SafetyPolicy` + cached registry checks |
+| 7. Execution dispatch | **`< 5 ms`** | Generation check + Tokio task dispatch |
+| 8. Native Win32 API invocation | **`< 50–150 ms`** (total Stage 4→8 well under `200–300 ms`) | Direct `ShellExecuteExW`, `EnumWindows`, `SetForegroundWindow` (verified), `SendInput` |
+| 9. Application readiness | Asynchronous, bounded | Event/poll `WaitForWindow`; isolated COM UIA worker (never on launch fast path!) |
+| 10. Task verification | `< 20–50 ms` | Verify foreground `HWND` / PID / control / CDP DOM |
+
+---
+
+## 3. Latency & Resource Risks
+
+| Risk | Impact | Mitigation |
+|---|---|---|
+| **Windows `SetForegroundWindow` rejection** | Background apps cannot always force foreground activation. | `focus_window` checks actual `GetForegroundWindow()` afterward and returns a recoverable error rather than proceeding into blind `SendInput`. |
+| **UIA COM blocking** | Querying huge Electron/Chromium accessibility trees stalls callers. | Isolate all UIA calls to a dedicated COM STA thread with bounded depth, element caps, timeouts, and cancellation; keep UIA off `OpenApplication` fast path. |
+| **`WH_KEYBOARD_LL` missed `WM_KEYUP` / stuck keys** | Elevated/UAC/lock-screen transitions drop key-up events. | Active-only `40 ms` `GetAsyncKeyState` reconciliation + max-hold watchdog resets key state cleanly (zero polling while idle). |
+| **UWP/Store aliases (`wt.exe`)** | Direct `CreateProcessW` on `WindowsApps` fails with access errors. | Discover `%LOCALAPPDATA%\Microsoft\WindowsApps` aliases and launch via `ShellExecuteExW`. |
+| **WASAPI sample rate mismatch** | Requesting 16 kHz directly fails on many Windows mics. | Open mic at device native rate (`48 kHz`/`44.1 kHz`) and resample via `rubato`. |
+
+---
+
+## 4. Reproducible Benchmark Methodology
+
+Every benchmark run reports **p50**, **p95**, **max**, and process memory (`WorkingSetSize` + `PrivateUsage` via `GetProcessMemoryInfo`):
+
+1. **Real Native Dispatch Benchmarks (`vca bench --live`):**
+   - Spawns a real Windows process (`notepad.exe`) via `ShellExecuteExW` measuring true `Stage 4 -> Stage 8` native API invocation latency (NOT just mock/queue dispatch!).
+   - Measures real Win32 `EnumWindows` enumeration latency.
+   - Measures real `focus_window` + `GetForegroundWindow` verification latency and `SendInput` dispatch latency on the spawned test window, then sends `WM_CLOSE`.
+2. **Mocked Engine Overhead (`cargo test`):**
+   - Measures pure parser + safety + cancellation + engine overhead independently with zero desktop side effects.
+3. **Phase 2 STT & Audio Profiling (`vca speech-bench`):**
+   - Measures real ring-buffer callback duration & overflow count (`48 kHz` stereo blocks).
+   - Measures `48 kHz stereo -> 16 kHz mono` `rubato::Fft` resampling latency.
+   - Reports Silero VAD v4 + Moonshine Tiny INT8 cold load time, warmup time, cold first-inference vs warm inference across short (~1s), medium (~3s), and long (~10s) clips (`p50`, `p95`, `max`, RTF), `ort_intra_threads` (`4`), and working-set / private memory delta separately from Win32 dispatch metrics.

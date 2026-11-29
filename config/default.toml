@@ -1,0 +1,56 @@
+# VCA Default Configuration
+
+[general]
+app_name = "VCA"
+default_browser = "chrome"
+window_wait_timeout_ms = 5000
+poll_interval_ms = 25
+verify_foreground_before_typing = true
+restore_clipboard_after_paste = true
+
+[hotkeys]
+# Global push-to-talk shortcut (WH_KEYBOARD_LL press & release + missed-release recovery)
+push_to_talk = "Ctrl+Space"
+# Global cancel / stop shortcut
+cancel = "Ctrl+Shift+Escape"
+# Primary reliable dictation exit shortcut (active only while in DictationMode)
+finish_dictation = "Escape"
+
+[dictation]
+# Escape / finish_dictation shortcut is always active in DictationMode.
+# Spoken exit phrases act as configurable convenience commands.
+allow_spoken_exit = true
+spoken_exit_phrases = ["finish dictation", "stop dictation", "end dictation", "done dictating", "exit dictation"]
+
+[safety]
+# Actions classified as Safe auto-execute; Confirm waits for explicit approval; Blocked never runs.
+require_confirm_for_close = false
+require_confirm_for_submit = false
+allow_unregistered_folder_paths = true
+
+[diagnostics]
+log_level = "info"
+record_stage_timings = true
+
+[audio]
+# Optional substring/exact device name; omit/comment out for system default microphone
+# preferred_device = "Microphone"
+target_sample_rate = 16000
+ring_buffer_capacity_ms = 4000
+max_recording_secs = 45
+min_speech_ms = 120
+
+[speech]
+enabled = true
+models_dir = "models"
+moonshine_variant = "tiny"
+quantization = "int8"
+vad_threshold = 0.3
+vad_pre_pad_ms = 300
+vad_post_pad_ms = 300
+vad_onset_frames = 2
+vad_hangover_frames = 10
+# Conservative CPU thread pool for Ryzen 5 4600G (6c/12t) leaving headroom for UI & desktop apps
+ort_intra_threads = 4
+preload_on_startup = true
+language = "en"

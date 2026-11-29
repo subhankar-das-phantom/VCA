@@ -1,0 +1,26 @@
+/target/
+.worktrees/
+**/*.rs.bk
+*.pdb
+*.exe
+*.dll
+*.log
+*.wav
+*.part
+*.nupkg
+
+# User-local configuration and secrets
+config/applications.toml
+config/local.toml
+.env
+.env.*
+
+# Downloaded local speech/LLM models & runtime libraries (keep models/README.md)
+models/*
+!models/README.md
+
+# OS and IDE temporary files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
