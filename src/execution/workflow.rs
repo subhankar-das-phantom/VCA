@@ -1,11 +1,20 @@
 use crate::automation::application::ApplicationRegistry;
 use crate::automation::platform::PlatformAutomation;
-use crate::execution::action::{ActionKind, ExecutionLifecycle, TaskId};
+use crate::execution::action::{
+    ActionId, ActionKind, ActionRecord, ExecutionLifecycle, TaskId, VerificationStatus,
+};
 use crate::execution::cancellation::{CancellationController, TaskToken};
 use crate::execution::engine::ExecutionEngine;
-use crate::execution::result::TaskReport;
+use crate::execution::result::{ActionOutcome, TaskReport};
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+/// Maximum number of recent workflow lifecycle records retained in memory.
+pub const MAX_WORKFLOW_HISTORY: usize = 8;
+
+const MAX_SUPERSEDED_TRACKING: usize = 32;
 
 /// Monotonic identifier for a planned multi-step workflow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -79,6 +88,35 @@ impl WorkflowPlan {
             supersedes_active,
         }
     }
+
+    /// Returns remaining uncompleted (`Pending` or `Resumable`) actions in order.
+    pub fn remaining_actions(&self) -> Vec<ActionKind> {
+        self.steps
+            .iter()
+            .filter(|s| {
+                matches!(
+                    s.state,
+                    WorkflowStepState::Pending | WorkflowStepState::Resumable
+                )
+            })
+            .map(|s| s.action.clone())
+            .collect()
+    }
+
+    /// Counts how many steps finished with `WorkflowStepState::Completed`.
+    pub fn completed_steps(&self) -> usize {
+        self.steps
+            .iter()
+            .filter(|s| s.state == WorkflowStepState::Completed)
+            .count()
+    }
+
+    /// Returns true if any step is currently marked `WorkflowStepState::Resumable`.
+    pub fn has_resumable_steps(&self) -> bool {
+        self.steps
+            .iter()
+            .any(|s| s.state == WorkflowStepState::Resumable)
+    }
 }
 
 /// Final report returned after executing or cancelling a workflow.
@@ -90,11 +128,97 @@ pub struct WorkflowReport {
     pub resumable_from_step: Option<usize>,
 }
 
+impl WorkflowReport {
+    pub fn is_completed(&self) -> bool {
+        self.plan.state == WorkflowState::Completed
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.plan.state == WorkflowState::Cancelled
+    }
+
+    pub fn is_failed(&self) -> bool {
+        self.plan.state == WorkflowState::Failed
+    }
+
+    pub fn is_resumable(&self) -> bool {
+        self.resumable_from_step.is_some()
+    }
+}
+
+/// Bounded summary record of a recently planned, running, completed, failed, or cancelled workflow.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowHistoryEntry {
+    pub workflow_id: WorkflowId,
+    pub generation: u64,
+    pub utterance: String,
+    pub state: WorkflowState,
+    pub superseded: bool,
+    pub total_steps: usize,
+    pub completed_steps: usize,
+    pub resumable_from_step: Option<usize>,
+    pub cancel_reason: Option<String>,
+}
+
+/// Optional bounded timeout settings applied during sequential workflow execution.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowExecutionOptions {
+    /// Maximum duration allowed for any single step.
+    pub step_timeout: Option<Duration>,
+    /// Maximum cumulative duration allowed for the entire workflow.
+    pub workflow_timeout: Option<Duration>,
+}
+
+impl WorkflowExecutionOptions {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_step_timeout(mut self, timeout: Duration) -> Self {
+        self.step_timeout = Some(timeout);
+        self
+    }
+
+    pub fn with_workflow_timeout(mut self, timeout: Duration) -> Self {
+        self.workflow_timeout = Some(timeout);
+        self
+    }
+}
+
+/// Borrowed runtime dependencies required to dispatch a workflow's steps.
+pub struct WorkflowDispatchEnv<'a, P: PlatformAutomation> {
+    pub engine: &'a ExecutionEngine<P>,
+    pub registry: &'a ApplicationRegistry,
+    pub cancellation: &'a CancellationController,
+}
+
+impl<'a, P: PlatformAutomation> WorkflowDispatchEnv<'a, P> {
+    pub fn new(
+        engine: &'a ExecutionEngine<P>,
+        registry: &'a ApplicationRegistry,
+        cancellation: &'a CancellationController,
+    ) -> Self {
+        Self {
+            engine,
+            registry,
+            cancellation,
+        }
+    }
+}
+
 /// Manages monotonic workflow IDs, active/resumable workflow state, cancellation, and sequential dispatch.
 #[derive(Debug, Default)]
 pub struct WorkflowCoordinator {
     next_workflow_id: AtomicU64,
+    active_workflow_id: Option<WorkflowId>,
+    active_generation: Option<u64>,
+    active_plan: Option<WorkflowPlan>,
     resumable_plan: Option<WorkflowPlan>,
+    last_failed_plan: Option<WorkflowPlan>,
+    history: VecDeque<WorkflowHistoryEntry>,
+    superseded_before_generation: u64,
+    superseded_workflows: VecDeque<WorkflowId>,
+    default_options: WorkflowExecutionOptions,
 }
 
 impl WorkflowCoordinator {
@@ -102,16 +226,81 @@ impl WorkflowCoordinator {
         Self::default()
     }
 
+    pub fn with_execution_options(mut self, options: WorkflowExecutionOptions) -> Self {
+        self.default_options = options;
+        self
+    }
+
+    pub fn set_execution_options(&mut self, options: WorkflowExecutionOptions) {
+        self.default_options = options;
+    }
+
+    pub fn execution_options(&self) -> WorkflowExecutionOptions {
+        self.default_options
+    }
+
     pub fn allocate_id(&self) -> WorkflowId {
         WorkflowId(self.next_workflow_id.fetch_add(1, Ordering::Relaxed) + 1)
+    }
+
+    pub fn active_workflow_id(&self) -> Option<WorkflowId> {
+        self.active_workflow_id
+    }
+
+    pub fn active_generation(&self) -> Option<u64> {
+        self.active_generation
     }
 
     pub fn resumable_plan(&self) -> Option<&WorkflowPlan> {
         self.resumable_plan.as_ref()
     }
 
+    pub fn last_failed_plan(&self) -> Option<&WorkflowPlan> {
+        self.last_failed_plan.as_ref()
+    }
+
+    pub fn history(&self) -> &VecDeque<WorkflowHistoryEntry> {
+        &self.history
+    }
+
+    /// Returns true if `workflow_id` or `generation` has been superseded by a replacement workflow.
+    pub fn is_superseded(&self, workflow_id: WorkflowId, generation: u64) -> bool {
+        generation < self.superseded_before_generation
+            || self.superseded_workflows.contains(&workflow_id)
+    }
+
     pub fn clear_resumable(&mut self) {
         self.resumable_plan = None;
+    }
+
+    /// Marks `workflow_id` as superseded so its stale steps can never be resumed via `Continue`.
+    pub fn mark_superseded(&mut self, workflow_id: WorkflowId) {
+        self.record_superseded_id(workflow_id);
+        if self
+            .resumable_plan
+            .as_ref()
+            .is_some_and(|p| p.id == workflow_id)
+        {
+            self.resumable_plan = None;
+        }
+        if self.active_workflow_id == Some(workflow_id) {
+            self.active_workflow_id = None;
+            self.active_generation = None;
+            self.active_plan = None;
+        }
+        if let Some(entry) = self
+            .history
+            .iter_mut()
+            .rev()
+            .find(|e| e.workflow_id == workflow_id)
+        {
+            entry.superseded = true;
+            entry.state = WorkflowState::Cancelled;
+            entry.resumable_from_step = None;
+            if entry.cancel_reason.is_none() {
+                entry.cancel_reason = Some("superseded by replacement workflow".to_string());
+            }
+        }
     }
 
     /// Creates a `WorkflowPlan` bound to `token.generation`.
@@ -131,57 +320,407 @@ impl WorkflowCoordinator {
         )
     }
 
+    /// Begins a new tracked workflow epoch, atomically invalidating older tokens when `supersedes_active` is true.
+    pub fn begin_workflow(
+        &mut self,
+        utterance: impl Into<String>,
+        actions: Vec<ActionKind>,
+        supersedes_active: bool,
+        cancellation: &CancellationController,
+    ) -> (WorkflowPlan, TaskToken) {
+        if supersedes_active {
+            if let Some(prev_id) = self.active_workflow_id {
+                self.mark_superseded(prev_id);
+            }
+            if let Some(resumable_id) = self.resumable_plan.as_ref().map(|p| p.id) {
+                self.mark_superseded(resumable_id);
+            }
+            self.resumable_plan = None;
+        }
+
+        let token = cancellation
+            .begin_task(supersedes_active.then_some("superseded by replacement workflow"));
+
+        if supersedes_active {
+            self.superseded_before_generation =
+                self.superseded_before_generation.max(token.generation);
+        }
+
+        let plan = self.plan_workflow(utterance, actions, supersedes_active, &token);
+        self.active_workflow_id = Some(plan.id);
+        self.active_generation = Some(token.generation);
+        self.active_plan = Some(plan.clone());
+        self.upsert_history(WorkflowHistoryEntry {
+            workflow_id: plan.id,
+            generation: token.generation,
+            utterance: plan.utterance.clone(),
+            state: WorkflowState::Pending,
+            superseded: false,
+            total_steps: plan.steps.len(),
+            completed_steps: 0,
+            resumable_from_step: None,
+            cancel_reason: None,
+        });
+
+        (plan, token)
+    }
+
+    /// Explicitly cancels any active workflow via `CancellationController` and records cancellation metadata.
+    pub fn cancel_active(&mut self, cancellation: &CancellationController, reason: &str) -> u64 {
+        let new_gen = cancellation.cancel_active(reason);
+
+        if let Some(active_id) = self.active_workflow_id.take() {
+            self.active_generation = None;
+            let mut resumable_from_step = None;
+
+            if let Some(mut paused_plan) = self.active_plan.take()
+                && !self.is_superseded(paused_plan.id, paused_plan.generation)
+            {
+                paused_plan.state = WorkflowState::Cancelled;
+                for step in &mut paused_plan.steps {
+                    if matches!(
+                        step.state,
+                        WorkflowStepState::Pending | WorkflowStepState::Running
+                    ) {
+                        step.state = WorkflowStepState::Resumable;
+                    }
+                }
+                resumable_from_step = paused_plan
+                    .steps
+                    .iter()
+                    .position(|s| s.state == WorkflowStepState::Resumable);
+                if resumable_from_step.is_some() {
+                    self.resumable_plan = Some(paused_plan);
+                }
+            }
+
+            if let Some(entry) = self
+                .history
+                .iter_mut()
+                .rev()
+                .find(|e| e.workflow_id == active_id)
+            {
+                entry.state = WorkflowState::Cancelled;
+                entry.cancel_reason = Some(reason.to_string());
+                entry.resumable_from_step = resumable_from_step;
+            }
+        } else {
+            self.active_generation = None;
+            self.active_plan = None;
+        }
+
+        new_gen
+    }
+
     /// Executes workflow steps sequentially while enforcing cancellation before every step.
     pub async fn execute_plan<P: PlatformAutomation>(
         &mut self,
         engine: &ExecutionEngine<P>,
         task_id: TaskId,
-        mut plan: WorkflowPlan,
+        plan: WorkflowPlan,
         registry: &ApplicationRegistry,
         cancellation: &CancellationController,
         token: &TaskToken,
     ) -> WorkflowReport {
-        plan.state = WorkflowState::Running;
-        let actions: Vec<ActionKind> = plan.steps.iter().map(|s| s.action.clone()).collect();
-        let task_report = engine
-            .execute_plan(task_id, actions, registry, cancellation, token)
-            .await;
+        self.execute_plan_with_options(
+            WorkflowDispatchEnv::new(engine, registry, cancellation),
+            task_id,
+            plan,
+            token,
+            self.default_options,
+        )
+        .await
+    }
 
-        let executed_count = task_report.outcomes.len();
-        for (idx, outcome) in task_report.outcomes.iter().enumerate() {
-            if let Some(step) = plan.steps.get_mut(idx) {
-                step.message = Some(outcome.message.clone());
-                step.state = match &outcome.record.lifecycle {
-                    ExecutionLifecycle::Completed => WorkflowStepState::Completed,
-                    ExecutionLifecycle::Cancelled { .. } => WorkflowStepState::Cancelled,
-                    ExecutionLifecycle::Failed { .. } => WorkflowStepState::Failed,
-                    _ => WorkflowStepState::Pending,
+    /// Executes workflow steps sequentially with explicit per-step and per-workflow timeout bounds.
+    pub async fn execute_plan_with_options<P: PlatformAutomation>(
+        &mut self,
+        env: WorkflowDispatchEnv<'_, P>,
+        task_id: TaskId,
+        mut plan: WorkflowPlan,
+        token: &TaskToken,
+        options: WorkflowExecutionOptions,
+    ) -> WorkflowReport {
+        let engine = env.engine;
+        let registry = env.registry;
+        let cancellation = env.cancellation;
+        if plan.supersedes_active {
+            if let Some(prev_id) = self.active_workflow_id
+                && prev_id != plan.id
+            {
+                self.mark_superseded(prev_id);
+            }
+            if let Some(res_id) = self.resumable_plan.as_ref().map(|p| p.id)
+                && res_id != plan.id
+            {
+                self.mark_superseded(res_id);
+            }
+            self.resumable_plan = None;
+            self.superseded_before_generation =
+                self.superseded_before_generation.max(token.generation);
+        }
+
+        let already_superseded = self.is_superseded(plan.id, token.generation);
+        if !already_superseded {
+            self.active_workflow_id = Some(plan.id);
+            self.active_generation = Some(token.generation);
+            self.active_plan = Some(plan.clone());
+            self.upsert_history(WorkflowHistoryEntry {
+                workflow_id: plan.id,
+                generation: token.generation,
+                utterance: plan.utterance.clone(),
+                state: WorkflowState::Running,
+                superseded: false,
+                total_steps: plan.steps.len(),
+                completed_steps: plan.completed_steps(),
+                resumable_from_step: None,
+                cancel_reason: None,
+            });
+        }
+
+        plan.state = WorkflowState::Running;
+        let started_at = Instant::now();
+        let mut outcomes = Vec::with_capacity(plan.steps.len());
+        let mut cancelled = already_superseded || token.is_stale();
+        let mut blocked_reason = None;
+        let mut confirmation_prompt = None;
+        let mut timed_out = false;
+
+        if !cancelled {
+            let total_steps = plan.steps.len();
+            for step_idx in 0..total_steps {
+                if token.is_stale() {
+                    cancelled = true;
+                    break;
+                }
+                if matches!(plan.steps[step_idx].state, WorkflowStepState::Completed) {
+                    continue;
+                }
+
+                let remaining_wf = options
+                    .workflow_timeout
+                    .map(|limit| limit.saturating_sub(started_at.elapsed()));
+                if let Some(rem) = remaining_wf
+                    && rem.is_zero()
+                {
+                    let msg = format!(
+                        "workflow timed out after {} ms before step {}",
+                        options.workflow_timeout.expect("checked Some").as_millis(),
+                        step_idx
+                    );
+                    let action = plan.steps[step_idx].action.clone();
+                    let outcome = synthetic_failed_outcome(task_id, token.generation, action, &msg);
+                    plan.steps[step_idx].state = WorkflowStepState::Failed;
+                    plan.steps[step_idx].message = Some(msg);
+                    outcomes.push(outcome);
+                    timed_out = true;
+                    break;
+                }
+
+                plan.steps[step_idx].state = WorkflowStepState::Running;
+                if !already_superseded {
+                    self.active_plan = Some(plan.clone());
+                }
+
+                let effective_timeout = match (options.step_timeout, remaining_wf) {
+                    (Some(step_limit), Some(wf_rem)) => Some(step_limit.min(wf_rem)),
+                    (Some(step_limit), None) => Some(step_limit),
+                    (None, Some(wf_rem)) => Some(wf_rem),
+                    (None, None) => None,
                 };
+
+                let action = plan.steps[step_idx].action.clone();
+                let outcome = match effective_timeout {
+                    Some(limit) => {
+                        match tokio::time::timeout(
+                            limit,
+                            engine.execute_single(
+                                task_id,
+                                action.clone(),
+                                registry,
+                                cancellation,
+                                token,
+                            ),
+                        )
+                        .await
+                        {
+                            Ok(outcome) => outcome,
+                            Err(_elapsed) => {
+                                if token.is_stale() {
+                                    let reason = cancellation
+                                        .last_cancel_reason()
+                                        .unwrap_or_else(|| "cancelled during step".to_string());
+                                    synthetic_cancelled_outcome(
+                                        task_id,
+                                        token.generation,
+                                        action,
+                                        &reason,
+                                    )
+                                } else {
+                                    let msg = format!(
+                                        "step {} timed out after {} ms",
+                                        step_idx,
+                                        limit.as_millis()
+                                    );
+                                    timed_out = true;
+                                    synthetic_failed_outcome(
+                                        task_id,
+                                        token.generation,
+                                        action,
+                                        &msg,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    None => {
+                        engine
+                            .execute_single(task_id, action, registry, cancellation, token)
+                            .await
+                    }
+                };
+
+                let step = &mut plan.steps[step_idx];
+                step.message = Some(outcome.message.clone());
+                match &outcome.record.lifecycle {
+                    ExecutionLifecycle::Completed => {
+                        step.state = WorkflowStepState::Completed;
+                        outcomes.push(outcome);
+                        // Yield cooperatively if more steps remain so concurrent cancellation can preempt before next step.
+                        if step_idx + 1 < total_steps && !token.is_stale() {
+                            tokio::task::yield_now().await;
+                        }
+                        if token.is_stale() {
+                            cancelled = true;
+                            break;
+                        }
+                    }
+                    ExecutionLifecycle::Cancelled { .. } => {
+                        step.state = WorkflowStepState::Cancelled;
+                        outcomes.push(outcome);
+                        cancelled = true;
+                        break;
+                    }
+                    ExecutionLifecycle::Failed { .. } => {
+                        step.state = WorkflowStepState::Failed;
+                        if let VerificationStatus::Failed { ref reason } =
+                            outcome.record.verification
+                        {
+                            if reason.starts_with("BLOCKED:") {
+                                blocked_reason = Some(outcome.message.clone());
+                            } else if reason.starts_with("CONFIRM:") {
+                                confirmation_prompt = Some(outcome.message.clone());
+                            }
+                        }
+                        outcomes.push(outcome);
+                        break;
+                    }
+                    _ => {
+                        step.state = WorkflowStepState::Pending;
+                        outcomes.push(outcome);
+                    }
+                }
             }
         }
 
+        let superseded_now = self.is_superseded(plan.id, token.generation);
         let mut resumable_from_step = None;
-        if task_report.cancelled {
+
+        if cancelled {
             plan.state = WorkflowState::Cancelled;
-            for step in plan.steps.iter_mut().skip(executed_count) {
-                step.state = WorkflowStepState::Resumable;
+            if superseded_now {
+                for step in &mut plan.steps {
+                    if matches!(
+                        step.state,
+                        WorkflowStepState::Pending
+                            | WorkflowStepState::Running
+                            | WorkflowStepState::Resumable
+                    ) {
+                        step.state = WorkflowStepState::Cancelled;
+                        if step.message.is_none() {
+                            step.message = Some("superseded by replacement workflow".to_string());
+                        }
+                    }
+                }
+                if self
+                    .resumable_plan
+                    .as_ref()
+                    .is_some_and(|p| p.id == plan.id)
+                {
+                    self.resumable_plan = None;
+                }
+            } else {
+                for step in &mut plan.steps {
+                    if matches!(
+                        step.state,
+                        WorkflowStepState::Pending | WorkflowStepState::Running
+                    ) {
+                        step.state = WorkflowStepState::Resumable;
+                    }
+                }
+                resumable_from_step = plan
+                    .steps
+                    .iter()
+                    .position(|s| s.state == WorkflowStepState::Resumable);
+                if resumable_from_step.is_some() {
+                    self.resumable_plan = Some(plan.clone());
+                }
             }
-            if executed_count < plan.steps.len() {
-                resumable_from_step = Some(executed_count);
-                self.resumable_plan = Some(plan.clone());
-            }
-        } else if task_report.blocked_reason.is_some()
-            || task_report.confirmation_prompt.is_some()
+        } else if timed_out
+            || blocked_reason.is_some()
+            || confirmation_prompt.is_some()
             || plan
                 .steps
                 .iter()
                 .any(|s| s.state == WorkflowStepState::Failed)
         {
             plan.state = WorkflowState::Failed;
+            if !superseded_now {
+                self.last_failed_plan = Some(plan.clone());
+            }
         } else {
             plan.state = WorkflowState::Completed;
-            self.resumable_plan = None;
+            if !superseded_now {
+                self.resumable_plan = None;
+            }
         }
+
+        if self.active_workflow_id == Some(plan.id) {
+            self.active_workflow_id = None;
+            self.active_generation = None;
+            self.active_plan = None;
+        }
+
+        let cancel_reason = if cancelled {
+            if superseded_now {
+                Some("superseded by replacement workflow".to_string())
+            } else {
+                cancellation.last_cancel_reason()
+            }
+        } else {
+            None
+        };
+
+        self.upsert_history(WorkflowHistoryEntry {
+            workflow_id: plan.id,
+            generation: token.generation,
+            utterance: plan.utterance.clone(),
+            state: plan.state,
+            superseded: superseded_now,
+            total_steps: plan.steps.len(),
+            completed_steps: plan.completed_steps(),
+            resumable_from_step,
+            cancel_reason,
+        });
+
+        let task_report = TaskReport {
+            task_id,
+            generation: token.generation,
+            outcomes,
+            cancelled,
+            blocked_reason,
+            confirmation_prompt,
+        };
 
         WorkflowReport {
             workflow_id: plan.id,
@@ -189,5 +728,782 @@ impl WorkflowCoordinator {
             task_report,
             resumable_from_step,
         }
+    }
+
+    /// Resumes any uncompleted (`Pending` / `Resumable`) steps from `resumable_plan` under a fresh `WorkflowId` and `TaskToken`.
+    pub async fn continue_resumable<P: PlatformAutomation>(
+        &mut self,
+        engine: &ExecutionEngine<P>,
+        task_id: TaskId,
+        registry: &ApplicationRegistry,
+        cancellation: &CancellationController,
+    ) -> Option<WorkflowReport> {
+        self.continue_resumable_with_options(
+            engine,
+            task_id,
+            registry,
+            cancellation,
+            self.default_options,
+        )
+        .await
+    }
+
+    /// Resumes any uncompleted (`Pending` / `Resumable`) steps from `resumable_plan` with optional timeout bounds.
+    pub async fn continue_resumable_with_options<P: PlatformAutomation>(
+        &mut self,
+        engine: &ExecutionEngine<P>,
+        task_id: TaskId,
+        registry: &ApplicationRegistry,
+        cancellation: &CancellationController,
+        options: WorkflowExecutionOptions,
+    ) -> Option<WorkflowReport> {
+        let paused = self.resumable_plan.take()?;
+        let remaining_actions = paused.remaining_actions();
+        if remaining_actions.is_empty() {
+            return None;
+        }
+
+        let (resume_plan, fresh_token) =
+            self.begin_workflow(paused.utterance, remaining_actions, false, cancellation);
+
+        let report = self
+            .execute_plan_with_options(
+                WorkflowDispatchEnv::new(engine, registry, cancellation),
+                task_id,
+                resume_plan,
+                &fresh_token,
+                options,
+            )
+            .await;
+
+        Some(report)
+    }
+
+    fn record_superseded_id(&mut self, workflow_id: WorkflowId) {
+        if !self.superseded_workflows.contains(&workflow_id) {
+            if self.superseded_workflows.len() >= MAX_SUPERSEDED_TRACKING {
+                self.superseded_workflows.pop_front();
+            }
+            self.superseded_workflows.push_back(workflow_id);
+        }
+    }
+
+    fn upsert_history(&mut self, entry: WorkflowHistoryEntry) {
+        if let Some(existing) = self
+            .history
+            .iter_mut()
+            .find(|h| h.workflow_id == entry.workflow_id)
+        {
+            *existing = entry;
+            return;
+        }
+        if self.history.len() >= MAX_WORKFLOW_HISTORY {
+            self.history.pop_front();
+        }
+        self.history.push_back(entry);
+    }
+}
+
+fn synthetic_failed_outcome(
+    task_id: TaskId,
+    generation: u64,
+    kind: ActionKind,
+    reason: &str,
+) -> ActionOutcome {
+    let mut record = ActionRecord::new(ActionId(0), task_id, generation, kind);
+    record.transition(ExecutionLifecycle::Failed {
+        error: reason.to_string(),
+    });
+    record.verification = VerificationStatus::Failed {
+        reason: reason.to_string(),
+    };
+    record.timestamps.completed_at = Some(Instant::now());
+    let latencies = record.timestamps.breakdown();
+    ActionOutcome {
+        record,
+        message: reason.to_string(),
+        latencies,
+    }
+}
+
+fn synthetic_cancelled_outcome(
+    task_id: TaskId,
+    generation: u64,
+    kind: ActionKind,
+    reason: &str,
+) -> ActionOutcome {
+    let mut record = ActionRecord::new(ActionId(0), task_id, generation, kind);
+    record.transition(ExecutionLifecycle::Cancelled {
+        reason: reason.to_string(),
+    });
+    record.verification = VerificationStatus::Skipped {
+        reason: reason.to_string(),
+    };
+    record.timestamps.completed_at = Some(Instant::now());
+    let latencies = record.timestamps.breakdown();
+    ActionOutcome {
+        record,
+        message: format!("Cancelled: {reason}"),
+        latencies,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::automation::platform::{
+        AutomationError, LaunchResult, PlatformCapabilities, WindowInfo, WindowQuery,
+    };
+    use crate::config::{ApplicationsConfig, GeneralConfig, SafetyConfig, built_in_app_defaults};
+    use crate::execution::action::KeyChord;
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex};
+    use tokio::sync::Notify;
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum RecordedCall {
+        Launch { exe: PathBuf, args: Vec<String> },
+        OpenFolder(PathBuf),
+        OpenFile(PathBuf),
+        FocusWindow(isize),
+        CloseWindow(isize),
+        TypeText(String),
+        PressKey(String),
+    }
+
+    #[derive(Default)]
+    struct MockPlatform {
+        calls: Mutex<Vec<RecordedCall>>,
+        windows: Mutex<Vec<WindowInfo>>,
+        foreground: Mutex<Option<WindowInfo>>,
+        find_window_notify: Mutex<Option<Arc<Notify>>>,
+    }
+
+    impl MockPlatform {
+        fn new() -> Arc<Self> {
+            Arc::new(Self::default())
+        }
+
+        fn set_find_window_notify(&self, notify: Arc<Notify>) {
+            *self.find_window_notify.lock().unwrap() = Some(notify);
+        }
+
+        fn calls_snapshot(&self) -> Vec<RecordedCall> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    impl PlatformAutomation for MockPlatform {
+        fn capabilities(&self) -> PlatformCapabilities {
+            PlatformCapabilities {
+                platform_name: "mock-workflow-test",
+                can_launch_apps: true,
+                can_enumerate_windows: true,
+                can_focus_windows: true,
+                can_inject_input: true,
+                can_read_accessibility_tree: true,
+                can_capture_global_ptt: true,
+                notes: "In-memory unit test mock",
+            }
+        }
+
+        fn launch_application(
+            &self,
+            executable: &Path,
+            args: &[String],
+        ) -> Result<LaunchResult, AutomationError> {
+            self.calls.lock().unwrap().push(RecordedCall::Launch {
+                exe: executable.to_path_buf(),
+                args: args.to_vec(),
+            });
+
+            let proc_name = executable
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("mock.exe")
+                .to_string();
+            let win = WindowInfo {
+                hwnd: 1000 + self.windows.lock().unwrap().len() as isize,
+                pid: 4200,
+                process_name: proc_name.clone(),
+                exe_path: Some(executable.to_path_buf()),
+                title: proc_name,
+                class_name: "MockWindow".to_string(),
+                is_visible: true,
+                is_minimized: false,
+                is_elevated: false,
+            };
+            self.windows.lock().unwrap().push(win.clone());
+            *self.foreground.lock().unwrap() = Some(win);
+
+            Ok(LaunchResult {
+                pid: Some(4200),
+                launched_target: executable.to_path_buf(),
+            })
+        }
+
+        fn open_folder(&self, path: &Path) -> Result<(), AutomationError> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(RecordedCall::OpenFolder(path.to_path_buf()));
+            Ok(())
+        }
+
+        fn open_file(&self, path: &Path) -> Result<(), AutomationError> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(RecordedCall::OpenFile(path.to_path_buf()));
+            Ok(())
+        }
+
+        fn enumerate_windows(&self) -> Result<Vec<WindowInfo>, AutomationError> {
+            if let Some(notify) = self.find_window_notify.lock().unwrap().as_ref() {
+                notify.notify_one();
+            }
+            Ok(self.windows.lock().unwrap().clone())
+        }
+
+        fn foreground_window(&self) -> Result<Option<WindowInfo>, AutomationError> {
+            Ok(self.foreground.lock().unwrap().clone())
+        }
+
+        fn focus_window(&self, hwnd: isize) -> Result<WindowInfo, AutomationError> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(RecordedCall::FocusWindow(hwnd));
+            let wins = self.windows.lock().unwrap();
+            let found = wins
+                .iter()
+                .find(|w| w.hwnd == hwnd)
+                .cloned()
+                .ok_or_else(|| AutomationError::WindowNotFound(hwnd.to_string()))?;
+            *self.foreground.lock().unwrap() = Some(found.clone());
+            Ok(found)
+        }
+
+        fn close_window(&self, hwnd: isize) -> Result<(), AutomationError> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(RecordedCall::CloseWindow(hwnd));
+            Ok(())
+        }
+
+        fn type_text(
+            &self,
+            text: &str,
+            _expected_target: Option<&WindowQuery>,
+        ) -> Result<(), AutomationError> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(RecordedCall::TypeText(text.to_string()));
+            Ok(())
+        }
+
+        fn press_key(
+            &self,
+            chord: &KeyChord,
+            _expected_target: Option<&WindowQuery>,
+        ) -> Result<(), AutomationError> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(RecordedCall::PressKey(chord.to_string()));
+            Ok(())
+        }
+    }
+
+    fn test_registry() -> ApplicationRegistry {
+        let cfg = ApplicationsConfig {
+            applications: built_in_app_defaults(),
+            folders: BTreeMap::new(),
+        };
+        let mut discovered = BTreeMap::new();
+        discovered.insert(
+            "chrome".to_string(),
+            (PathBuf::from(r"C:\MockApps\chrome.exe"), "mock".to_string()),
+        );
+        discovered.insert(
+            "edge".to_string(),
+            (PathBuf::from(r"C:\MockApps\msedge.exe"), "mock".to_string()),
+        );
+        discovered.insert(
+            "notepad".to_string(),
+            (
+                PathBuf::from(r"C:\MockApps\notepad.exe"),
+                "mock".to_string(),
+            ),
+        );
+        ApplicationRegistry::from_config(&cfg, &discovered)
+    }
+
+    fn test_engine(platform: Arc<MockPlatform>) -> ExecutionEngine<MockPlatform> {
+        ExecutionEngine::new(platform, GeneralConfig::default(), SafetyConfig::default())
+    }
+
+    #[tokio::test]
+    async fn sequential_execution_open_then_search_completes_in_order() {
+        let platform = MockPlatform::new();
+        let engine = test_engine(platform.clone());
+        let registry = test_registry();
+        let cancellation = CancellationController::new();
+        let mut coordinator = WorkflowCoordinator::new();
+
+        let (plan, token) = coordinator.begin_workflow(
+            "Open Chrome and search React",
+            vec![
+                ActionKind::OpenApplication {
+                    app_id: "chrome".to_string(),
+                    args: Vec::new(),
+                },
+                ActionKind::SearchWeb {
+                    query: "React".to_string(),
+                    browser_id: "chrome".to_string(),
+                },
+            ],
+            false,
+            &cancellation,
+        );
+
+        let report = coordinator
+            .execute_plan(&engine, TaskId(1), plan, &registry, &cancellation, &token)
+            .await;
+
+        assert!(report.is_completed());
+        assert!(!report.is_cancelled());
+        assert!(!report.is_resumable());
+        assert_eq!(report.plan.state, WorkflowState::Completed);
+        assert_eq!(report.plan.steps.len(), 2);
+        assert_eq!(report.plan.steps[0].state, WorkflowStepState::Completed);
+        assert_eq!(report.plan.steps[1].state, WorkflowStepState::Completed);
+        assert!(coordinator.resumable_plan().is_none());
+        assert!(coordinator.active_workflow_id().is_none());
+
+        let calls = platform.calls_snapshot();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(
+            calls[0],
+            RecordedCall::Launch {
+                exe: PathBuf::from(r"C:\MockApps\chrome.exe"),
+                args: Vec::new(),
+            }
+        );
+        match &calls[1] {
+            RecordedCall::Launch { exe, args } => {
+                assert_eq!(exe, &PathBuf::from(r"C:\MockApps\chrome.exe"));
+                assert_eq!(args.len(), 1);
+                assert!(args[0].contains("React"));
+            }
+            other => panic!("expected SearchWeb launch, got {other:?}"),
+        }
+
+        assert_eq!(coordinator.history().len(), 1);
+        assert_eq!(coordinator.history()[0].state, WorkflowState::Completed);
+        assert_eq!(coordinator.history()[0].completed_steps, 2);
+    }
+
+    #[tokio::test]
+    async fn mid_workflow_concurrent_stop_sets_resumable_and_continue_finishes_only_remaining_step()
+    {
+        let platform = MockPlatform::new();
+        let entered_wait = Arc::new(Notify::new());
+        platform.set_find_window_notify(Arc::clone(&entered_wait));
+
+        let engine = test_engine(platform.clone());
+        let registry = test_registry();
+        let cancellation = CancellationController::new();
+        let mut coordinator = WorkflowCoordinator::new();
+
+        let (plan, token) = coordinator.begin_workflow(
+            "Open Chrome, wait for Notepad, and search React",
+            vec![
+                ActionKind::OpenApplication {
+                    app_id: "chrome".to_string(),
+                    args: Vec::new(),
+                },
+                ActionKind::WaitForWindow {
+                    app_id: "notepad".to_string(),
+                    timeout_ms: 2000,
+                },
+                ActionKind::SearchWeb {
+                    query: "React".to_string(),
+                    browser_id: "chrome".to_string(),
+                },
+            ],
+            false,
+            &cancellation,
+        );
+        let original_id = plan.id;
+
+        let cancel_handle = cancellation.clone();
+        let stopper = tokio::spawn(async move {
+            entered_wait.notified().await;
+            cancel_handle.cancel_active("user stop")
+        });
+
+        let report = coordinator
+            .execute_plan(&engine, TaskId(1), plan, &registry, &cancellation, &token)
+            .await;
+        let stop_gen = stopper.await.unwrap();
+        assert!(stop_gen > token.generation);
+
+        assert!(report.is_cancelled());
+        assert_eq!(report.plan.state, WorkflowState::Cancelled);
+        assert_eq!(report.plan.steps[0].state, WorkflowStepState::Completed);
+        assert_eq!(report.plan.steps[1].state, WorkflowStepState::Cancelled);
+        assert_eq!(report.plan.steps[2].state, WorkflowStepState::Resumable);
+        assert_eq!(report.resumable_from_step, Some(2));
+        assert!(coordinator.resumable_plan().is_some());
+
+        // Only step 0 launched before Stop.
+        assert_eq!(platform.calls_snapshot().len(), 1);
+
+        // Now "Continue" resumes ONLY step 2 without re-running step 0!
+        let resumed = coordinator
+            .continue_resumable(&engine, TaskId(2), &registry, &cancellation)
+            .await
+            .expect("resumable workflow should exist");
+
+        assert_ne!(resumed.workflow_id, original_id);
+        assert!(resumed.is_completed());
+        assert_eq!(resumed.plan.steps.len(), 1);
+        assert_eq!(resumed.plan.steps[0].state, WorkflowStepState::Completed);
+        assert!(matches!(
+            resumed.plan.steps[0].action,
+            ActionKind::SearchWeb { .. }
+        ));
+        assert!(coordinator.resumable_plan().is_none());
+
+        // Total launches: step 0 once + step 2 once = 2 (step 0 was NOT re-run).
+        let calls = platform.calls_snapshot();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(
+            calls[0],
+            RecordedCall::Launch {
+                exe: PathBuf::from(r"C:\MockApps\chrome.exe"),
+                args: Vec::new(),
+            }
+        );
+        match &calls[1] {
+            RecordedCall::Launch { args, .. } => {
+                assert!(args[0].contains("React"));
+            }
+            other => panic!("expected SearchWeb launch, got {other:?}"),
+        }
+
+        // Subsequent "Continue" returns None cleanly.
+        assert!(
+            coordinator
+                .continue_resumable(&engine, TaskId(3), &registry, &cancellation)
+                .await
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_active_before_step_2_preserves_resumable_and_continues_remaining_step() {
+        let platform = MockPlatform::new();
+        let engine = test_engine(platform.clone());
+        let registry = test_registry();
+        let cancellation = CancellationController::new();
+        let mut coordinator = WorkflowCoordinator::new();
+
+        // First pause an active 2-step workflow via cancel_active.
+        let (paused_plan, paused_token) = coordinator.begin_workflow(
+            "Open Chrome and search React",
+            vec![
+                ActionKind::OpenApplication {
+                    app_id: "chrome".to_string(),
+                    args: Vec::new(),
+                },
+                ActionKind::SearchWeb {
+                    query: "React".to_string(),
+                    browser_id: "chrome".to_string(),
+                },
+            ],
+            false,
+            &cancellation,
+        );
+
+        let new_gen = coordinator.cancel_active(&cancellation, "Stop");
+        assert!(new_gen > paused_token.generation);
+        assert!(paused_token.is_stale());
+        assert!(coordinator.resumable_plan().is_some());
+
+        // Even if the stale pre-stop plan arrives at execute_plan, no actions execute.
+        let stale_report = coordinator
+            .execute_plan(
+                &engine,
+                TaskId(1),
+                paused_plan,
+                &registry,
+                &cancellation,
+                &paused_token,
+            )
+            .await;
+        assert!(stale_report.is_cancelled());
+        assert_eq!(
+            stale_report.plan.steps[0].state,
+            WorkflowStepState::Resumable
+        );
+        assert_eq!(
+            stale_report.plan.steps[1].state,
+            WorkflowStepState::Resumable
+        );
+        assert_eq!(platform.calls_snapshot().len(), 0);
+
+        let resumed = coordinator
+            .continue_resumable(&engine, TaskId(2), &registry, &cancellation)
+            .await
+            .expect("paused steps should resume");
+        assert!(resumed.is_completed());
+        assert_eq!(platform.calls_snapshot().len(), 2);
+        assert!(coordinator.resumable_plan().is_none());
+    }
+
+    #[tokio::test]
+    async fn superseding_replacement_invalidates_obsolete_token_and_clears_resumable() {
+        let platform = MockPlatform::new();
+        let engine = test_engine(platform.clone());
+        let registry = test_registry();
+        let cancellation = CancellationController::new();
+        let mut coordinator = WorkflowCoordinator::new();
+
+        // Start Chrome workflow and stop it so it has resumable state.
+        let (chrome_plan, chrome_token) = coordinator.begin_workflow(
+            "Open Chrome and search React",
+            vec![
+                ActionKind::OpenApplication {
+                    app_id: "chrome".to_string(),
+                    args: Vec::new(),
+                },
+                ActionKind::SearchWeb {
+                    query: "React".to_string(),
+                    browser_id: "chrome".to_string(),
+                },
+            ],
+            false,
+            &cancellation,
+        );
+        coordinator.cancel_active(&cancellation, "Stop");
+        assert!(coordinator.resumable_plan().is_some());
+
+        // User corrects: "Actually, use Edge instead" (supersedes_active = true).
+        let (edge_plan, edge_token) = coordinator.begin_workflow(
+            "Actually, use Edge instead",
+            vec![ActionKind::SearchWeb {
+                query: "React".to_string(),
+                browser_id: "edge".to_string(),
+            }],
+            true,
+            &cancellation,
+        );
+
+        assert!(chrome_token.is_stale());
+        assert!(!edge_token.is_stale());
+        assert!(coordinator.is_superseded(chrome_plan.id, chrome_plan.generation));
+        assert!(coordinator.resumable_plan().is_none());
+        assert_eq!(coordinator.active_workflow_id(), Some(edge_plan.id));
+        assert_eq!(coordinator.active_generation(), Some(edge_token.generation));
+
+        // Late execution of the obsolete Chrome workflow must NOT run and must NOT become resumable.
+        let stale_report = coordinator
+            .execute_plan(
+                &engine,
+                TaskId(1),
+                chrome_plan,
+                &registry,
+                &cancellation,
+                &chrome_token,
+            )
+            .await;
+        assert!(stale_report.is_cancelled());
+        assert!(!stale_report.is_resumable());
+        assert_eq!(
+            stale_report.plan.steps[0].state,
+            WorkflowStepState::Cancelled
+        );
+        assert_eq!(
+            stale_report.plan.steps[1].state,
+            WorkflowStepState::Cancelled
+        );
+        assert!(coordinator.resumable_plan().is_none());
+        assert_eq!(coordinator.active_workflow_id(), Some(edge_plan.id));
+        assert!(platform.calls_snapshot().is_empty());
+
+        // Replacement Edge workflow executes cleanly.
+        let edge_report = coordinator
+            .execute_plan(
+                &engine,
+                TaskId(2),
+                edge_plan,
+                &registry,
+                &cancellation,
+                &edge_token,
+            )
+            .await;
+        assert!(edge_report.is_completed());
+        let calls = platform.calls_snapshot();
+        assert_eq!(calls.len(), 1);
+        match &calls[0] {
+            RecordedCall::Launch { exe, args } => {
+                assert_eq!(exe, &PathBuf::from(r"C:\MockApps\msedge.exe"));
+                assert!(args[0].contains("React"));
+            }
+            other => panic!("expected Edge launch, got {other:?}"),
+        }
+
+        // "Continue" must NOT resurrect the superseded Chrome workflow.
+        assert!(
+            coordinator
+                .continue_resumable(&engine, TaskId(3), &registry, &cancellation)
+                .await
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn blocked_step_halts_with_failed_state_and_preserves_recoverable_state() {
+        let platform = MockPlatform::new();
+        let engine = test_engine(platform.clone());
+        let registry = test_registry();
+        let cancellation = CancellationController::new();
+        let mut coordinator = WorkflowCoordinator::new();
+
+        // Establish an earlier resumable workflow first.
+        let (_paused, _paused_tok) = coordinator.begin_workflow(
+            "Open Notepad",
+            vec![ActionKind::OpenApplication {
+                app_id: "notepad".to_string(),
+                args: Vec::new(),
+            }],
+            false,
+            &cancellation,
+        );
+        coordinator.cancel_active(&cancellation, "Stop");
+        let saved_resumable_id = coordinator.resumable_plan().unwrap().id;
+
+        // Now run a workflow whose second step is blocked by SafetyPolicy and has a third trailing step.
+        let (plan, token) = coordinator.begin_workflow(
+            "Open Chrome, run shell, then search",
+            vec![
+                ActionKind::OpenApplication {
+                    app_id: "chrome".to_string(),
+                    args: Vec::new(),
+                },
+                ActionKind::RunShellCommand {
+                    command: "rm -rf /".to_string(),
+                },
+                ActionKind::SearchWeb {
+                    query: "React".to_string(),
+                    browser_id: "chrome".to_string(),
+                },
+            ],
+            false,
+            &cancellation,
+        );
+
+        let report = coordinator
+            .execute_plan(&engine, TaskId(10), plan, &registry, &cancellation, &token)
+            .await;
+
+        assert!(report.is_failed());
+        assert!(!report.is_cancelled());
+        assert_eq!(report.plan.state, WorkflowState::Failed);
+        assert!(report.task_report.blocked_reason.is_some());
+        assert_eq!(report.plan.steps[0].state, WorkflowStepState::Completed);
+        assert_eq!(report.plan.steps[1].state, WorkflowStepState::Failed);
+        assert_eq!(report.plan.steps[2].state, WorkflowStepState::Pending);
+
+        // Trailing step 2 never executed.
+        assert_eq!(platform.calls_snapshot().len(), 1);
+
+        // Recoverable state preserved: last_failed_plan recorded AND prior resumable_plan intact.
+        assert_eq!(
+            coordinator.last_failed_plan().map(|p| p.id),
+            Some(report.workflow_id)
+        );
+        assert_eq!(
+            coordinator.resumable_plan().map(|p| p.id),
+            Some(saved_resumable_id)
+        );
+    }
+
+    #[tokio::test]
+    async fn step_timeout_halts_cleanly_without_waiting_full_window_timeout() {
+        let platform = MockPlatform::new();
+        let engine = test_engine(platform);
+        let registry = test_registry();
+        let cancellation = CancellationController::new();
+        let mut coordinator = WorkflowCoordinator::new();
+
+        let (plan, token) = coordinator.begin_workflow(
+            "Wait for Notepad with tight timeout",
+            vec![ActionKind::WaitForWindow {
+                app_id: "notepad".to_string(),
+                timeout_ms: 5000,
+            }],
+            false,
+            &cancellation,
+        );
+
+        let report = coordinator
+            .execute_plan_with_options(
+                WorkflowDispatchEnv::new(&engine, &registry, &cancellation),
+                TaskId(20),
+                plan,
+                &token,
+                WorkflowExecutionOptions::new().with_step_timeout(Duration::from_millis(35)),
+            )
+            .await;
+
+        assert!(report.is_failed());
+        assert_eq!(report.plan.steps[0].state, WorkflowStepState::Failed);
+        assert!(
+            report.plan.steps[0]
+                .message
+                .as_deref()
+                .is_some_and(|m| m.contains("timed out"))
+        );
+    }
+
+    #[tokio::test]
+    async fn history_is_bounded_to_max_workflow_history() {
+        let platform = MockPlatform::new();
+        let engine = test_engine(platform);
+        let registry = test_registry();
+        let cancellation = CancellationController::new();
+        let mut coordinator = WorkflowCoordinator::new();
+
+        for idx in 1..=10u64 {
+            let (plan, token) = coordinator.begin_workflow(
+                format!("Open notepad #{idx}"),
+                vec![ActionKind::OpenApplication {
+                    app_id: "notepad".to_string(),
+                    args: Vec::new(),
+                }],
+                false,
+                &cancellation,
+            );
+            let report = coordinator
+                .execute_plan(&engine, TaskId(idx), plan, &registry, &cancellation, &token)
+                .await;
+            assert!(report.is_completed());
+        }
+
+        assert_eq!(coordinator.history().len(), MAX_WORKFLOW_HISTORY);
+        assert_eq!(
+            coordinator.history().front().unwrap().utterance,
+            "Open notepad #3"
+        );
+        assert_eq!(
+            coordinator.history().back().unwrap().utterance,
+            "Open notepad #10"
+        );
     }
 }

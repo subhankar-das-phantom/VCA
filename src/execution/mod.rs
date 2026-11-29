@@ -12,6 +12,7 @@ pub use cancellation::{CancellationController, TaskToken};
 pub use engine::ExecutionEngine;
 pub use result::{ActionOutcome, ExecutionError, TaskReport};
 pub use workflow::{
-    WorkflowCoordinator, WorkflowId, WorkflowPlan, WorkflowReport, WorkflowState, WorkflowStep,
+    MAX_WORKFLOW_HISTORY, WorkflowCoordinator, WorkflowDispatchEnv, WorkflowExecutionOptions,
+    WorkflowHistoryEntry, WorkflowId, WorkflowPlan, WorkflowReport, WorkflowState, WorkflowStep,
     WorkflowStepState,
 };
