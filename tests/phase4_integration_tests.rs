@@ -1,0 +1,950 @@
+mod common;
+
+use common::{MockPlatform, RecordedCall, build_test_registry, default_test_config};
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+use vca::automation::controls::{
+    EditableControlValidator, EditableResolution, EditableTargetSelector,
+};
+use vca::automation::ide::{IdeKind, IdePromptResolution, IdeTargetResolver};
+use vca::automation::platform::{
+    AutomationError, EditableControlInfo, LaunchResult, PlatformAutomation, PlatformCapabilities,
+    UiAutomationBackend, UiaSearchOptions, WindowInfo, WindowQuery,
+};
+use vca::automation::readiness::WindowReadinessTracker;
+use vca::automation::windows::uia::WindowsUiaWorker;
+use vca::conversation::{
+    ConversationMode, ConversationState, DictationSessionManager, DictationSessionState,
+    DictationTarget,
+};
+use vca::diagnostics::compute_stats_ms;
+use vca::execution::action::{
+    ActionKind, ExecutionLifecycle, KeyChord, KeyCode, TaskId, VerificationStatus,
+};
+use vca::execution::cancellation::CancellationController;
+use vca::execution::engine::ExecutionEngine;
+use vca::intent::{DeterministicParser, ParsedIntent};
+use vca::planner::VcaSession;
+
+// ---------------------------------------------------------------------------
+// Test fixtures & adversarial platform wrappers
+// ---------------------------------------------------------------------------
+
+fn make_window(
+    hwnd: isize,
+    pid: u32,
+    process_name: &str,
+    title: &str,
+    is_elevated: bool,
+) -> WindowInfo {
+    WindowInfo {
+        hwnd,
+        pid,
+        process_name: process_name.to_string(),
+        exe_path: None,
+        title: title.to_string(),
+        class_name: "Chrome_WidgetWin_1".to_string(),
+        is_visible: true,
+        is_minimized: false,
+        is_elevated,
+    }
+}
+
+fn make_edit_control(
+    name: &str,
+    automation_id: &str,
+    has_keyboard_focus: bool,
+) -> EditableControlInfo {
+    EditableControlInfo {
+        name: name.to_string(),
+        automation_id: automation_id.to_string(),
+        control_type: "Edit".to_string(),
+        class_name: "Edit".to_string(),
+        is_enabled: true,
+        is_offscreen: false,
+        is_keyboard_focusable: true,
+        has_keyboard_focus,
+        is_read_only: false,
+        is_password: false,
+        supports_text_or_value: true,
+        hwnd: 1001,
+        pid: 4200,
+        runtime_id: vec![42, 1001],
+    }
+}
+
+/// Platform wrapper that simulates:
+/// 1. Delayed window spawn on launch (so launch does NOT immediately put the window in foreground).
+/// 2. Win32 UIPI elevation guard refusing input into elevated foreground windows.
+struct GuardedMockPlatform {
+    inner: Arc<MockPlatform>,
+    delay_launch_window: AtomicBool,
+}
+
+impl GuardedMockPlatform {
+    fn new(delay_launch_window: bool) -> Arc<Self> {
+        Arc::new(Self {
+            inner: MockPlatform::new(),
+            delay_launch_window: AtomicBool::new(delay_launch_window),
+        })
+    }
+
+    fn verify_not_elevated(&self) -> Result<(), AutomationError> {
+        if let Some(fg) = self.inner.foreground_window()?
+            && fg.is_elevated
+        {
+            let title = if fg.title.is_empty() {
+                fg.process_name
+            } else {
+                fg.title
+            };
+            return Err(AutomationError::ElevatedTargetBlocked { title });
+        }
+        Ok(())
+    }
+}
+
+impl PlatformAutomation for GuardedMockPlatform {
+    fn capabilities(&self) -> PlatformCapabilities {
+        self.inner.capabilities()
+    }
+
+    fn launch_application(
+        &self,
+        executable: &Path,
+        args: &[String],
+    ) -> Result<LaunchResult, AutomationError> {
+        if self.delay_launch_window.load(Ordering::Acquire) {
+            self.inner.calls.lock().unwrap().push(RecordedCall::Launch {
+                exe: executable.to_path_buf(),
+                args: args.to_vec(),
+            });
+            return Ok(LaunchResult {
+                pid: Some(4200),
+                launched_target: executable.to_path_buf(),
+            });
+        }
+        self.inner.launch_application(executable, args)
+    }
+
+    fn open_folder(&self, path: &Path) -> Result<(), AutomationError> {
+        self.inner.open_folder(path)
+    }
+
+    fn open_file(&self, path: &Path) -> Result<(), AutomationError> {
+        self.inner.open_file(path)
+    }
+
+    fn enumerate_windows(&self) -> Result<Vec<WindowInfo>, AutomationError> {
+        self.inner.enumerate_windows()
+    }
+
+    fn foreground_window(&self) -> Result<Option<WindowInfo>, AutomationError> {
+        self.inner.foreground_window()
+    }
+
+    fn focus_window(&self, hwnd: isize) -> Result<WindowInfo, AutomationError> {
+        self.inner.focus_window(hwnd)
+    }
+
+    fn close_window(&self, hwnd: isize) -> Result<(), AutomationError> {
+        self.inner.close_window(hwnd)
+    }
+
+    fn type_text(
+        &self,
+        text: &str,
+        expected_target: Option<&WindowQuery>,
+    ) -> Result<(), AutomationError> {
+        self.verify_not_elevated()?;
+        self.inner.type_text(text, expected_target)
+    }
+
+    fn press_key(
+        &self,
+        chord: &KeyChord,
+        expected_target: Option<&WindowQuery>,
+    ) -> Result<(), AutomationError> {
+        self.verify_not_elevated()?;
+        self.inner.press_key(chord, expected_target)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 1: Never type merely after launch (readiness + focus verification)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn test1_readiness_waits_for_delayed_window_creation() {
+    let platform = MockPlatform::new();
+    let reg = build_test_registry(None);
+    let chrome = reg.resolve_app("chrome").expect("chrome registered");
+    let query = chrome.to_window_query(None);
+
+    let cancellation = CancellationController::new();
+    let token = cancellation.begin_task(None);
+
+    let platform_bg = platform.clone();
+    let spawner = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        platform_bg.add_window(make_window(
+            2001,
+            5100,
+            "chrome.exe",
+            "New Tab - Google Chrome",
+            false,
+        ));
+    });
+
+    let verification = WindowReadinessTracker::wait_for_ready(&*platform, &query, 1500, 15, &token)
+        .await
+        .expect("delayed Chrome window should become ready");
+
+    spawner.await.expect("spawner task completes");
+    assert_eq!(verification.window.hwnd, 2001);
+    assert_eq!(verification.window.process_name, "chrome.exe");
+    assert!(
+        verification.elapsed_ms >= 25.0,
+        "expected readiness waiter to poll across delay, elapsed_ms={:.2}",
+        verification.elapsed_ms
+    );
+}
+
+#[tokio::test]
+async fn test1_readiness_fails_cleanly_on_timeout_and_cancellation() {
+    let platform = MockPlatform::new();
+    let reg = build_test_registry(None);
+    let query = reg
+        .resolve_app("chrome")
+        .expect("chrome registered")
+        .to_window_query(None);
+
+    let cancellation = CancellationController::new();
+    let timeout_token = cancellation.begin_task(None);
+
+    // 1. Timeout when window never appears.
+    let timeout_err =
+        WindowReadinessTracker::wait_for_ready(&*platform, &query, 60, 15, &timeout_token)
+            .await
+            .expect_err("missing window must return WaitTimeout");
+    assert!(
+        matches!(
+            timeout_err,
+            AutomationError::WaitTimeout { ref target, timeout_ms: 60 } if target == "chrome"
+        ),
+        "expected WaitTimeout for chrome, got {timeout_err:?}"
+    );
+
+    // 2. Stale/cancelled token before polling starts -> UiaCancelled.
+    let stale_token = cancellation.begin_task(None);
+    cancellation.cancel_active("user stop");
+    let cancel_err =
+        WindowReadinessTracker::wait_for_ready(&*platform, &query, 1000, 15, &stale_token)
+            .await
+            .expect_err("stale token must fail immediately with UiaCancelled");
+    assert!(
+        matches!(cancel_err, AutomationError::UiaCancelled(_)),
+        "expected UiaCancelled, got {cancel_err:?}"
+    );
+
+    // 3. Cancellation mid-wait -> interrupts wait cleanly with UiaCancelled.
+    let live_token = cancellation.begin_task(None);
+    let cancel_clone = cancellation.clone();
+    let canceller = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(35)).await;
+        cancel_clone.cancel_active("mid-wait stop");
+    });
+
+    let t0 = Instant::now();
+    let interrupted =
+        WindowReadinessTracker::wait_for_ready(&*platform, &query, 2000, 20, &live_token)
+            .await
+            .expect_err("mid-wait cancellation must return UiaCancelled");
+    canceller.await.expect("canceller task completes");
+    assert!(matches!(interrupted, AutomationError::UiaCancelled(_)));
+    assert!(
+        t0.elapsed() < Duration::from_millis(800),
+        "cancellation should abort promptly, took {:?}",
+        t0.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn test1_never_types_after_launch_when_foreground_mismatches() {
+    let guarded = GuardedMockPlatform::new(true);
+    let reg = build_test_registry(None);
+    let cfg = default_test_config();
+
+    // Another window (Notepad) holds foreground before/during Chrome launch.
+    guarded.inner.add_window(make_window(
+        3001,
+        6100,
+        "notepad.exe",
+        "Untitled - Notepad",
+        false,
+    ));
+
+    // Verify parser plans OpenApplication before TypeText for "Open Chrome and type hello".
+    let parsed = DeterministicParser::parse(
+        "Open Chrome and type hello world",
+        false,
+        &vca::conversation::TaskContext::default(),
+        &reg,
+        &cfg.general.default_browser,
+    );
+    match &parsed {
+        ParsedIntent::Actions { actions, .. } => {
+            let open_idx = actions
+                .iter()
+                .position(|a| matches!(a, ActionKind::OpenApplication { app_id, .. } if app_id == "chrome"))
+                .expect("plan must include OpenApplication(chrome)");
+            let type_idx = actions
+                .iter()
+                .position(
+                    |a| matches!(a, ActionKind::TypeText { text, .. } if text == "hello world"),
+                )
+                .expect("plan must include TypeText");
+            assert!(open_idx < type_idx, "launch must precede typing");
+        }
+        other => panic!("expected Actions for compound launch+type, got {other:?}"),
+    }
+
+    // Direct platform call rejects mismatched foreground with 0 keystrokes dispatched.
+    let chrome_query = reg
+        .resolve_app("chrome")
+        .expect("chrome registered")
+        .to_window_query(None);
+    let direct_err = guarded
+        .type_text("should never reach notepad", Some(&chrome_query))
+        .expect_err("mismatched foreground must reject type_text");
+    assert!(matches!(
+        direct_err,
+        AutomationError::WrongForegroundWindow { .. }
+    ));
+
+    // Engine execution: launch occurs, but TypeText is refused because Chrome is NOT ready/focused.
+    let engine = ExecutionEngine::new(guarded.clone(), cfg.general, cfg.safety);
+    let cancellation = CancellationController::new();
+    let token = cancellation.begin_task(None);
+    let actions = vec![
+        ActionKind::OpenApplication {
+            app_id: "chrome".to_string(),
+            args: vec![],
+        },
+        ActionKind::TypeText {
+            text: "hello world".to_string(),
+            expected_app_id: Some("chrome".to_string()),
+        },
+    ];
+
+    let report = engine
+        .execute_plan(TaskId(101), actions, &reg, &cancellation, &token)
+        .await;
+    assert_eq!(report.outcomes.len(), 2);
+    assert!(report.outcomes[0].is_completed());
+    assert!(
+        matches!(
+            &report.outcomes[1].record.lifecycle,
+            ExecutionLifecycle::Failed { error } if error.contains("foreground window mismatch")
+        ),
+        "expected foreground mismatch failure, got {:?}",
+        report.outcomes[1].record.lifecycle
+    );
+
+    let calls = guarded.inner.take_calls();
+    assert_eq!(calls.len(), 1);
+    assert!(matches!(calls[0], RecordedCall::Launch { .. }));
+    assert!(
+        !calls
+            .iter()
+            .any(|c| matches!(c, RecordedCall::TypeText(_) | RecordedCall::PressKey(_))),
+        "zero keystrokes may be dispatched when foreground mismatches: {calls:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Test 2: Multiple plausible editable controls -> Ambiguity refusal
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test2_multiple_unfocused_controls_refuse_ambiguity_and_never_guess_first() {
+    let ctrl_a = make_edit_control("Address Bar", "address-bar", false);
+    let ctrl_b = make_edit_control("Search Box", "search-box", false);
+    let controls = vec![ctrl_a.clone(), ctrl_b.clone()];
+
+    // Unfocused with no hint -> MUST return Ambiguous (never pick candidate [0]).
+    for prefer_focused in [true, false] {
+        let selector = EditableTargetSelector {
+            app_id: "chrome".to_string(),
+            label_hint: None,
+            prefer_focused,
+            allow_password_fields: false,
+        };
+        let res = EditableControlValidator::resolve_candidates(&controls, &selector)
+            .expect("validator should not error on ambiguity");
+        match res {
+            EditableResolution::Ambiguous { prompt, candidates } => {
+                assert!(!prompt.is_empty());
+                assert_eq!(candidates.len(), 2);
+                assert_eq!(candidates[0].automation_id, "address-bar");
+                assert_eq!(candidates[1].automation_id, "search-box");
+            }
+            other => panic!("expected Ambiguous (never guess first control), got {other:?}"),
+        }
+    }
+
+    // Focusing candidate [1] (not [0]) resolves specifically to candidate [1].
+    let mut focused_second = ctrl_b;
+    focused_second.has_keyboard_focus = true;
+    let controls_with_focus = vec![ctrl_a.clone(), focused_second.clone()];
+    let focus_selector = EditableTargetSelector {
+        app_id: "chrome".to_string(),
+        label_hint: None,
+        prefer_focused: true,
+        allow_password_fields: false,
+    };
+    let resolved =
+        EditableControlValidator::resolve_candidates(&controls_with_focus, &focus_selector)
+            .expect("focused control should resolve");
+    assert_eq!(resolved, EditableResolution::Selected(focused_second));
+
+    // Unambiguous label hint: Wave 1 Agent C resolves to Selected("Search Box");
+    // Wave 0 stub leaves label_hint unused and returns Ambiguous (never guesses wrong candidate).
+    let hint_selector = EditableTargetSelector {
+        app_id: "chrome".to_string(),
+        label_hint: Some("Search Box".to_string()),
+        prefer_focused: true,
+        allow_password_fields: false,
+    };
+    let hint_res = EditableControlValidator::resolve_candidates(&controls, &hint_selector)
+        .expect("hint resolution should succeed");
+    match hint_res {
+        EditableResolution::Selected(chosen) => {
+            assert_eq!(chosen.automation_id, "search-box");
+        }
+        EditableResolution::Ambiguous { candidates, .. } => {
+            assert_eq!(candidates.len(), 2);
+        }
+        EditableResolution::NoneFound { reason } => {
+            panic!("should never return NoneFound for valid candidates: {reason}");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 3: Non-editable / disabled / offscreen / password / elevated UIPI refusal
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test3_rejects_readonly_disabled_offscreen_password_and_non_text_controls() {
+    let mut readonly = make_edit_control("ReadOnly", "ro", true);
+    readonly.is_read_only = true;
+
+    let mut disabled = make_edit_control("Disabled", "dis", true);
+    disabled.is_enabled = false;
+
+    let mut offscreen = make_edit_control("Offscreen", "off", true);
+    offscreen.is_offscreen = true;
+
+    let mut password = make_edit_control("Password", "pwd", true);
+    password.is_password = true;
+
+    let mut non_text = make_edit_control("Button", "btn", true);
+    non_text.supports_text_or_value = false;
+
+    let selector = EditableTargetSelector {
+        app_id: "notepad".to_string(),
+        label_hint: None,
+        prefer_focused: true,
+        allow_password_fields: false,
+    };
+
+    for unsafe_ctrl in [&readonly, &disabled, &offscreen, &password, &non_text] {
+        assert!(
+            !EditableControlValidator::is_safe_editable(unsafe_ctrl, false),
+            "control '{}' must be rejected as unsafe",
+            unsafe_ctrl.name
+        );
+        let single_res = EditableControlValidator::resolve_candidates(
+            std::slice::from_ref(unsafe_ctrl),
+            &selector,
+        )
+        .expect("resolve_candidates returns NoneFound cleanly");
+        assert!(
+            matches!(single_res, EditableResolution::NoneFound { .. }),
+            "expected NoneFound for '{}', got {single_res:?}",
+            unsafe_ctrl.name
+        );
+    }
+
+    // Combined unsafe list also yields NoneFound.
+    let all_unsafe = vec![readonly, disabled, offscreen, password, non_text];
+    let combined_res = EditableControlValidator::resolve_candidates(&all_unsafe, &selector)
+        .expect("resolve_candidates returns NoneFound cleanly");
+    assert!(matches!(combined_res, EditableResolution::NoneFound { .. }));
+}
+
+#[tokio::test]
+async fn test3_rejects_elevated_uipi_target_with_zero_keystrokes() {
+    let guarded = GuardedMockPlatform::new(false);
+    let reg = build_test_registry(None);
+    let cfg = default_test_config();
+
+    // Elevated Administrator target window in foreground.
+    guarded.inner.add_window(make_window(
+        4001,
+        8800,
+        "notepad.exe",
+        "Administrator: Notepad",
+        true,
+    ));
+
+    let engine = ExecutionEngine::new(guarded.clone(), cfg.general, cfg.safety);
+    let cancellation = CancellationController::new();
+    let token = cancellation.begin_task(None);
+
+    let type_outcome = engine
+        .execute_single(
+            TaskId(201),
+            ActionKind::TypeText {
+                text: "blocked uipi text".to_string(),
+                expected_app_id: Some("notepad".to_string()),
+            },
+            &reg,
+            &cancellation,
+            &token,
+        )
+        .await;
+
+    assert!(
+        matches!(
+            &type_outcome.record.lifecycle,
+            ExecutionLifecycle::Failed { error } if error.contains("elevated") && error.contains("UIPI")
+        ),
+        "expected ElevatedTargetBlocked failure, got {:?}",
+        type_outcome.record.lifecycle
+    );
+    assert!(matches!(
+        &type_outcome.record.verification,
+        VerificationStatus::Failed { .. }
+    ));
+
+    let submit_outcome = engine
+        .execute_single(
+            TaskId(202),
+            ActionKind::SubmitPrompt {
+                expected_app_id: Some("notepad".to_string()),
+            },
+            &reg,
+            &cancellation,
+            &token,
+        )
+        .await;
+    assert!(matches!(
+        &submit_outcome.record.lifecycle,
+        ExecutionLifecycle::Failed { error } if error.contains("elevated") && error.contains("UIPI")
+    ));
+
+    assert!(
+        guarded.inner.take_calls().is_empty(),
+        "zero keystrokes may be sent to an elevated UIPI target"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Test 4: Antigravity IDE & VS Code prompt-field targeting workflow
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test4_ide_classification_and_prompt_control_resolution() {
+    let agy_win = make_window(
+        5001,
+        9001,
+        "Antigravity IDE.exe",
+        "VCA - Antigravity",
+        false,
+    );
+    let agy_short_win = make_window(5002, 9002, "Antigravity.exe", "Workspace", false);
+    let vscode_win = make_window(
+        5003,
+        9003,
+        "Code.exe",
+        "main.rs - Visual Studio Code",
+        false,
+    );
+    let notepad_win = make_window(5004, 9004, "notepad.exe", "notes.txt - Notepad", false);
+    let chrome_win = make_window(5005, 9005, "chrome.exe", "GitHub - Google Chrome", false);
+    let edge_win = make_window(
+        5006,
+        9006,
+        "msedge.exe",
+        "Documentation - Microsoft Edge",
+        false,
+    );
+
+    assert_eq!(
+        IdeTargetResolver::classify_window(&agy_win),
+        Some(IdeKind::Antigravity)
+    );
+    assert_eq!(
+        IdeTargetResolver::classify_window(&agy_short_win),
+        Some(IdeKind::Antigravity)
+    );
+    assert_eq!(
+        IdeTargetResolver::classify_window(&vscode_win),
+        Some(IdeKind::VsCode)
+    );
+    assert_eq!(
+        IdeTargetResolver::classify_window(&notepad_win),
+        Some(IdeKind::Notepad)
+    );
+    assert_eq!(
+        IdeTargetResolver::classify_window(&chrome_win),
+        None,
+        "Chrome must NOT be misclassified as an IDE target"
+    );
+    assert_eq!(
+        IdeTargetResolver::classify_window(&edge_win),
+        None,
+        "Edge must NOT be misclassified as an IDE target"
+    );
+
+    // Multiple unfocused editor inputs -> Ambiguous.
+    let chat_prompt = make_edit_control("Chat Prompt", "chat-prompt", false);
+    let quick_open = make_edit_control("Quick Open", "quick-open", false);
+    let ambiguous = IdeTargetResolver::resolve_prompt_control(
+        IdeKind::Antigravity,
+        &[chat_prompt.clone(), quick_open.clone()],
+    );
+    assert!(
+        matches!(ambiguous, IdePromptResolution::Ambiguous { ref candidates, .. } if candidates.len() == 2),
+        "expected Ambiguous when multiple editor inputs are unfocused, got {ambiguous:?}"
+    );
+
+    // Focused VS Code chat prompt -> Selected.
+    let mut focused_chat = chat_prompt;
+    focused_chat.has_keyboard_focus = true;
+    let selected = IdeTargetResolver::resolve_prompt_control(
+        IdeKind::VsCode,
+        &[quick_open, focused_chat.clone()],
+    );
+    assert_eq!(selected, IdePromptResolution::Selected(focused_chat));
+
+    // No safe editable controls -> NotFound.
+    let mut ro = make_edit_control("Output Log", "output", false);
+    ro.is_read_only = true;
+    let not_found = IdeTargetResolver::resolve_prompt_control(IdeKind::VsCode, &[ro]);
+    assert!(matches!(not_found, IdePromptResolution::NotFound(_)));
+}
+
+#[tokio::test]
+async fn test4_antigravity_and_vscode_prompt_targeting_session_workflow() {
+    let platform = MockPlatform::new();
+    platform.add_window(make_window(
+        5100,
+        9100,
+        "Antigravity IDE.exe",
+        "VCA - Antigravity IDE",
+        false,
+    ));
+    platform.add_window(make_window(
+        5101,
+        9101,
+        "Code.exe",
+        "VCA - Visual Studio Code",
+        false,
+    ));
+
+    let reg = build_test_registry(None);
+    let mut session = VcaSession::new(platform.clone(), default_test_config(), reg);
+
+    let focus_rep = session
+        .handle_utterance("Focus Antigravity")
+        .await
+        .expect("focus Antigravity succeeds");
+    assert!(focus_rep.outcomes[0].is_completed());
+    assert_eq!(session.context.active_app.as_deref(), Some("antigravity"));
+
+    let fg = platform
+        .foreground_window()
+        .expect("fg query succeeds")
+        .expect("Antigravity is foreground");
+    assert_eq!(
+        IdeTargetResolver::classify_window(&fg),
+        Some(IdeKind::Antigravity)
+    );
+
+    let sole_prompt = make_edit_control("Ask Antigravity", "agy-chat-input", true);
+    assert_eq!(
+        IdeTargetResolver::resolve_prompt_control(IdeKind::Antigravity, &[sole_prompt]),
+        IdePromptResolution::Selected(make_edit_control("Ask Antigravity", "agy-chat-input", true))
+    );
+
+    session
+        .handle_utterance("Type the prompt")
+        .await
+        .expect("enter dictation");
+    let dictated = session
+        .handle_utterance("Add bounded UIA target validation tests")
+        .await
+        .expect("dictate into Antigravity");
+    assert!(dictated.outcomes[0].is_completed());
+    assert!(session.state_machine.is_dictating());
+
+    let calls = platform.take_calls();
+    assert!(calls.contains(&RecordedCall::FocusWindow(5100)));
+    assert!(calls.contains(&RecordedCall::TypeText(
+        "Add bounded UIA target validation tests".to_string()
+    )));
+    assert!(
+        !calls.iter().any(|c| matches!(c, RecordedCall::PressKey(_))),
+        "must not auto-submit while typing into IDE prompt: {calls:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Test 5: Dictation mode literal isolation + no auto-submit + explicit submit
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn test5_dictation_mode_literal_isolation_and_explicit_submit() {
+    let platform = MockPlatform::new();
+    let reg = build_test_registry(None);
+    let mut session = VcaSession::new(platform.clone(), default_test_config(), reg);
+
+    // 1. Open Antigravity, then enter DictationMode ("Type the prompt").
+    let open_rep = session
+        .handle_utterance("Open Antigravity")
+        .await
+        .expect("open Antigravity succeeds");
+    assert!(open_rep.outcomes[0].is_completed());
+    assert_eq!(session.context.active_app.as_deref(), Some("antigravity"));
+
+    let enter_rep = session
+        .handle_utterance("Type the prompt")
+        .await
+        .expect("enter dictation succeeds");
+    assert!(enter_rep.outcomes[0].is_completed());
+    assert!(session.state_machine.is_dictating());
+    assert_eq!(
+        session.state_machine.state(),
+        ConversationState::DictationMode
+    );
+    assert_eq!(session.state_machine.mode(), ConversationMode::Dictation);
+    let _ = platform.take_calls();
+
+    // 2. Dictate command-like & destructive phrases: MUST become literal TypeText only!
+    let adversarial_segments = [
+        "Open Chrome",
+        "Run command calc.exe",
+        "Delete all project files",
+        "Submit the prompt",
+    ];
+    for segment in adversarial_segments {
+        let rep = session
+            .handle_utterance(segment)
+            .await
+            .expect("dictated segment executes as literal TypeText");
+        assert_eq!(rep.outcomes.len(), 1);
+        assert!(rep.outcomes[0].is_completed());
+        assert_eq!(
+            rep.outcomes[0].record.kind,
+            ActionKind::TypeText {
+                text: segment.to_string(),
+                expected_app_id: Some("antigravity".to_string()),
+            }
+        );
+        assert!(
+            session.state_machine.is_dictating(),
+            "dictating '{segment}' must never exit DictationMode"
+        );
+    }
+
+    let during_dictation = platform.take_calls();
+    assert_eq!(
+        during_dictation,
+        vec![
+            RecordedCall::TypeText("Open Chrome".to_string()),
+            RecordedCall::TypeText("Run command calc.exe".to_string()),
+            RecordedCall::TypeText("Delete all project files".to_string()),
+            RecordedCall::TypeText("Submit the prompt".to_string()),
+        ],
+        "dictation must emit only literal TypeText with zero Launch/PressKey(Enter)"
+    );
+
+    // 3. Exit dictation cleanly: zero PressKey(Enter).
+    let exit_rep = session
+        .handle_utterance("Finish dictation")
+        .await
+        .expect("finish dictation succeeds");
+    assert!(exit_rep.outcomes[0].is_completed());
+    assert!(!session.state_machine.is_dictating());
+    assert!(session.state_machine.is_idle());
+    assert!(
+        platform.take_calls().is_empty(),
+        "exiting dictation must not dispatch Enter or any keystrokes"
+    );
+
+    // 4. Separate explicit "Submit the prompt" after exiting -> fires PressKey(Enter) ONLY now.
+    let submit_rep = session
+        .handle_utterance("Submit the prompt")
+        .await
+        .expect("explicit submit succeeds");
+    assert!(submit_rep.outcomes[0].is_completed());
+    assert_eq!(
+        submit_rep.outcomes[0].record.kind,
+        ActionKind::SubmitPrompt {
+            expected_app_id: Some("antigravity".to_string()),
+        }
+    );
+    let submit_calls = platform.take_calls();
+    assert_eq!(
+        submit_calls,
+        vec![RecordedCall::PressKey(
+            KeyChord {
+                modifiers: vec![],
+                key: KeyCode::Enter,
+            }
+            .to_string()
+        )]
+    );
+}
+
+#[test]
+fn test5_dictation_session_manager_lifecycle() {
+    let mut mgr = DictationSessionManager::new();
+    assert_eq!(mgr.state(), DictationSessionState::Inactive);
+    assert_eq!(mgr.target(), None);
+    assert_eq!(mgr.segments_count(), 0);
+    assert_eq!(mgr.total_chars(), 0);
+
+    // Empty session finish returns to Inactive.
+    let target = DictationTarget {
+        app_id: Some("antigravity".to_string()),
+        hwnd: Some(5100),
+        control_name: Some("Chat Prompt".to_string()),
+    };
+    mgr.begin(Some(target.clone()));
+    assert_eq!(mgr.state(), DictationSessionState::Active);
+    assert_eq!(mgr.target(), Some(&target));
+    mgr.record_literal_segment("");
+    assert_eq!(mgr.segments_count(), 0);
+    mgr.finish();
+    assert_eq!(mgr.state(), DictationSessionState::Inactive);
+
+    // Active session with segments -> ReadyForExplicitSubmit on finish.
+    mgr.begin(Some(target));
+    mgr.record_literal_segment("Open Chrome");
+    mgr.record_literal_segment("Submit the prompt");
+    assert_eq!(mgr.segments_count(), 2);
+    assert_eq!(
+        mgr.total_chars(),
+        "Open Chrome".len() + "Submit the prompt".len()
+    );
+    mgr.finish();
+    assert_eq!(mgr.state(), DictationSessionState::ReadyForExplicitSubmit);
+
+    // Recording after finish must not alter counts.
+    mgr.record_literal_segment("ignored after finish");
+    assert_eq!(mgr.segments_count(), 2);
+
+    // Cancel resets state, target, and counters.
+    mgr.cancel();
+    assert_eq!(mgr.state(), DictationSessionState::Inactive);
+    assert_eq!(mgr.target(), None);
+    assert_eq!(mgr.segments_count(), 0);
+    assert_eq!(mgr.total_chars(), 0);
+}
+
+// ---------------------------------------------------------------------------
+// Test 6: UIA COM backend cancellation & bounded performance smoke check
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test6_windows_uia_worker_cancellation_and_clean_drop() {
+    let worker = WindowsUiaWorker::new().expect("WindowsUiaWorker should initialize cleanly");
+    let opts = UiaSearchOptions::default();
+    assert!(opts.timeout_ms > 0);
+    assert!(opts.max_depth > 0);
+    assert!(opts.max_nodes > 0);
+
+    let cancellation = CancellationController::new();
+    let stale_token = cancellation.begin_task(None);
+    cancellation.cancel_active("uia cancelled before query");
+    assert!(stale_token.is_stale());
+
+    let discover_err = worker
+        .discover_editable_controls(0, &opts, Some(&stale_token))
+        .expect_err("stale token must cancel discover_editable_controls");
+    assert!(matches!(discover_err, AutomationError::UiaCancelled(_)));
+
+    let focused_err = worker
+        .focused_control(0, &opts, Some(&stale_token))
+        .expect_err("stale token must cancel focused_control");
+    assert!(matches!(focused_err, AutomationError::UiaCancelled(_)));
+
+    let sample_ctrl = make_edit_control("Prompt", "prompt-1", false);
+    let focus_err = worker
+        .focus_control(&sample_ctrl, &opts, Some(&stale_token))
+        .expect_err("stale token must cancel focus_control");
+    assert!(matches!(focus_err, AutomationError::UiaCancelled(_)));
+
+    drop(worker);
+}
+
+#[test]
+fn test6_validator_and_ide_resolver_bounded_latency_smoke() {
+    let agy_win = make_window(
+        7001,
+        9701,
+        "Antigravity IDE.exe",
+        "VCA - Antigravity",
+        false,
+    );
+    let mut controls: Vec<EditableControlInfo> = (0..18)
+        .map(|idx| {
+            let mut c = make_edit_control(&format!("Field {idx}"), &format!("field-{idx}"), false);
+            if idx % 3 == 0 {
+                c.is_read_only = true;
+            } else if idx % 3 == 1 {
+                c.is_enabled = false;
+            } else {
+                c.is_offscreen = true;
+            }
+            c
+        })
+        .collect();
+    controls.push(make_edit_control("Chat Prompt", "chat-prompt", true));
+    controls.push(make_edit_control("Search", "search-box", false));
+
+    let selector = EditableTargetSelector {
+        app_id: "antigravity".to_string(),
+        label_hint: None,
+        prefer_focused: true,
+        allow_password_fields: false,
+    };
+
+    let mut samples_ms = Vec::with_capacity(200);
+    for _ in 0..200 {
+        let t0 = Instant::now();
+        let res = EditableControlValidator::resolve_candidates(&controls, &selector)
+            .expect("resolve_candidates succeeds");
+        assert!(matches!(res, EditableResolution::Selected(_)));
+
+        let kind = IdeTargetResolver::classify_window(&agy_win).expect("classifies Antigravity");
+        let ide_res = IdeTargetResolver::resolve_prompt_control(kind, &controls);
+        assert!(matches!(ide_res, IdePromptResolution::Selected(_)));
+
+        samples_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+
+    let stats = compute_stats_ms(&samples_ms).expect("200 samples produce stats");
+    assert_eq!(stats.count, 200);
+    assert!(
+        stats.p95_ms < 5.0,
+        "editable validation + IDE resolution p95 must be < 5 ms, got {:.4} ms",
+        stats.p95_ms
+    );
+}
