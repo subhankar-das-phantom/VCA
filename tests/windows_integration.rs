@@ -487,10 +487,8 @@ mod win_tests {
         });
 
         // 2. Launch managed Chrome with isolated dedicated profile dir (never user's personal profile).
-        let profile_dir = std::env::temp_dir().join(format!(
-            "vca-phase5-live-chrome-{}",
-            std::process::id()
-        ));
+        let profile_dir =
+            std::env::temp_dir().join(format!("vca-phase5-live-chrome-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&profile_dir);
         let mut launch_cfg = BrowserLaunchConfig::new(BrowserKind::Chrome, Some(chrome_exe));
         launch_cfg.profile_dir = profile_dir.clone();
@@ -560,16 +558,14 @@ mod win_tests {
         let platform = Arc::new(NativePlatform::new());
         let mut vca_cfg = VcaConfig::default();
         if platform.foreground_window().ok().flatten().is_none() {
-            println!("Headless desktop session detected; relaxing Win32 foreground guard for live Chrome CDP test");
+            println!(
+                "Headless desktop session detected; relaxing Win32 foreground guard for live Chrome CDP test"
+            );
             vca_cfg.general.verify_foreground_before_typing = false;
         }
 
-        let mut vca_session = VcaSession::new_with_browser(
-            platform,
-            vca_cfg,
-            registry,
-            Arc::clone(&controller),
-        );
+        let mut vca_session =
+            VcaSession::new_with_browser(platform, vca_cfg, registry, Arc::clone(&controller));
 
         let url = format!("http://127.0.0.1:{http_port}/");
         let nav_rep = vca_session
@@ -654,7 +650,9 @@ mod win_tests {
             .unwrap();
         assert!(read_rep.outcomes[0].is_completed());
         assert!(
-            read_rep.outcomes[0].message.contains("quarantined untrusted data"),
+            read_rep.outcomes[0]
+                .message
+                .contains("quarantined untrusted data"),
             "ReadPage action outcome must confirm untrusted data quarantine: {}",
             read_rep.outcomes[0].message
         );

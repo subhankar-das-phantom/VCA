@@ -483,7 +483,9 @@ impl BrowserNavigator {
                     code: -32000,
                     ref message,
                     ..
-                }) if matched.is_some() && message.to_ascii_lowercase().contains("not attached") => {
+                }) if matched.is_some()
+                    && message.to_ascii_lowercase().contains("not attached") =>
+                {
                     None
                 }
                 Err(err) => return Err(err),
