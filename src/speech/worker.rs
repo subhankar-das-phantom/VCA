@@ -3,16 +3,20 @@ use crate::config::{AudioConfig, SpeechConfig};
 use crate::execution::cancellation::TaskToken;
 use crate::speech::SpeechError;
 use crate::speech::engine::{MoonshineOnnxEngine, TranscriptionEngine, TranscriptionOutcome};
-use crate::speech::model_manager::inspect_models;
+use crate::speech::model_manager::verify_model_files;
 use crate::speech::vad::{
     SileroVadBackend, SpeechVad, TARGET_SAMPLE_RATE_HZ, VadTrimConfig, VadTrimResult, trim_with_vad,
 };
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::thread::JoinHandle;
 use std::time::Instant;
 use tokio::sync::{mpsc, oneshot};
 
 /// Bounded request capacity preventing unbounded queued audio jobs on rapid PTT presses.
 const MAX_QUEUED_SPEECH_JOBS: usize = 4;
+/// Upper bound on cached `(sample_rate, channels)` resamplers inside the speech worker thread.
+const MAX_CACHED_RESAMPLERS: usize = 16;
 
 /// Finalized result returned by the dedicated speech worker.
 #[derive(Debug, Clone)]
@@ -64,7 +68,6 @@ impl SpeechPipelineWorker {
     /// Spawns the dedicated speech worker using local ONNX models (when present on disk).
     /// Never downloads models silently on startup.
     pub fn spawn_default(audio_cfg: AudioConfig, speech_cfg: SpeechConfig) -> Self {
-        let status = inspect_models(&speech_cfg);
         let (init_tx, init_rx) = std::sync::mpsc::channel::<WorkerInitStats>();
         let (tx, mut rx) = mpsc::channel::<SpeechJob>(MAX_QUEUED_SPEECH_JOBS);
 
@@ -72,56 +75,67 @@ impl SpeechPipelineWorker {
             .name("vca-speech-worker".to_string())
             .spawn(move || {
                 let mut stats = WorkerInitStats::default();
-                let mut state: Option<(Box<dyn SpeechVad>, Box<dyn TranscriptionEngine>)> = None;
+                let mut state: Option<LoadedSpeechBackends> = None;
 
                 if speech_cfg.enabled && speech_cfg.preload_on_startup {
-                    if status.all_ready() {
-                        let t_load = Instant::now();
-                        match (
-                            SileroVadBackend::load_with_threads(
-                                &status.paths.vad_path,
-                                speech_cfg.vad_threshold,
-                                speech_cfg.ort_intra_threads,
-                            ),
-                            MoonshineOnnxEngine::load(&status.paths.moonshine_dir, &speech_cfg),
-                        ) {
-                            (Ok(vad), Ok(mut engine)) => {
-                                stats.model_load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
-                                match engine.warm_up() {
-                                    Ok(w_ms) => stats.warmup_ms = w_ms,
-                                    Err(e) => stats.load_error = Some(e.to_string()),
-                                }
-                                stats.models_loaded = true;
-                                state = Some((Box::new(vad), Box::new(engine)));
-                            }
-                            (Err(e), _) | (_, Err(e)) => {
-                                stats.load_error = Some(e.to_string());
-                            }
+                    match load_and_warm_models(&speech_cfg) {
+                        Ok(loaded) => {
+                            stats.model_load_ms = loaded.model_load_ms;
+                            stats.warmup_ms = loaded.warmup_ms;
+                            stats.models_loaded = true;
+                            state = Some(loaded.backends);
                         }
-                    } else {
-                        stats.load_error = Some(format!(
-                            "models not found in '{}' (run `vca models download` when ready)",
-                            speech_cfg.models_dir.display()
-                        ));
+                        Err(e) => {
+                            stats.load_error = Some(e.to_string());
+                        }
                     }
                 }
 
                 let _ = init_tx.send(stats);
 
-                let vad_cfg = VadTrimConfig {
-                    sample_rate: TARGET_SAMPLE_RATE_HZ,
-                    pre_pad_ms: speech_cfg.vad_pre_pad_ms,
-                    post_pad_ms: speech_cfg.vad_post_pad_ms,
-                    onset_frames: speech_cfg.vad_onset_frames,
-                    hangover_frames: speech_cfg.vad_hangover_frames,
-                    min_speech_ms: audio_cfg.min_speech_ms,
-                };
+                let vad_cfg = build_vad_trim_config(&audio_cfg, &speech_cfg);
+                let mut resamplers: HashMap<(u32, u16), MonoResampler> = HashMap::new();
 
                 while let Some(job) = rx.blocking_recv() {
-                    let res = match state.as_mut() {
-                        Some((vad, engine)) => {
-                            process_job(vad.as_mut(), engine.as_mut(), &vad_cfg, &job)
+                    if job.token.is_stale() {
+                        let _ = job.reply.send(Ok(SpeechJobOutcome::Cancelled {
+                            reason: "stale task token before speech processing".to_string(),
+                        }));
+                        continue;
+                    }
+
+                    if state.is_none() {
+                        if !speech_cfg.enabled {
+                            let _ = job.reply.send(Err(SpeechError::ModelInit(
+                                "speech pipeline is disabled (`speech.enabled = false`)"
+                                    .to_string(),
+                            )));
+                            continue;
                         }
+                        match load_and_warm_models(&speech_cfg) {
+                            Ok(loaded) => {
+                                tracing::info!(
+                                    model_load_ms = loaded.model_load_ms,
+                                    warmup_ms = loaded.warmup_ms,
+                                    "lazy-loaded and warmed speech models"
+                                );
+                                state = Some(loaded.backends);
+                            }
+                            Err(e) => {
+                                let _ = job.reply.send(Err(e));
+                                continue;
+                            }
+                        }
+                    }
+
+                    let res = match state.as_mut() {
+                        Some((vad, engine)) => process_job(
+                            vad.as_mut(),
+                            engine.as_mut(),
+                            &vad_cfg,
+                            &mut resamplers,
+                            &job,
+                        ),
                         None => Err(SpeechError::ModelsMissing(
                             "speech models are not loaded (run `vca models download`)".to_string(),
                         )),
@@ -170,18 +184,12 @@ impl SpeechPipelineWorker {
                 }
                 let _ = init_tx.send(stats);
 
-                let vad_cfg = VadTrimConfig {
-                    sample_rate: TARGET_SAMPLE_RATE_HZ,
-                    pre_pad_ms: speech_cfg.vad_pre_pad_ms,
-                    post_pad_ms: speech_cfg.vad_post_pad_ms,
-                    onset_frames: speech_cfg.vad_onset_frames,
-                    hangover_frames: speech_cfg.vad_hangover_frames,
-                    min_speech_ms: audio_cfg.min_speech_ms,
-                };
+                let vad_cfg = build_vad_trim_config(&audio_cfg, &speech_cfg);
+                let mut resamplers: HashMap<(u32, u16), MonoResampler> = HashMap::new();
 
                 let mut vad = vad;
                 while let Some(job) = rx.blocking_recv() {
-                    let res = process_job(&mut vad, &mut engine, &vad_cfg, &job);
+                    let res = process_job(&mut vad, &mut engine, &vad_cfg, &mut resamplers, &job);
                     let _ = job.reply.send(res);
                 }
             })
@@ -264,10 +272,71 @@ impl Drop for SpeechPipelineWorker {
     }
 }
 
+type LoadedSpeechBackends = (Box<dyn SpeechVad>, Box<dyn TranscriptionEngine>);
+
+struct ModelLoadResult {
+    backends: LoadedSpeechBackends,
+    model_load_ms: f64,
+    warmup_ms: f64,
+}
+
+fn build_vad_trim_config(audio_cfg: &AudioConfig, speech_cfg: &SpeechConfig) -> VadTrimConfig {
+    VadTrimConfig {
+        sample_rate: TARGET_SAMPLE_RATE_HZ,
+        pre_pad_ms: speech_cfg.vad_pre_pad_ms,
+        post_pad_ms: speech_cfg.vad_post_pad_ms,
+        onset_frames: speech_cfg.vad_onset_frames,
+        hangover_frames: speech_cfg.vad_hangover_frames,
+        min_speech_ms: audio_cfg.min_speech_ms,
+    }
+}
+
+fn load_and_warm_models(speech_cfg: &SpeechConfig) -> Result<ModelLoadResult, SpeechError> {
+    let verification = verify_model_files(speech_cfg)?;
+    let paths = &verification.status.paths;
+    let t_load = Instant::now();
+    let vad = SileroVadBackend::load_with_threads(
+        &paths.vad_path,
+        speech_cfg.vad_threshold,
+        speech_cfg.ort_intra_threads,
+    )?;
+    let mut engine = MoonshineOnnxEngine::load(&paths.moonshine_dir, speech_cfg)?;
+    let model_load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
+    let warmup_ms = engine.warm_up()?;
+    Ok(ModelLoadResult {
+        backends: (Box::new(vad), Box::new(engine)),
+        model_load_ms,
+        warmup_ms,
+    })
+}
+
+fn resample_cached(
+    resamplers: &mut HashMap<(u32, u16), MonoResampler>,
+    format: AudioFormatSpec,
+    samples_interleaved: &[f32],
+) -> Result<Vec<f32>, SpeechError> {
+    let key = (format.sample_rate, format.channels);
+    if resamplers.len() >= MAX_CACHED_RESAMPLERS && !resamplers.contains_key(&key) {
+        resamplers.clear();
+    }
+    let resampler = match resamplers.entry(key) {
+        Entry::Occupied(entry) => entry.into_mut(),
+        Entry::Vacant(entry) => {
+            let created = MonoResampler::new(format.sample_rate, TARGET_SAMPLE_RATE_HZ)
+                .map_err(|e| SpeechError::VadFailure(e.to_string()))?;
+            entry.insert(created)
+        }
+    };
+    resampler
+        .process_interleaved(samples_interleaved, format.channels)
+        .map_err(|e| SpeechError::VadFailure(e.to_string()))
+}
+
 fn process_job<V: SpeechVad + ?Sized, E: TranscriptionEngine + ?Sized>(
     vad: &mut V,
     engine: &mut E,
     vad_cfg: &VadTrimConfig,
+    resamplers: &mut HashMap<(u32, u16), MonoResampler>,
     job: &SpeechJob,
 ) -> Result<SpeechJobOutcome, SpeechError> {
     if job.token.is_stale() {
@@ -284,11 +353,7 @@ fn process_job<V: SpeechVad + ?Sized, E: TranscriptionEngine + ?Sized>(
     }
 
     let t_resamp = Instant::now();
-    let mut resampler = MonoResampler::new(job.format.sample_rate, TARGET_SAMPLE_RATE_HZ)
-        .map_err(|e| SpeechError::VadFailure(e.to_string()))?;
-    let mono_16k = resampler
-        .process_interleaved(&job.samples_interleaved, job.format.channels)
-        .map_err(|e| SpeechError::VadFailure(e.to_string()))?;
+    let mono_16k = resample_cached(resamplers, job.format, &job.samples_interleaved)?;
     let resample_ms = t_resamp.elapsed().as_secs_f64() * 1000.0;
 
     if job.token.is_stale() {
@@ -352,4 +417,143 @@ fn process_job<V: SpeechVad + ?Sized, E: TranscriptionEngine + ?Sized>(
         speech_frames,
         total_frames,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::execution::cancellation::CancellationController;
+    use crate::speech::model_manager::inspect_models;
+
+    #[tokio::test]
+    async fn worker_lazy_load_returns_explicit_errors_when_models_missing_or_corrupt() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = SpeechConfig {
+            enabled: true,
+            preload_on_startup: false,
+            models_dir: tmp.path().to_path_buf(),
+            ..Default::default()
+        };
+
+        let worker = SpeechPipelineWorker::spawn_default(AudioConfig::default(), cfg.clone());
+        assert!(!worker.init_stats().models_loaded);
+        assert!(worker.init_stats().load_error.is_none());
+
+        let cancel = CancellationController::default();
+        let tok1 = cancel.begin_task(None);
+        let err_missing = worker
+            .process_audio(
+                vec![0.1; 16_000],
+                AudioFormatSpec {
+                    sample_rate: 16_000,
+                    channels: 1,
+                },
+                tok1,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err_missing, SpeechError::ModelsMissing(_)),
+            "expected ModelsMissing on lazy load with empty dir, got {err_missing:?}"
+        );
+
+        // Populate files with corrupt tokenizer.json -> lazy load must return ModelInit
+        let status = inspect_models(&cfg);
+        std::fs::create_dir_all(&status.paths.moonshine_dir).unwrap();
+        std::fs::write(&status.paths.ort_dll_path, b"MZ-dummy").unwrap();
+        std::fs::write(&status.paths.vad_path, [0x08, 0x08, 0x12, 0x02, 0x08, 0x01]).unwrap();
+        std::fs::write(
+            &status.paths.encoder_path,
+            [0x08, 0x07, 0x12, 0x02, 0x08, 0x01],
+        )
+        .unwrap();
+        std::fs::write(
+            &status.paths.decoder_path,
+            [0x08, 0x09, 0x12, 0x02, 0x08, 0x01],
+        )
+        .unwrap();
+        std::fs::write(&status.paths.tokenizer_path, b"{broken").unwrap();
+
+        let tok2 = cancel.begin_task(None);
+        let err_corrupt = worker
+            .process_audio(
+                vec![0.1; 16_000],
+                AudioFormatSpec {
+                    sample_rate: 16_000,
+                    channels: 1,
+                },
+                tok2,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err_corrupt, SpeechError::ModelInit(_)),
+            "expected ModelInit on lazy load with corrupt tokenizer, got {err_corrupt:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn worker_disabled_speech_returns_explicit_error() {
+        let cfg = SpeechConfig {
+            enabled: false,
+            preload_on_startup: false,
+            ..Default::default()
+        };
+        let worker = SpeechPipelineWorker::spawn_default(AudioConfig::default(), cfg);
+        let cancel = CancellationController::default();
+        let tok = cancel.begin_task(None);
+        let err = worker
+            .process_audio(
+                vec![0.1; 16_000],
+                AudioFormatSpec {
+                    sample_rate: 16_000,
+                    channels: 1,
+                },
+                tok,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, SpeechError::ModelInit(_)));
+    }
+
+    #[test]
+    fn resampler_cache_reuses_same_format_and_separates_distinct_formats() {
+        let mut cache = HashMap::new();
+        let stereo_48k: Vec<f32> = (0..48_000 * 2)
+            .map(|i| ((i / 2) as f32 * 0.05).sin() * 0.2)
+            .collect();
+
+        let first = resample_cached(
+            &mut cache,
+            AudioFormatSpec {
+                sample_rate: 48_000,
+                channels: 2,
+            },
+            &stereo_48k,
+        )
+        .unwrap();
+        let second = resample_cached(
+            &mut cache,
+            AudioFormatSpec {
+                sample_rate: 48_000,
+                channels: 2,
+            },
+            &stereo_48k,
+        )
+        .unwrap();
+        assert_eq!(cache.len(), 1);
+        assert_eq!(first, second);
+
+        let mono_44k: Vec<f32> = (0..44_100).map(|i| (i as f32 * 0.05).sin() * 0.2).collect();
+        let _ = resample_cached(
+            &mut cache,
+            AudioFormatSpec {
+                sample_rate: 44_100,
+                channels: 1,
+            },
+            &mono_44k,
+        )
+        .unwrap();
+        assert_eq!(cache.len(), 2);
+    }
 }
