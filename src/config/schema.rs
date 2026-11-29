@@ -271,7 +271,14 @@ pub fn built_in_app_defaults() -> BTreeMap<String, AppConfigEntry> {
         "antigravity".to_string(),
         AppConfigEntry {
             display_name: "Antigravity IDE".to_string(),
-            aliases: vec!["antigravity".to_string(), "antigravity ide".to_string()],
+            aliases: vec![
+                "antigravity".to_string(),
+                "antigravity ide".to_string(),
+                "anti-gravity".to_string(),
+                "anti gravity".to_string(),
+                "anti-gravity ide".to_string(),
+                "anti gravity ide".to_string(),
+            ],
             executable: None,
             process_names: vec![
                 "Antigravity IDE.exe".to_string(),

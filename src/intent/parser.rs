@@ -1728,6 +1728,36 @@ mod tests {
                 supersedes_active: false,
             }
         );
+
+        assert_eq!(
+            DeterministicParser::parse(
+                "Open anti-gravity then type the prompt this is typing from the vca",
+                false,
+                &ctx,
+                &reg,
+                "chrome",
+            ),
+            ParsedIntent::Actions {
+                actions: vec![
+                    ActionKind::OpenApplication {
+                        app_id: "antigravity".to_string(),
+                        args: vec![],
+                    },
+                    ActionKind::WaitForWindow {
+                        app_id: "antigravity".to_string(),
+                        timeout_ms: 0,
+                    },
+                    ActionKind::FocusApplication {
+                        app_id: "antigravity".to_string(),
+                    },
+                    ActionKind::TypeText {
+                        text: "this is typing from the vca".to_string(),
+                        expected_app_id: Some("antigravity".to_string()),
+                    },
+                ],
+                supersedes_active: false,
+            }
+        );
     }
 
     #[test]
