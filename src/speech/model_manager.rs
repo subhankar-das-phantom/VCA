@@ -13,6 +13,10 @@ pub const MOONSHINE_TINY_ENCODER_INT8_URL: &str = "https://huggingface.co/onnx-c
 pub const MOONSHINE_TINY_DECODER_INT8_URL: &str = "https://huggingface.co/onnx-community/moonshine-tiny-ONNX/resolve/main/onnx/decoder_model_merged_int8.onnx";
 pub const MOONSHINE_TINY_TOKENIZER_URL: &str =
     "https://huggingface.co/onnx-community/moonshine-tiny-ONNX/resolve/main/tokenizer.json";
+pub const MOONSHINE_BASE_ENCODER_INT8_URL: &str = "https://huggingface.co/onnx-community/moonshine-base-ONNX/resolve/main/onnx/encoder_model_int8.onnx";
+pub const MOONSHINE_BASE_DECODER_INT8_URL: &str = "https://huggingface.co/onnx-community/moonshine-base-ONNX/resolve/main/onnx/decoder_model_merged_int8.onnx";
+pub const MOONSHINE_BASE_TOKENIZER_URL: &str =
+    "https://huggingface.co/onnx-community/moonshine-base-ONNX/resolve/main/tokenizer.json";
 
 /// Resolved local paths for ONNX Runtime DLL, Silero VAD v4, and Moonshine ONNX assets.
 #[derive(Debug, Clone)]
@@ -220,29 +224,54 @@ pub async fn download_default_models(cfg: &SpeechConfig) -> Result<ModelStatus, 
         );
     }
 
+    let (encoder_url, decoder_url, tokenizer_url, variant_label) = match cfg
+        .moonshine_variant
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "tiny" => (
+            MOONSHINE_TINY_ENCODER_INT8_URL,
+            MOONSHINE_TINY_DECODER_INT8_URL,
+            MOONSHINE_TINY_TOKENIZER_URL,
+            "Tiny",
+        ),
+        "base" => (
+            MOONSHINE_BASE_ENCODER_INT8_URL,
+            MOONSHINE_BASE_DECODER_INT8_URL,
+            MOONSHINE_BASE_TOKENIZER_URL,
+            "Base",
+        ),
+        other => {
+            return Err(SpeechError::ModelInit(format!(
+                "unsupported moonshine_variant '{other}' for download (expected 'tiny' or 'base')"
+            )));
+        }
+    };
+
     let downloads = [
         (
             SILERO_VAD_V4_URL,
             &status.paths.vad_path,
-            "Silero VAD v4 (MIT)",
+            "Silero VAD v4 (MIT)".to_string(),
             Some(SILERO_VAD_V4_SHA256),
         ),
         (
-            MOONSHINE_TINY_ENCODER_INT8_URL,
+            encoder_url,
             &status.paths.encoder_path,
-            "Moonshine Tiny INT8 Encoder (MIT)",
+            format!("Moonshine {variant_label} INT8 Encoder (MIT)"),
             None,
         ),
         (
-            MOONSHINE_TINY_DECODER_INT8_URL,
+            decoder_url,
             &status.paths.decoder_path,
-            "Moonshine Tiny INT8 Decoder (MIT)",
+            format!("Moonshine {variant_label} INT8 Decoder (MIT)"),
             None,
         ),
         (
-            MOONSHINE_TINY_TOKENIZER_URL,
+            tokenizer_url,
             &status.paths.tokenizer_path,
-            "Moonshine Tokenizer (MIT)",
+            format!("Moonshine {variant_label} Tokenizer (MIT)"),
             None,
         ),
     ];
@@ -267,7 +296,7 @@ pub async fn download_default_models(cfg: &SpeechConfig) -> Result<ModelStatus, 
         println!("  [fetch] {label} -> {}", dest.display());
         let (bytes, digest) = download_file_atomic(&client, url, dest, expected_sha256).await?;
         println!("  [ok]    {label} ({bytes} bytes, sha256={digest})");
-        tracing::info!(label, bytes, sha256 = %digest, "downloaded and verified asset");
+        tracing::info!(label = %label, bytes, sha256 = %digest, "downloaded and verified asset");
     }
 
     let cfg_clone = cfg.clone();
