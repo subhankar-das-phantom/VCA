@@ -2,6 +2,7 @@ pub mod discovery;
 pub mod hotkey;
 pub mod input;
 pub mod launcher;
+pub mod uia;
 pub mod window;
 
 use crate::automation::platform::{

@@ -58,6 +58,8 @@ windows = { version = "0.62.2", features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
+# Windows UI Automation wrapper sharing exact windows = 0.62.2 (Apache-2.0)
+uiautomation = "0.25.3"
 
 [dev-dependencies]
 tempfile = "3"

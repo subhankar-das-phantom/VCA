@@ -1,4 +1,5 @@
 use crate::execution::action::KeyChord;
+use crate::execution::cancellation::TaskToken;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
@@ -104,6 +105,18 @@ pub enum AutomationError {
     #[error("foreground window mismatch: expected '{expected}', found '{actual}'")]
     WrongForegroundWindow { expected: String, actual: String },
 
+    #[error("no enabled editable control found in '{app}'")]
+    NoEditableControl { app: String },
+
+    #[error("multiple plausible editable controls found in '{app}': {detail}")]
+    AmbiguousTarget { app: String, detail: String },
+
+    #[error("control '{control}' is not ready or not editable: {reason}")]
+    ControlNotEditable { control: String, reason: String },
+
+    #[error("UI Automation operation cancelled: {0}")]
+    UiaCancelled(String),
+
     #[error("invalid keyboard chord '{0}'")]
     InvalidChord(String),
 
@@ -111,11 +124,77 @@ pub enum AutomationError {
     NativeFailure { op: &'static str, detail: String },
 }
 
+/// Bounded snapshot of a UI Automation control discovered for target verification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EditableControlInfo {
+    pub name: String,
+    pub automation_id: String,
+    pub control_type: String,
+    pub class_name: String,
+    pub is_enabled: bool,
+    pub is_offscreen: bool,
+    pub is_keyboard_focusable: bool,
+    pub has_keyboard_focus: bool,
+    pub is_read_only: bool,
+    pub is_password: bool,
+    pub supports_text_or_value: bool,
+    pub hwnd: isize,
+    pub pid: u32,
+    pub runtime_id: Vec<i32>,
+}
+
+/// Strict bounds and timeout settings for COM STA UI Automation queries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UiaSearchOptions {
+    pub timeout_ms: u64,
+    pub max_depth: usize,
+    pub max_nodes: usize,
+}
+
+impl Default for UiaSearchOptions {
+    fn default() -> Self {
+        Self {
+            timeout_ms: 1500,
+            max_depth: 10,
+            max_nodes: 256,
+        }
+    }
+}
+
+/// Optional UI Automation backend exposed cleanly without putting UIA on the launch fast path.
+pub trait UiAutomationBackend: Send + Sync {
+    fn discover_editable_controls(
+        &self,
+        hwnd: isize,
+        options: &UiaSearchOptions,
+        token: Option<&TaskToken>,
+    ) -> Result<Vec<EditableControlInfo>, AutomationError>;
+
+    fn focused_control(
+        &self,
+        hwnd: isize,
+        options: &UiaSearchOptions,
+        token: Option<&TaskToken>,
+    ) -> Result<Option<EditableControlInfo>, AutomationError>;
+
+    fn focus_control(
+        &self,
+        control: &EditableControlInfo,
+        options: &UiaSearchOptions,
+        token: Option<&TaskToken>,
+    ) -> Result<EditableControlInfo, AutomationError>;
+}
+
 /// Thin platform interface implemented directly by `WindowsPlatform` on Windows
 /// (and future `LinuxPlatform` via compile-time `#[cfg(target_os = "linux")]`).
 pub trait PlatformAutomation: Send + Sync {
     /// Reports which desktop automation features this platform backend supports.
     fn capabilities(&self) -> PlatformCapabilities;
+
+    /// Returns an optional bounded UI Automation backend (never called on app launch).
+    fn uia_backend(&self) -> Option<&dyn UiAutomationBackend> {
+        None
+    }
     /// Launches an executable with optional arguments and returns immediately.
     fn launch_application(
         &self,
