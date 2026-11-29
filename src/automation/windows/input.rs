@@ -1,4 +1,4 @@
-use crate::automation::platform::{AutomationError, WindowQuery};
+use crate::automation::platform::{AutomationError, WindowInfo, WindowQuery};
 use crate::automation::windows::window::{foreground_window, is_current_process_elevated};
 use crate::execution::action::{KeyChord, KeyCode, Modifier};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -8,50 +8,127 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_UP,
 };
 
-/// Verifies foreground window target & elevation (UIPI) before sending any Win32 input.
-pub fn verify_foreground_target(expected: Option<&WindowQuery>) -> Result<(), AutomationError> {
-    let fg = foreground_window()?;
-    let self_elevated = is_current_process_elevated();
+fn window_display_label(win: &WindowInfo) -> String {
+    if win.title.trim().is_empty() {
+        win.process_name.clone()
+    } else {
+        win.title.clone()
+    }
+}
 
-    if let Some(ref win) = fg
-        && win.is_elevated
-        && !self_elevated
-    {
+/// Validates a foreground window snapshot for elevation (UIPI), visibility, and process/PID identity.
+pub(crate) fn validate_foreground_window(
+    fg: Option<WindowInfo>,
+    expected: Option<&WindowQuery>,
+    self_elevated: bool,
+) -> Result<WindowInfo, AutomationError> {
+    let win = match fg {
+        Some(win) => win,
+        None => {
+            return Err(match expected {
+                Some(query) => AutomationError::WrongForegroundWindow {
+                    expected: query.app_id.clone(),
+                    actual: "<no foreground window>".to_string(),
+                },
+                None => AutomationError::WindowNotFound("no active foreground window".to_string()),
+            });
+        }
+    };
+
+    if win.is_elevated && !self_elevated {
         return Err(AutomationError::ElevatedTargetBlocked {
-            title: if win.title.is_empty() {
-                win.process_name.clone()
-            } else {
-                win.title.clone()
+            title: window_display_label(&win),
+        });
+    }
+
+    if !win.is_visible || win.is_minimized {
+        return Err(match expected {
+            Some(query) => AutomationError::WrongForegroundWindow {
+                expected: query.app_id.clone(),
+                actual: format!(
+                    "{} ({}) [not visible/minimized]",
+                    win.process_name, win.title
+                ),
+            },
+            None => AutomationError::FocusVerificationFailed {
+                title: window_display_label(&win),
             },
         });
     }
 
+    if win.pid == 0 {
+        return Err(AutomationError::FocusVerificationFailed {
+            title: window_display_label(&win),
+        });
+    }
+
     if let Some(query) = expected {
-        match fg {
-            Some(ref win) if query.matches(win) => Ok(()),
-            Some(win) => Err(AutomationError::WrongForegroundWindow {
+        if let Some(expected_pid) = query.pid
+            && win.pid != expected_pid
+        {
+            return Err(AutomationError::WrongForegroundWindow {
+                expected: format!("{} (pid {expected_pid})", query.app_id),
+                actual: format!("{} ({}, pid {})", win.process_name, win.title, win.pid),
+            });
+        }
+
+        if !query.matches(&win) {
+            return Err(AutomationError::WrongForegroundWindow {
                 expected: query.app_id.clone(),
                 actual: format!("{} ({})", win.process_name, win.title),
-            }),
-            None => Err(AutomationError::WrongForegroundWindow {
-                expected: query.app_id.clone(),
-                actual: "<no foreground window>".to_string(),
-            }),
+            });
         }
-    } else {
-        Ok(())
     }
+
+    Ok(win)
+}
+
+/// Verifies foreground window target, elevation (UIPI), visibility, and process/PID identity,
+/// returning the verified `WindowInfo`.
+pub fn verify_foreground_and_pid(
+    expected: Option<&WindowQuery>,
+) -> Result<WindowInfo, AutomationError> {
+    let fg = foreground_window()?;
+    validate_foreground_window(fg, expected, is_current_process_elevated())
+}
+
+/// Verifies foreground window target & elevation (UIPI) before sending any Win32 input.
+pub fn verify_foreground_target(expected: Option<&WindowQuery>) -> Result<(), AutomationError> {
+    let fg = foreground_window()?;
+    if expected.is_none() && fg.is_none() {
+        return Ok(());
+    }
+    validate_foreground_window(fg, expected, is_current_process_elevated()).map(|_| ())
+}
+
+/// Sanitizes dictated text so newlines never trigger `Enter` submit and unsafe control
+/// characters are stripped while preserving spaces and tabs.
+pub fn sanitize_dictation_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push(' ');
+            }
+            '\n' | '\u{0085}' | '\u{2028}' | '\u{2029}' => out.push(' '),
+            '\t' => out.push('\t'),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// Inserts literal text via Win32 Unicode `SendInput`.
-/// Strips CR/LF newlines into spaces so dictation never accidentally triggers `Enter` submit.
+/// Sanitizes CR/LF newlines into spaces so dictation never accidentally triggers `Enter` submit.
 pub fn type_text(text: &str, expected_target: Option<&WindowQuery>) -> Result<(), AutomationError> {
     verify_foreground_target(expected_target)?;
 
-    let sanitized: String = text
-        .chars()
-        .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
-        .collect();
+    let sanitized = sanitize_dictation_text(text);
     if sanitized.is_empty() {
         return Ok(());
     }
@@ -63,6 +140,15 @@ pub fn type_text(text: &str, expected_target: Option<&WindowQuery>) -> Result<()
     }
 
     dispatch_send_input(&inputs)
+}
+
+/// Explicitly submits the focused prompt via `Enter`, guarded by `verify_foreground_target`.
+pub fn submit_prompt(expected_target: Option<&WindowQuery>) -> Result<(), AutomationError> {
+    let enter = KeyChord {
+        modifiers: Vec::new(),
+        key: KeyCode::Enter,
+    };
+    press_key(&enter, expected_target)
 }
 
 /// Dispatches an explicit keyboard chord (`Ctrl+L`, `Enter`, etc.) via Win32 `SendInput`.
@@ -185,4 +271,128 @@ fn map_key_code(code: KeyCode) -> Result<VIRTUAL_KEY, AutomationError> {
         }
     };
     Ok(vk)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{sanitize_dictation_text, validate_foreground_window};
+    use crate::automation::platform::{AutomationError, WindowInfo, WindowQuery};
+
+    fn sample_window() -> WindowInfo {
+        WindowInfo {
+            hwnd: 101,
+            pid: 4242,
+            process_name: "notepad.exe".to_string(),
+            exe_path: None,
+            title: "Untitled - Notepad".to_string(),
+            class_name: "Notepad".to_string(),
+            is_visible: true,
+            is_minimized: false,
+            is_elevated: false,
+        }
+    }
+
+    #[test]
+    fn sanitize_dictation_text_converts_newlines_to_spaces_and_strips_unsafe_controls() {
+        assert_eq!(sanitize_dictation_text("hello\nworld"), "hello world");
+        assert_eq!(sanitize_dictation_text("hello\rworld"), "hello world");
+        assert_eq!(sanitize_dictation_text("hello\r\nworld"), "hello world");
+        assert_eq!(
+            sanitize_dictation_text("line1\u{2028}line2\u{2029}line3\u{0085}end"),
+            "line1 line2 line3 end"
+        );
+        // Preserves spaces, tabs, and non-ASCII text while stripping NUL/BEL/BS/ESC/DEL.
+        assert_eq!(
+            sanitize_dictation_text("keep\tspaces \x00\x07\x08\x1b[31mred\x7f — café"),
+            "keep\tspaces [31mred — café"
+        );
+    }
+
+    #[test]
+    fn sanitize_dictation_text_never_retains_cr_or_lf() {
+        let raw = "submit now\r\n\n\rplease";
+        let sanitized = sanitize_dictation_text(raw);
+        assert!(!sanitized.contains('\r'));
+        assert!(!sanitized.contains('\n'));
+        assert_eq!(sanitized, "submit now   please");
+    }
+
+    #[test]
+    fn validate_foreground_window_blocks_elevated_and_non_visible_targets() {
+        let mut win = sample_window();
+        win.is_elevated = true;
+        let err = validate_foreground_window(Some(win.clone()), None, false).unwrap_err();
+        assert!(matches!(err, AutomationError::ElevatedTargetBlocked { .. }));
+
+        // Allowed when current process is also elevated.
+        assert!(validate_foreground_window(Some(win), None, true).is_ok());
+
+        let mut hidden = sample_window();
+        hidden.is_visible = false;
+        assert!(matches!(
+            validate_foreground_window(Some(hidden), None, false),
+            Err(AutomationError::FocusVerificationFailed { .. })
+        ));
+
+        let mut minimized = sample_window();
+        minimized.is_minimized = true;
+        assert!(matches!(
+            validate_foreground_window(Some(minimized), None, false),
+            Err(AutomationError::FocusVerificationFailed { .. })
+        ));
+
+        let mut zero_pid = sample_window();
+        zero_pid.pid = 0;
+        assert!(matches!(
+            validate_foreground_window(Some(zero_pid), None, false),
+            Err(AutomationError::FocusVerificationFailed { .. })
+        ));
+    }
+
+    #[test]
+    fn validate_foreground_window_enforces_query_process_and_pid() {
+        let win = sample_window();
+        let matching_query = WindowQuery {
+            app_id: "notepad".to_string(),
+            process_names: vec!["notepad.exe".to_string()],
+            title_contains: vec!["Notepad".to_string()],
+            pid: Some(4242),
+        };
+        let verified = validate_foreground_window(Some(win.clone()), Some(&matching_query), false)
+            .expect("matching window & PID should verify");
+        assert_eq!(verified.pid, 4242);
+        assert_eq!(verified.hwnd, 101);
+
+        // Wrong PID must fail even if process_names matches.
+        let wrong_pid_query = WindowQuery {
+            pid: Some(9999),
+            ..matching_query.clone()
+        };
+        assert!(matches!(
+            validate_foreground_window(Some(win.clone()), Some(&wrong_pid_query), false),
+            Err(AutomationError::WrongForegroundWindow { .. })
+        ));
+
+        // Wrong process must fail.
+        let other_query = WindowQuery {
+            app_id: "code".to_string(),
+            process_names: vec!["Code.exe".to_string()],
+            title_contains: vec![],
+            pid: None,
+        };
+        assert!(matches!(
+            validate_foreground_window(Some(win), Some(&other_query), false),
+            Err(AutomationError::WrongForegroundWindow { .. })
+        ));
+
+        // Missing foreground window fails cleanly.
+        assert!(matches!(
+            validate_foreground_window(None, Some(&other_query), false),
+            Err(AutomationError::WrongForegroundWindow { .. })
+        ));
+        assert!(matches!(
+            validate_foreground_window(None, None, false),
+            Err(AutomationError::WindowNotFound(_))
+        ));
+    }
 }
