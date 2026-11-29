@@ -122,3 +122,11 @@ Global PTT Hook (Win32 WH_KEYBOARD_LL: immediate key-down & key-up + missed-rele
 
 - **Windows (`WindowsPlatform`):** Full native capability (`can_launch_apps`, `can_enumerate_windows`, `can_focus_windows`, `can_inject_input`, `can_read_accessibility_tree`, `can_capture_global_ptt`).
 - **Future Linux (`LinuxPlatform`):** Implements the same traits using X11 (`x11rb` / `atspi`) or Wayland portals, accurately reporting `false` for restricted capabilities (e.g., compositor-blocked arbitrary window focus or global key injection under strict Wayland without portal/privileged daemon) so callers degrade gracefully rather than failing silently.
+
+## Phase 5 Browser Automation Subsystem (`src/browser/`)
+
+Browser automation uses an isolated asynchronous CDP actor architecture decoupled from audio capture and the COM STA UIA thread:
+
+- **Contracts & Transport (`models.rs`, `errors.rs`, `connection.rs`, `client.rs`):** `CdpTransport` trait abstracts `CdpClient` (`tokio-tungstenite` WebSocket actor over `127.0.0.1`, bounded inflight map, cancellation via `TaskToken`, JS-method blocklist) and deterministic `MockCdpTransport` for offline testing.
+- **Process & Tab Lifecycle (`browser_manager.rs`, `targets.rs`):** `BrowserManager` owns dedicated persistent profile validation, loopback `/json/version` discovery, `vca-cdp-session.json` ownership checks, and safe per-PID cleanup; `BrowserTargetManager` lists/attaches tabs and enforces `BrowserTargetIdentity` (tab, session, origin, URL).
+- **Discovery, Readiness, Navigation & Interaction (`discovery.rs`, `readiness.rs`, `navigation.rs`, `interaction.rs`, `controller.rs`):** `BrowserController` coordinates `BrowserNavigator`, `BrowserReadinessWaiter` (`Page.loadEventFired`/`Page.frameStoppedLoading` + resilient `Page.getNavigationHistory`/`DOM.getDocument` fallback), `BrowserElementDiscovery` (AXTree+DOM with pre-action revalidation), and `BrowserInteractor` (newline sanitization, explicit mouse/key dispatch, password redaction) behind `ExecutionEngine`, `VcaSession`, `DeterministicParser`, and `SafetyPolicy`.

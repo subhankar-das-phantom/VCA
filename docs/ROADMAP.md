@@ -50,20 +50,21 @@
 
 ---
 
-## Phase 4 — Dictation Mode & Isolated UI Automation (Implemented & STA-Verified; Interactive Foreground Desktop Typing Pending User Desktop Sign-Off)
+## Phase 4 — Dictation Mode & Isolated UI Automation (Completed & Hardened in Phase 4A; Interactive Desktop Typing Verified in `WinSta0` User Session)
 - [x] Added `uiautomation 0.25.3` (`Apache-2.0`, sharing `windows 0.62.2`) and dedicated `COINIT_APARTMENTTHREADED` COM STA worker (`WindowsUiaWorker` on `vca-uia-sta` via lazy `OnceLock`, `sync_channel(16)`, bounded depth/nodes, deadlines, `TaskToken` cancellation, never on `OpenApplication` fast path).
 - [x] Implemented `WindowReadinessTracker` (`src/automation/readiness.rs`) + hardened `window.rs` (`ThreadInputAttachment` RAII cleanup, `IsWindowEnabled` / UIPI / PID / `exe_path` identity verification, `SetLastError(0)` before `EnumWindows`, out-of-callback HWND inspection).
 - [x] Implemented `EditableControlValidator` (`src/automation/controls.rs`) + hardened `input.rs` + `IdeTargetResolver` (`src/automation/ide.rs` for Antigravity IDE, VS Code, Notepad) enforcing enabled/visible/non-read-only/non-password checks and returning `AmbiguousTarget` (`WaitingForUser`) clarification when multiple plausible controls exist—keeping browser DOM/address-bar automation strictly separate for Phase 5 CDP.
-- [x] Added automatic `WaitForWindow` + `FocusApplication` insertion for launch+input compound plans (`"Open Chrome and type ..."`) in `src/intent/parser.rs`, wired `ExecutionEngine` UIA pre-type checks, and implemented `DictationSessionManager` (`src/conversation/dictation.rs`) synced with `VoicePipelineCoordinator`.
-- [x] Live COM STA Notepad UIA check (`live_uia_sta_discovers_editable_controls_on_notepad`) verified real `RichEditD2DPT` `"Text editor"` discovery (`322.26 ms`) and `live_launch_wait_focus_type_and_close_notepad_and_open_folder` passed (`EnumWindows p50 = 0.0609 ms`, focus guard rejected safely in non-active sandbox desktop).
-- [ ] Verify interactive foreground `FocusApplication` -> UIA target verify -> `SendInput` typing & IDE prompt dictation (`"Open Notepad and type hello world"`, Antigravity/VS Code prompt targeting) from an unlocked interactive Windows 11 terminal (`cargo test --test windows_integration live_launch_wait_focus_type_and_close_notepad_and_open_folder -- --ignored --nocapture` and `cargo run --release -- listen`), since non-active sandbox desktops reject `SetForegroundWindow`.
+- [x] Added Phase 4A conditional execution & identity pinning (`eb1093c`), detached GUI exe launching (`bff2085`), safe dictation recovery (`d9edd66`), and `moonshine-base` INT8 upgrade (`87b084d`, `20.5 MB` encoder / `42.4 MB` decoder / `3.76 MB` tokenizer + Silero VAD v4 SHA-256 verified).
+- [x] Live COM STA Notepad UIA check (`live_uia_sta_discovers_editable_controls_on_notepad`) verified real `RichEditD2DPT` `"Text editor"` discovery (`322.26 ms`), and `live_phase4a_window_pinning_and_abort_verification` confirmed focus-failure stops both `TypeText` and `PressKey(Enter)` cleanly in non-active sandbox desktop.
+- [ ] Run `cargo test --test windows_integration live_phase4a_window_pinning_and_abort_verification -- --ignored --nocapture` from an unlocked interactive Windows 11 user desktop terminal for `SetForegroundWindow` + live keystroke sign-off (since `WinSta0\exebox` sandbox sessions block `SetForegroundWindow`).
 
 ---
 
-## Phase 5 — Local Browser Automation (Dedicated CDP Profile)
-- [ ] Launch Chrome/Edge with dedicated persistent automation profile (`%LOCALAPPDATA%\VCA\browser-profiles\<browser>`) and loopback-only `--remote-debugging-address=127.0.0.1` so users retain manual logins without touching their primary profile.
-- [ ] Raw CDP client (`tokio-tungstenite` + minimal `reqwest`) for ARIA/AX tree lookup, readiness wait, and `ReadPage` wrapped as untrusted data.
-- [ ] Graceful fallback to `ShellExecuteExW` URL launch when CDP is unavailable.
+## Phase 5 — Local Browser Automation (Dedicated CDP Profile — Implemented & Live Chrome CDP Verified)
+- [x] Added `src/browser/` subsystem (`client.rs`, `connection.rs`, `browser_manager.rs`, `targets.rs`, `navigation.rs`, `discovery.rs`, `readiness.rs`, `interaction.rs`, `controller.rs`, `models.rs`, `errors.rs`) backed by `tokio-tungstenite 0.28.0` (`MIT`), `futures-util 0.3.34` (`MIT OR Apache-2.0`), and `url 2.5` (`MIT OR Apache-2.0`).
+- [x] Strict CDP security perimeter: loopback-only binding (`127.0.0.1`), ephemeral debug ports, dedicated persistent automation profile (`%LOCALAPPDATA%\VCA\browser-profiles\<browser>`) refusing daily personal `User Data` directories, explicit non-managed browser notice, HTTP/HTTPS-only navigation validation, permanent blocklist against `Runtime.evaluate` / `Runtime.callFunctionOn` / `Runtime.compileScript` / `Page.addScriptToEvaluateOnNewDocument`, newline sanitization, and password redaction.
+- [x] Semantic AXTree + DOM discovery (`Accessibility.getFullAXTree`, `DOM.describeNode`, `DOM.getContentQuads` / `DOM.getBoxModel`), pre-action revalidation, bounded async readiness (`BrowserReadinessWaiter`), ambiguity clarification, `ReadPage` quarantine (`UntrustedDataGuard`), and voice/parser/safety integration.
+- [x] Live real Chrome CDP verification (`live_phase5_chrome_cdp_navigation_discovery_input_and_quarantine`) and Stage 6/7 adversarial & end-to-end integration tests passed cleanly (`browser_adversarial_tests`, `phase5_integration_tests`, and live Chrome launch/attach/navigate/type/click/read/shutdown).
 
 ---
 

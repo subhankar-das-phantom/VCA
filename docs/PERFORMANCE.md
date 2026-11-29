@@ -64,3 +64,17 @@ Every benchmark run reports **p50**, **p95**, **max**, and process memory (`Work
    - Win32 `EnumWindows` snapshot on live Windows 11 (`n = 10`, inspecting outside the kernel callback): `p50 = 0.0609 ms`, `p95/max = 0.1936 ms`.
    - Dedicated COM STA (`vca-uia-sta`) UIA editable-control discovery on live Notepad (`HWND 68202`): `322.26 ms` (including initial STA COM & `IUIAutomation` spin-up; UIA stays strictly off `OpenApplication` launch fast path).
    - Pure Rust control validator + IDE target resolver (`EditableControlValidator` + `IdeTargetResolver`): `< 0.05 ms` average in mocked latency checks (`< 5 ms` budget).
+
+## 7. Measured Phase 2 (Moonshine Base INT8) & Phase 5 CDP Benchmarks (`vca speech-bench` / `vca cdp-bench`)
+
+Measured on Windows 11 (`AMD Ryzen 5 4600G`, `16 GB RAM`) via `cargo run -- speech-bench --iterations 5` (`moonshine-base` INT8) and `cargo run -- cdp-bench --iterations 100 --live-chrome`:
+
+- **Moonshine Base INT8 + Silero VAD v4 (`debug` build telemetry):**
+  - Cold model load (`ort_intra_threads = 4`): `SileroVad = 145.58 ms`, `MoonshineBaseInt8 = 2202.71 ms`, cold first 1.0s inference = `69.79 ms`.
+  - Warm STT inference: ~1s `p50 = 63.97 ms` (`rtf = 0.062`), ~3s `p50 = 148.40 ms` (`rtf = 0.038`), ~10s `p50 = 462.81 ms` (`rtf = 0.048`).
+  - Process memory footprint (loaded ONNX + VAD): `working_set = 175.01 MB`, `private_bytes = 149.83 MB`.
+- **Phase 5 CDP Actor & Automation Pipelines (`n = 100`, loopback WS + mock AX/DOM fixture + live Chrome cold probe):**
+  - Loopback WebSocket CDP connect (cold): `2.615 ms`; WS JSON-RPC round-trip: `cold = 0.861 ms`, `warm p50 = 0.237 ms`, `p95 = 0.534 ms`, `max = 0.800 ms` (`n = 99`).
+  - Semantic AX+DOM element discovery: `cold = 0.303 ms`, `warm p50 = 0.078 ms`, `p95 = 0.120 ms` (`n = 99`); revalidation: `cold = 0.033 ms`, `warm p50 = 0.017 ms` (`n = 99`).
+  - Verified `TypeText`: `warm p50 = 0.224 ms`, `p95 = 0.483 ms`; verified `ClickElement`: `warm p50 = 0.215 ms`, `p95 = 0.383 ms`; cancellation gate: `p50 = 0.0008 ms` (`n = 100`).
+  - Live local `chrome.exe` cold CDP launch + `/json/version` + target attach: `664.31 ms`; CDP bench process memory: `working_set = 28.80 MB`, `private_bytes = 6.47 MB`.

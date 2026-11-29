@@ -36,3 +36,10 @@
 ## 3. Dependency & Model Licensing
 
 All Rust transitive crates and planned model weights are audited independently in [docs/LICENSES.md](LICENSES.md).
+
+## Phase 5 Chrome DevTools Protocol (CDP) Security Perimeter
+
+- **Loopback-Only Transport:** `--remote-debugging-address=127.0.0.1` with ephemeral port allocation, strict `validate_loopback_http_url` (`/json/version`) and `validate_loopback_ws_url` (`ws://127.0.0.1` / `ws://localhost` / `ws://[::1]`) validation; arbitrary remote WebSocket URLs and LAN exposure are rejected at the transport boundary.
+- **Dedicated Persistent Automation Profile:** VCA launches managed browsers with `--user-data-dir=%LOCALAPPDATA%\VCA\browser-profiles\<browser>`, explicitly rejecting the user's daily personal `User Data` directory and never silently copying cookies or falling back to an empty throwaway profile on lock/conflict. Clean shutdown terminates only the VCA-owned PID tracked via `vca-cdp-session.json` and `ManagedBrowserProcess`.
+- **No Arbitrary JS Injection:** `CdpClient` permanently blocks `Runtime.evaluate`, `Runtime.callFunctionOn`, `Runtime.compileScript`, `Runtime.runScript`, and `Page.addScriptToEvaluateOnNewDocument` (`BrowserError::ArbitraryJsBlocked`). Discovery and interaction rely strictly on `Accessibility.getFullAXTree`, `DOM.describeNode`, `DOM.getContentQuads`/`DOM.getBoxModel`, `DOM.focus`, `Input.insertText`, and `Input.dispatchMouseEvent` / `Input.dispatchKeyEvent`.
+- **Navigation, Target & Sensitivity Guards:** `validate_navigation_url` enforces `http://`/`https://` schemes (`javascript:`, `vbscript:`, `file:`, `data:` rejected by both `SafetyPolicy` and navigator); target IDs, attached `sessionId`s, and origins are revalidated before actions; `ReadPage` output is wrapped via `UntrustedDataGuard` (`UntrustedSource::WebPage`); password fields reject automation unless explicitly enabled and input previews/logs redact sensitive values (`redact_sensitive_text`).
