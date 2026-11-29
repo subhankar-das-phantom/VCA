@@ -50,9 +50,13 @@
 
 ---
 
-## Phase 4 — Dictation Mode & Isolated UI Automation
-- [ ] Dedicated COM STA worker thread for `uiautomation` (`0.25.3`) with bounded searches, timeouts, and `TaskToken` cancellation (never on the launch fast path).
-- [ ] Verified IDE/editor prompt field targeting (Antigravity IDE, VS Code), literal dictation isolated by `Escape`/shortcut + configurable spoken exit phrases, and frictionless separate `"Submit the prompt"` execution.
+## Phase 4 — Dictation Mode & Isolated UI Automation (Implemented & STA-Verified; Interactive Foreground Desktop Typing Pending User Desktop Sign-Off)
+- [x] Added `uiautomation 0.25.3` (`Apache-2.0`, sharing `windows 0.62.2`) and dedicated `COINIT_APARTMENTTHREADED` COM STA worker (`WindowsUiaWorker` on `vca-uia-sta` via lazy `OnceLock`, `sync_channel(16)`, bounded depth/nodes, deadlines, `TaskToken` cancellation, never on `OpenApplication` fast path).
+- [x] Implemented `WindowReadinessTracker` (`src/automation/readiness.rs`) + hardened `window.rs` (`ThreadInputAttachment` RAII cleanup, `IsWindowEnabled` / UIPI / PID / `exe_path` identity verification, `SetLastError(0)` before `EnumWindows`, out-of-callback HWND inspection).
+- [x] Implemented `EditableControlValidator` (`src/automation/controls.rs`) + hardened `input.rs` + `IdeTargetResolver` (`src/automation/ide.rs` for Antigravity IDE, VS Code, Notepad) enforcing enabled/visible/non-read-only/non-password checks and returning `AmbiguousTarget` (`WaitingForUser`) clarification when multiple plausible controls exist—keeping browser DOM/address-bar automation strictly separate for Phase 5 CDP.
+- [x] Added automatic `WaitForWindow` + `FocusApplication` insertion for launch+input compound plans (`"Open Chrome and type ..."`) in `src/intent/parser.rs`, wired `ExecutionEngine` UIA pre-type checks, and implemented `DictationSessionManager` (`src/conversation/dictation.rs`) synced with `VoicePipelineCoordinator`.
+- [x] Live COM STA Notepad UIA check (`live_uia_sta_discovers_editable_controls_on_notepad`) verified real `RichEditD2DPT` `"Text editor"` discovery (`322.26 ms`) and `live_launch_wait_focus_type_and_close_notepad_and_open_folder` passed (`EnumWindows p50 = 0.0609 ms`, focus guard rejected safely in non-active sandbox desktop).
+- [ ] Verify interactive foreground `FocusApplication` -> UIA target verify -> `SendInput` typing & IDE prompt dictation (`"Open Notepad and type hello world"`, Antigravity/VS Code prompt targeting) from an unlocked interactive Windows 11 terminal (`cargo test --test windows_integration live_launch_wait_focus_type_and_close_notepad_and_open_folder -- --ignored --nocapture` and `cargo run --release -- listen`), since non-active sandbox desktops reject `SetForegroundWindow`.
 
 ---
 

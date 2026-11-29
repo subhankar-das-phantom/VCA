@@ -70,7 +70,10 @@ mod win_tests {
             .handle_utterance("Wait until Notepad is ready")
             .await
             .unwrap();
-        assert!(wait_rep.outcomes[0].is_completed());
+        assert!(
+            wait_rep.outcomes[0].is_completed(),
+            "wait_rep failed: {wait_rep:?}"
+        );
 
         // 3. Verify EnumWindows sees at least one visible window while Notepad is running
         let mut enum_times = Vec::new();
@@ -121,6 +124,84 @@ mod win_tests {
         }
 
         // 5. Close Notepad cleanly
+        let close_rep = session.handle_utterance("Close Notepad").await.unwrap();
+        assert!(close_rep.outcomes[0].is_completed());
+    }
+
+    #[tokio::test]
+    #[ignore = "Opens real Notepad and inspects UIA controls via dedicated COM STA worker"]
+    async fn live_uia_sta_discovers_editable_controls_on_notepad() {
+        use vca::automation::controls::{EditableControlValidator, EditableTargetSelector};
+        use vca::automation::ide::{IdePromptResolution, IdeTargetResolver};
+        use vca::automation::platform::UiaSearchOptions;
+
+        let apps = built_in_app_defaults();
+        let discovered = discover_applications(&apps);
+        let cfg = ApplicationsConfig {
+            applications: apps,
+            folders: BTreeMap::new(),
+        };
+        let registry = ApplicationRegistry::from_config(&cfg, &discovered);
+
+        let platform = Arc::new(NativePlatform::new());
+        let mut session = VcaSession::new(platform.clone(), VcaConfig::default(), registry);
+
+        let launch_rep = session.handle_utterance("Open Notepad").await.unwrap();
+        assert!(launch_rep.outcomes[0].is_completed());
+
+        let wait_rep = session
+            .handle_utterance("Wait until Notepad is ready")
+            .await
+            .unwrap();
+        assert!(
+            wait_rep.outcomes[0].is_completed(),
+            "wait_rep failed: {wait_rep:?}"
+        );
+
+        let notepad_query = session
+            .registry
+            .resolve_app("notepad")
+            .unwrap()
+            .to_window_query(None);
+        let win = platform.find_window(&notepad_query).unwrap().unwrap();
+        let uia = platform
+            .uia_backend()
+            .expect("WindowsPlatform should expose isolated COM STA UIA backend");
+
+        let t0 = std::time::Instant::now();
+        let controls = uia
+            .discover_editable_controls(win.hwnd, &UiaSearchOptions::default(), None)
+            .expect("UIA STA discovery should succeed on live Notepad window");
+        let uia_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "Live UIA STA Notepad controls ({} found in {:.2} ms): {:?}",
+            controls.len(),
+            uia_ms,
+            controls
+        );
+
+        assert!(
+            !controls.is_empty(),
+            "expected at least one editable control in live Notepad"
+        );
+        let ide_kind = IdeTargetResolver::classify_window(&win);
+        println!("IdeTargetResolver::classify_window => {ide_kind:?}");
+        if let Some(kind) = ide_kind {
+            let res = IdeTargetResolver::resolve_prompt_control(kind, &controls);
+            println!("IdeTargetResolver::resolve_prompt_control => {res:?}");
+            assert!(!matches!(res, IdePromptResolution::NotFound(_)));
+        }
+
+        let selector = EditableTargetSelector {
+            app_id: "notepad".to_string(),
+            label_hint: None,
+            prefer_focused: true,
+            allow_password_fields: false,
+        };
+        let resolution =
+            EditableControlValidator::resolve_candidates(&controls, &selector).unwrap();
+        println!("EditableControlValidator resolution => {resolution:?}");
+
         let close_rep = session.handle_utterance("Close Notepad").await.unwrap();
         assert!(close_rep.outcomes[0].is_completed());
     }

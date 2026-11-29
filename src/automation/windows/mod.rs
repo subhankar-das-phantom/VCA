@@ -6,19 +6,22 @@ pub mod uia;
 pub mod window;
 
 use crate::automation::platform::{
-    AutomationError, LaunchResult, PlatformAutomation, PlatformCapabilities, WindowInfo,
-    WindowQuery,
+    AutomationError, LaunchResult, PlatformAutomation, PlatformCapabilities, UiAutomationBackend,
+    WindowInfo, WindowQuery,
 };
 use crate::execution::action::KeyChord;
 use std::path::Path;
+use std::sync::OnceLock;
 
 /// Native Windows automation implementation calling Win32 & COM APIs directly.
-#[derive(Debug, Default, Clone)]
-pub struct WindowsPlatform;
+#[derive(Debug, Default)]
+pub struct WindowsPlatform {
+    uia_worker: OnceLock<Option<uia::WindowsUiaWorker>>,
+}
 
 impl WindowsPlatform {
     pub fn new() -> Self {
-        Self
+        Self::default()
     }
 }
 
@@ -30,10 +33,23 @@ impl PlatformAutomation for WindowsPlatform {
             can_enumerate_windows: true,
             can_focus_windows: true,
             can_inject_input: true,
-            can_read_accessibility_tree: false, // Enabled in Phase 4 isolated COM UIA worker
+            can_read_accessibility_tree: true,
             can_capture_global_ptt: true,
-            notes: "Win32 native backend; UIPI prevents SendInput into elevated Admin windows unless VCA is elevated.",
+            notes: "Win32 native backend + isolated COM STA UIA worker; UIPI prevents SendInput into elevated Admin windows unless VCA is elevated.",
         }
+    }
+
+    fn uia_backend(&self) -> Option<&dyn UiAutomationBackend> {
+        self.uia_worker
+            .get_or_init(|| match uia::WindowsUiaWorker::new() {
+                Ok(w) => Some(w),
+                Err(err) => {
+                    tracing::warn!(error = %err, "failed to start Windows COM STA UIA worker");
+                    None
+                }
+            })
+            .as_ref()
+            .map(|w| w as &dyn UiAutomationBackend)
     }
     fn launch_application(
         &self,

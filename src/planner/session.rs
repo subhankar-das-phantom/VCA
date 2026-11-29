@@ -242,7 +242,15 @@ impl<P: PlatformAutomation> VcaSession<P> {
         } else if report.outcomes.iter().all(|o| o.is_completed()) {
             self.state_machine.transition(ConversationState::Idle);
         } else if let Some(last) = report.outcomes.last() {
-            self.state_machine.fail(last.message.clone());
+            if last
+                .message
+                .contains("multiple plausible editable controls")
+            {
+                self.state_machine
+                    .transition(ConversationState::WaitingForUser);
+            } else {
+                self.state_machine.fail(last.message.clone());
+            }
         }
         report
     }

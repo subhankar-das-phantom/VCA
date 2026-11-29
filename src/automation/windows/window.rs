@@ -1,7 +1,9 @@
 use crate::automation::platform::{AutomationError, WindowInfo, WindowQuery};
 use crate::automation::windows::from_wide_slice;
 use std::path::PathBuf;
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{
+    CloseHandle, HANDLE, HWND, LPARAM, SetLastError, WIN32_ERROR, WPARAM,
+};
 use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows::Win32::System::Threading::{
     AttachThreadInput, GetCurrentProcess, GetCurrentThreadId, OpenProcess, OpenProcessToken,
@@ -58,12 +60,16 @@ impl Drop for ThreadInputAttachment {
 
 /// Enumerates visible top-level Win32 windows with process metadata and elevation status.
 pub fn enumerate_windows() -> Result<Vec<WindowInfo>, AutomationError> {
-    let mut windows: Vec<WindowInfo> = Vec::with_capacity(64);
-    let ptr = (&raw mut windows) as isize;
+    let mut hwnds: Vec<isize> = Vec::with_capacity(64);
+    let ptr = (&raw mut hwnds) as isize;
 
+    // Clear any stale Win32 LastError (e.g. WAIT_TIMEOUT from ShellExecuteExW) before EnumWindows.
+    unsafe { SetLastError(WIN32_ERROR(0)) };
     if let Err(err) = unsafe { EnumWindows(Some(enum_window_proc), LPARAM(ptr)) } {
-        // Win32 EnumWindows returns FALSE with ERROR_SUCCESS (0) on an empty/headless desktop.
-        if err.code().0 != 0 {
+        // Win32 EnumWindows returns FALSE with ERROR_SUCCESS (0) on empty desktops, or
+        // ERROR_TIMEOUT (0x80070102) if a window stalls during enumeration.
+        let code = err.code().0 as u32;
+        if code != 0 && (hwnds.is_empty() || code != 0x8007_0102) {
             return Err(AutomationError::NativeFailure {
                 op: "EnumWindows",
                 detail: err.to_string(),
@@ -71,6 +77,13 @@ pub fn enumerate_windows() -> Result<Vec<WindowInfo>, AutomationError> {
         }
     }
 
+    let mut windows = Vec::with_capacity(hwnds.len());
+    for raw in hwnds {
+        let hwnd = HWND(raw as *mut core::ffi::c_void);
+        if let Some(info) = inspect_hwnd(hwnd) {
+            windows.push(info);
+        }
+    }
     Ok(windows)
 }
 
@@ -79,10 +92,8 @@ unsafe extern "system" fn enum_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         return BOOL(1);
     }
 
-    let list = unsafe { &mut *(lparam.0 as *mut Vec<WindowInfo>) };
-    if let Some(info) = inspect_hwnd(hwnd) {
-        list.push(info);
-    }
+    let list = unsafe { &mut *(lparam.0 as *mut Vec<isize>) };
+    list.push(hwnd.0 as isize);
     BOOL(1)
 }
 

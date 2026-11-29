@@ -56,3 +56,11 @@ Every benchmark run reports **p50**, **p95**, **max**, and process memory (`Work
    - Measures real ring-buffer callback duration & overflow count (`48 kHz` stereo blocks).
    - Measures `48 kHz stereo -> 16 kHz mono` `rubato::Fft` resampling latency.
    - Reports Silero VAD v4 + Moonshine Tiny INT8 cold load time, warmup time, cold first-inference vs warm inference across short (~1s), medium (~3s), and long (~10s) clips (`p50`, `p95`, `max`, RTF), `ort_intra_threads` (`4`), and working-set / private memory delta separately from Win32 dispatch metrics.
+4. **Phase 3 Deterministic Engine Benchmarks (`vca bench --iterations 100`, Ryzen 5 4600G `--release`):**
+   - Cold timings: `parse = 0.0417 ms`, `context_lookup = 0.0030 ms`, `resolve = 0.0356 ms`, `workflow_plan = 0.0219 ms`.
+   - Warm timings (`n = 99`): parsing `p50 = 0.0040 ms` (`max = 0.0060 ms`), context lookup `p50 = 0.0001 ms` (`max = 0.0003 ms`), reference resolution `p50 = 0.0145 ms` (`max = 0.0299 ms`), workflow planning `p50 = 0.0006 ms` (`max = 0.0039 ms`).
+   - Benchmark process memory: `working_set = 18.03 MB`, `private_bytes = 3.02 MB`.
+5. **Phase 4 UI Automation & Readiness Profiling (`tests/windows_integration.rs` + unit suite):**
+   - Win32 `EnumWindows` snapshot on live Windows 11 (`n = 10`, inspecting outside the kernel callback): `p50 = 0.0609 ms`, `p95/max = 0.1936 ms`.
+   - Dedicated COM STA (`vca-uia-sta`) UIA editable-control discovery on live Notepad (`HWND 68202`): `322.26 ms` (including initial STA COM & `IUIAutomation` spin-up; UIA stays strictly off `OpenApplication` launch fast path).
+   - Pure Rust control validator + IDE target resolver (`EditableControlValidator` + `IdeTargetResolver`): `< 0.05 ms` average in mocked latency checks (`< 5 ms` budget).

@@ -1,5 +1,10 @@
 use crate::automation::application::ApplicationRegistry;
+use crate::automation::controls::{
+    EditableControlValidator, EditableResolution, EditableTargetSelector,
+};
+use crate::automation::ide::{IdePromptResolution, IdePromptRole, IdeTargetResolver};
 use crate::automation::platform::{AutomationError, PlatformAutomation, WindowQuery};
+use crate::automation::readiness::WindowReadinessTracker;
 use crate::config::{GeneralConfig, SafetyConfig};
 use crate::conversation::AiDestination;
 use crate::execution::action::{
@@ -12,7 +17,7 @@ use crate::safety::{SafetyPolicy, SafetyVerdict};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 /// Executes typed, validated actions through the native platform backend while
 /// enforcing safety rules, readiness polling, and generation-stamped cancellation.
@@ -410,16 +415,31 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                 } else {
                     *timeout_ms
                 };
-                let win = self
-                    .wait_for_window_ready(&query, effective_timeout, token)
-                    .await?;
+                let ready = WindowReadinessTracker::wait_for_ready(
+                    self.platform.as_ref(),
+                    &query,
+                    effective_timeout,
+                    self.general.poll_interval_ms,
+                    token,
+                )
+                .await
+                .map_err(|err| match err {
+                    AutomationError::UiaCancelled(msg) => ExecutionError::Cancelled(msg),
+                    other => ExecutionError::Automation(other),
+                })?;
                 let now = Instant::now();
                 record.timestamps.native_api_returned_at = Some(now);
                 record.timestamps.app_ready_at = Some(now);
                 Ok((
-                    format!("Window ready: {} ('{}')", app.display_name, win.title),
+                    format!(
+                        "Window ready: {} ('{}')",
+                        app.display_name, ready.window.title
+                    ),
                     VerificationStatus::Verified {
-                        detail: format!("hwnd {} visible", win.hwnd),
+                        detail: format!(
+                            "hwnd {} visible (pid {})",
+                            ready.window.hwnd, ready.window.pid
+                        ),
                     },
                 ))
             }
@@ -429,12 +449,18 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                 expected_app_id,
             } => {
                 let expected = self.resolve_expected_query(expected_app_id.as_deref(), registry);
+                self.verify_editable_target_with_uia(
+                    expected.as_ref(),
+                    expected_app_id.as_deref(),
+                    None,
+                    token,
+                )?;
                 self.platform.type_text(text, expected.as_ref())?;
                 record.timestamps.native_api_returned_at = Some(Instant::now());
                 Ok((
                     format!("Typed {} characters (not submitted)", text.chars().count()),
                     VerificationStatus::Verified {
-                        detail: "foreground window checked & SendInput completed".to_string(),
+                        detail: "foreground window, identity & editable control verified; SendInput completed".to_string(),
                     },
                 ))
             }
@@ -456,6 +482,12 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
 
             ActionKind::SubmitPrompt { expected_app_id } => {
                 let expected = self.resolve_expected_query(expected_app_id.as_deref(), registry);
+                self.verify_editable_target_with_uia(
+                    expected.as_ref(),
+                    expected_app_id.as_deref(),
+                    Some(IdePromptRole::ChatPromptInput),
+                    token,
+                )?;
                 let enter = KeyChord {
                     modifiers: Vec::new(),
                     key: KeyCode::Enter,
@@ -465,12 +497,19 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                 Ok((
                     "Submitted prompt via Enter".to_string(),
                     VerificationStatus::Verified {
-                        detail: "explicit submit key dispatched".to_string(),
+                        detail: "explicit submit key dispatched on verified target".to_string(),
                     },
                 ))
             }
 
-            ActionKind::EnterDictation { .. } => {
+            ActionKind::EnterDictation { target_app_id } => {
+                let expected = self.resolve_expected_query(target_app_id.as_deref(), registry);
+                if self.general.verify_foreground_before_typing && expected.is_some() {
+                    let _ = EditableControlValidator::verify_foreground_window(
+                        self.platform.as_ref(),
+                        expected.as_ref(),
+                    )?;
+                }
                 record.timestamps.native_api_returned_at = Some(Instant::now());
                 Ok((
                     "Entered dictation mode".to_string(),
@@ -551,39 +590,86 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
             .map(|app| app.to_window_query(None))
     }
 
-    async fn wait_for_window_ready(
+    fn verify_editable_target_with_uia(
         &self,
-        query: &WindowQuery,
-        timeout_ms: u64,
+        expected: Option<&WindowQuery>,
+        expected_app_id: Option<&str>,
+        requested_ide_role: Option<IdePromptRole>,
         token: &TaskToken,
-    ) -> Result<crate::automation::platform::WindowInfo, ExecutionError> {
-        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
-        let poll = Duration::from_millis(self.general.poll_interval_ms.max(10));
+    ) -> Result<(), ExecutionError> {
+        if !self.general.verify_foreground_before_typing {
+            return Ok(());
+        }
+        let Some(uia) = self.platform.uia_backend() else {
+            return Ok(());
+        };
 
-        loop {
-            if token.is_stale() {
-                return Err(ExecutionError::Cancelled(
-                    "window readiness wait cancelled".to_string(),
-                ));
-            }
-            if let Some(win) = self.platform.find_window(query)? {
-                return Ok(win);
-            }
-            let now = Instant::now();
-            if now >= deadline {
-                return Err(AutomationError::WaitTimeout {
-                    target: query.app_id.clone(),
-                    timeout_ms,
+        let win =
+            EditableControlValidator::verify_foreground_window(self.platform.as_ref(), expected)?;
+        let options = crate::automation::platform::UiaSearchOptions::default();
+        let app_label = expected_app_id
+            .map(str::to_string)
+            .unwrap_or_else(|| win.process_name.clone());
+
+        if let Some(ide_kind) = IdeTargetResolver::classify_window(&win) {
+            let controls = uia.discover_editable_controls(win.hwnd, &options, Some(token))?;
+            return match IdeTargetResolver::resolve_prompt_control_with_intent(
+                ide_kind,
+                &controls,
+                requested_ide_role,
+                None,
+            ) {
+                IdePromptResolution::Selected(ctrl) => {
+                    EditableControlValidator::validate_control(&ctrl, false)?;
+                    if !ctrl.has_keyboard_focus {
+                        uia.focus_control(&ctrl, &options, Some(token))?;
+                    }
+                    Ok(())
                 }
-                .into());
-            }
-            let sleep_dur = (deadline - now).min(poll);
-            tokio::select! {
-                _ = token.cancelled() => {
-                    return Err(ExecutionError::Cancelled("window wait interrupted".to_string()));
+                IdePromptResolution::Ambiguous { prompt, .. } => {
+                    Err(AutomationError::AmbiguousTarget {
+                        app: app_label,
+                        detail: prompt,
+                    }
+                    .into())
                 }
-                _ = tokio::time::sleep(sleep_dur) => {}
+                IdePromptResolution::NotFound(reason) => Err(AutomationError::NoEditableControl {
+                    app: format!("{app_label}: {reason}"),
+                }
+                .into()),
+            };
+        }
+
+        let selector = EditableTargetSelector {
+            app_id: app_label.clone(),
+            label_hint: None,
+            prefer_focused: true,
+            allow_password_fields: false,
+        };
+        let (_win, resolution, _all) = EditableControlValidator::discover_and_resolve(
+            self.platform.as_ref(),
+            expected,
+            &selector,
+            &options,
+            Some(token),
+        )?;
+        match resolution {
+            EditableResolution::Selected(ctrl) => {
+                EditableControlValidator::validate_control(&ctrl, false)?;
+                if !ctrl.has_keyboard_focus {
+                    uia.focus_control(&ctrl, &options, Some(token))?;
+                }
+                Ok(())
             }
+            EditableResolution::Ambiguous { prompt, .. } => Err(AutomationError::AmbiguousTarget {
+                app: app_label,
+                detail: prompt,
+            }
+            .into()),
+            EditableResolution::NoneFound { reason } => Err(AutomationError::NoEditableControl {
+                app: format!("{app_label}: {reason}"),
+            }
+            .into()),
         }
     }
 }

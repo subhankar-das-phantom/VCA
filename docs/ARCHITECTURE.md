@@ -64,10 +64,11 @@ Global PTT Hook (Win32 WH_KEYBOARD_LL: immediate key-down & key-up + missed-rele
   3. Process/window identity matches `expected_app_id` (and in Phase 4, verified target input control via UIA).
   4. If any check fails, **zero keystrokes are sent** and a recoverable error is returned.
 
-### 3.3 UI Automation Isolation (Phase 4)
-- **Dedicated COM Worker:** Blocking Windows UI Automation COM calls run exclusively on a dedicated `COINIT_APARTMENTTHREADED` STA worker thread—never on Tokio runtime worker threads, audio capture callbacks, or the `WH_KEYBOARD_LL` hook thread.
-- **Bounded & Cancellable:** UIA searches enforce shallow depth limits, element count caps, explicit deadlines, and `TaskToken` checks.
-- **Off the Launch Fast Path:** UIA discovery is **never** invoked during `OpenApplication` or `FocusApplication` fast-path dispatch.
+### 3.3 UI Automation Isolation & Editable-Control Targeting (Phase 4)
+- **Dedicated COM STA Worker (`src/automation/windows/uia.rs`):** `WindowsUiaWorker` initializes lazily on first use (`OnceLock`) inside a dedicated `vca-uia-sta` OS thread calling `CoInitializeEx(None, COINIT_APARTMENTTHREADED)` + `UIAutomation::new_direct()`, communicating over a bounded `sync_channel(16)` queue and joining cleanly on drop—never running on Tokio worker threads, audio callbacks, or the `WH_KEYBOARD_LL` hook thread.
+- **Bounded & Cancellable:** UIA tree walks enforce `UiaSearchOptions` depth (`max_depth = 10`), element count (`max_nodes = 256`), deadline (`timeout_ms = 1500`), and per-node `TaskToken::is_stale()` cancellation.
+- **Off the Launch Fast Path:** UIA discovery is **never** invoked during `OpenApplication` or `FocusApplication` fast-path dispatch; `OpenApplication` immediately followed by interactive typing/dictation in a compound plan automatically inserts `WaitForWindow` + `FocusApplication` readiness steps (`src/intent/parser.rs`).
+- **Ambiguity-Safe Editable Control & IDE Resolution (`controls.rs`, `ide.rs`, `dictation.rs`):** `EditableControlValidator` and `IdeTargetResolver` (for Antigravity IDE, VS Code, Notepad) require enabled, visible, non-read-only, non-password controls supporting text/value entry. Multiple plausible unfocused controls return `AmbiguousTarget` / `WaitingForUser` clarification rather than guessing candidate `[0]`. Browser-specific DOM/address-bar automation remains strictly separate for Phase 5 CDP, and `DictationSessionManager` enforces target locking and literal-only insertion.
 
 ### 3.4 Local Speech Input, VAD & Transcription Worker (Phase 2)
 - **Non-Blocking Audio Capture (`src/audio/capture.rs`, `ring_buffer.rs`):** `CpalAudioCapture` negotiates the device's native WASAPI format (`f32`/`i16`/`i32`/`u16`) and pushes samples inside a zero-allocation, zero-lock callback into `BoundedAudioRing` (`ringbuf`). A dedicated drain thread accumulates frames up to `max_recording_secs` (`45s`) while stream errors flag `device_disconnected` for recoverable reporting.
@@ -119,5 +120,5 @@ Global PTT Hook (Win32 WH_KEYBOARD_LL: immediate key-down & key-up + missed-rele
 
 `PlatformAutomation` remains a thin compile-time interface (`pub type NativePlatform = windows::WindowsPlatform;` on Windows) supplemented by `PlatformAutomation::capabilities(&self) -> PlatformCapabilities`:
 
-- **Windows (`WindowsPlatform`):** Full native capability (`can_launch_apps`, `can_enumerate_windows`, `can_focus_windows`, `can_inject_input`, `can_capture_global_ptt`, plus `can_read_accessibility_tree` in Phase 4).
+- **Windows (`WindowsPlatform`):** Full native capability (`can_launch_apps`, `can_enumerate_windows`, `can_focus_windows`, `can_inject_input`, `can_read_accessibility_tree`, `can_capture_global_ptt`).
 - **Future Linux (`LinuxPlatform`):** Implements the same traits using X11 (`x11rb` / `atspi`) or Wayland portals, accurately reporting `false` for restricted capabilities (e.g., compositor-blocked arbitrary window focus or global key injection under strict Wayland without portal/privileged daemon) so callers degrade gracefully rather than failing silently.

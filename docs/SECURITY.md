@@ -7,11 +7,14 @@
    - Untrusted text is never parsed as VCA commands, never converted into `ActionKind` values, and—when inspected by optional Phase 6 reasoning—must be wrapped in explicit data delimiters with tag escaping so injected prompt text cannot override user instructions.
    - Only validated, user-authorized actions originating from the user's command pipeline may reach `ExecutionEngine`.
 3. **No Arbitrary Shell Execution:** VCA launches resolved executables and explicit directories via `ShellExecuteExW` without `cmd.exe /c` shell interpolation. Model-proposed arbitrary shell commands are hard-blocked (`RiskLevel::Blocked`).
-4. **Strict Foreground & Target Verification:** Before sending any `SendInput` keystroke or prompt submission, `verify_foreground_target` confirms a valid visible foreground `HWND`, non-elevated integrity level (failing with `ElevatedTargetBlocked` rather than dropping UIPI-blocked input), matching `expected_app_id` / PID, and (in Phase 4) verified editable target control. On any failure, zero keystrokes are dispatched and a recoverable error is returned.
+4. **Strict Foreground, Process & Editable-Control Verification:** Before sending any `SendInput` keystroke or prompt submission, VCA enforces:
+   1. `WindowReadinessTracker` + `verify_foreground_target` confirm a valid visible foreground `HWND`, non-elevated integrity level (failing with `ElevatedTargetBlocked` rather than dropping UIPI-blocked input), and matching `expected_app_id` / PID / executable identity.
+   2. When UI Automation is active (`WindowsUiaWorker`), `EditableControlValidator` / `IdeTargetResolver` verify an enabled, visible, non-read-only, non-password target control supporting text/value entry—refusing blind typing when zero controls match or when multiple plausible controls are ambiguous (`AmbiguousTarget` -> `WaitingForUser` clarification).
+   3. On any verification failure, **zero keystrokes are dispatched** and a recoverable error is returned.
 5. **Dictation Safety, Speech Isolation & Explicit Prompt Submission:**
    - Hardware `Escape` (active only during `DictationMode`) or configured finish hotkey exits dictation deterministically; spoken exit phrases are configurable convenience triggers.
+   - `DictationSessionManager` locks active dictation to the verified target window (`matches_target`), blocks premature auto-submit, tracks literal segments, and strips CR/LF and unsafe control characters so dictated text can never execute command verbs or `Enter`.
    - Speech transcription (`MoonshineOnnxEngine`) produces text only—partial or unstable hypotheses never reach `VcaSession`, and only finalized non-cancelled transcripts execute.
-   - Dictation strips CR/LF newlines and never auto-submits text or executes command verbs.
    - Optional local models are never silently downloaded during normal startup; only explicit `vca models download` fetches documented MIT weights.
    - A separate, explicit `"Submit the prompt"` instruction directly authorizes prompt submission to the verified target without unnecessary duplicate confirmation prompts (unless `require_confirm_for_submit = true`), while sensitive external actions keep mandatory confirmation.
 6. **Dedicated Loopback Browser Automation Profile:**

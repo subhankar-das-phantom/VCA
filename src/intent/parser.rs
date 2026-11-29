@@ -187,8 +187,9 @@ impl DeterministicParser {
                 }
             }
             if !combined.is_empty() {
+                let planned = ensure_readiness_before_input_actions(combined);
                 return ParsedIntent::Actions {
-                    actions: combined,
+                    actions: planned,
                     supersedes_active: false,
                 };
             }
@@ -1085,6 +1086,60 @@ fn split_compound_clauses(input: &str) -> Vec<&str> {
     }
 
     vec![clean]
+}
+
+/// Inserts asynchronous `WaitForWindow` and `FocusApplication` when an interactive input action
+/// immediately follows `OpenApplication` for the same app without explicit readiness/focus steps.
+fn ensure_readiness_before_input_actions(actions: Vec<ActionKind>) -> Vec<ActionKind> {
+    let mut out = Vec::with_capacity(actions.len() + 2);
+    let mut launched_unwaited_app: Option<String> = None;
+
+    for action in actions {
+        match &action {
+            ActionKind::OpenApplication { app_id, .. } => {
+                launched_unwaited_app = Some(app_id.clone());
+            }
+            ActionKind::WaitForWindow { app_id, .. } | ActionKind::FocusApplication { app_id }
+                if launched_unwaited_app.as_deref() == Some(app_id.as_str()) =>
+            {
+                if matches!(action, ActionKind::FocusApplication { .. }) {
+                    launched_unwaited_app = None;
+                }
+            }
+            ActionKind::TypeText {
+                expected_app_id, ..
+            }
+            | ActionKind::PressKey {
+                expected_app_id, ..
+            }
+            | ActionKind::SubmitPrompt { expected_app_id }
+            | ActionKind::EnterDictation {
+                target_app_id: expected_app_id,
+            } => {
+                if let Some(ref launched) = launched_unwaited_app
+                    && expected_app_id.as_deref() == Some(launched.as_str())
+                {
+                    let already_waited = out.iter().rev().any(|prev| {
+                        matches!(prev, ActionKind::WaitForWindow { app_id, .. } if app_id == launched)
+                    });
+                    if !already_waited {
+                        out.push(ActionKind::WaitForWindow {
+                            app_id: launched.clone(),
+                            timeout_ms: 0,
+                        });
+                    }
+                    out.push(ActionKind::FocusApplication {
+                        app_id: launched.clone(),
+                    });
+                    launched_unwaited_app = None;
+                }
+            }
+            _ => {}
+        }
+        out.push(action);
+    }
+
+    out
 }
 
 fn starts_with_payload_verb(lower: &str) -> bool {
