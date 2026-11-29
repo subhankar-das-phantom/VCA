@@ -1,20 +1,43 @@
 use crate::automation::platform::{AutomationError, LaunchResult};
 use crate::automation::windows::to_wide_null;
+use std::os::windows::process::CommandExt;
 use std::path::Path;
+use std::process::{Command, Stdio};
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::System::Threading::GetProcessId;
 use windows::Win32::UI::Shell::{
-    SEE_MASK_FLAG_NO_UI, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
+    SEE_MASK_FLAG_NO_UI, SEE_MASK_NO_CONSOLE, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
+    ShellExecuteExW,
 };
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{PCWSTR, w};
 
-/// Launches an application via Win32 `ShellExecuteExW` and returns immediately.
-/// Never waits for the application UI or web page to finish booting.
+const DETACHED_PROCESS: u32 = 0x0000_0008;
+const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+
+/// Launches an application and returns immediately without waiting for UI readiness.
+/// Direct `.exe` binaries outside `WindowsApps` spawn detached with null stdio so Electron/Chromium
+/// children (`Code.exe`, `Antigravity IDE.exe`, `chrome.exe`) never inherit VCA's console and flood stdout/stderr.
+/// AppX/Store aliases (`WindowsApps`), UAC-elevated binaries, and non-`.exe` targets fall back to `ShellExecuteExW`.
 pub fn launch_application(
     executable: &Path,
     args: &[String],
 ) -> Result<LaunchResult, AutomationError> {
+    if should_spawn_detached_exe(executable)
+        && let Ok(child) = Command::new(executable)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
+            .spawn()
+    {
+        return Ok(LaunchResult {
+            pid: Some(child.id()),
+            launched_target: executable.to_path_buf(),
+        });
+    }
+
     let exe_str = executable.to_string_lossy();
     let params_joined = join_windows_args(args);
     let pid = shell_execute_open(
@@ -26,6 +49,18 @@ pub fn launch_application(
         pid,
         launched_target: executable.to_path_buf(),
     })
+}
+
+fn should_spawn_detached_exe(executable: &Path) -> bool {
+    let is_exe = executable
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("exe"));
+    if !is_exe {
+        return false;
+    }
+    let lower = executable.to_string_lossy().to_ascii_lowercase();
+    !lower.contains("\\windowsapps\\")
 }
 
 /// Opens a verified directory in Windows Explorer via `ShellExecuteExW`.
@@ -57,7 +92,7 @@ fn shell_execute_open(
 
     let mut sei = SHELLEXECUTEINFOW {
         cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
-        fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI,
+        fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI | SEE_MASK_NO_CONSOLE,
         lpVerb: w!("open"),
         lpFile: PCWSTR(file_wide.as_ptr()),
         lpParameters: params_wide
@@ -97,4 +132,23 @@ fn join_windows_args(args: &[String]) -> String {
         })
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_spawn_detached_exe;
+    use std::path::Path;
+
+    #[test]
+    fn detaches_standard_exe_and_preserves_shell_execute_for_windowsapps() {
+        assert!(should_spawn_detached_exe(Path::new(
+            r"C:\Program Files\Microsoft VS Code\Code.exe"
+        )));
+        assert!(!should_spawn_detached_exe(Path::new(
+            r"C:\Users\user\AppData\Local\Microsoft\WindowsApps\wt.exe"
+        )));
+        assert!(!should_spawn_detached_exe(Path::new(
+            r"C:\Users\user\Desktop\App.lnk"
+        )));
+    }
 }
