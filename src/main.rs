@@ -585,6 +585,100 @@ async fn run_benchmark<P: PlatformAutomation>(
     let mut route_samples = Vec::with_capacity(iterations);
     let mut enum_samples = Vec::with_capacity(iterations);
 
+    // Measure Phase 3 deterministic pipeline (cold first-run + warm p50/p95/max).
+    let bench_iterations = iterations.max(20);
+    let mut parse_samples = Vec::with_capacity(bench_iterations);
+    let mut context_samples = Vec::with_capacity(bench_iterations);
+    let mut resolve_samples = Vec::with_capacity(bench_iterations);
+    let mut plan_samples = Vec::with_capacity(bench_iterations);
+
+    session.context.active_app = Some("chrome".to_string());
+    session.context.active_browser = Some("chrome".to_string());
+    session.context.active_query = Some("React documentation".to_string());
+    session.context.push_recent_app("chrome");
+    let bench_cancel = vca::execution::cancellation::CancellationController::new();
+
+    for i in 0..bench_iterations {
+        let t_parse = std::time::Instant::now();
+        let parsed_cmd = vca::intent::DeterministicParser::parse(
+            "Hello, can you open Chrome and search for React documentation?",
+            false,
+            &session.context,
+            &session.registry,
+            &session.config.general.default_browser,
+        );
+        let parsed_ref = vca::intent::DeterministicParser::parse(
+            "Search the same thing on ChatGPT.",
+            false,
+            &session.context,
+            &session.registry,
+            &session.config.general.default_browser,
+        );
+        parse_samples.push(t_parse.elapsed().as_secs_f64() * 1000.0 / 2.0);
+
+        let t_ctx = std::time::Instant::now();
+        let _ = session.context.last_query();
+        let _ = session.context.last_app();
+        let _ = session.context.ambiguous_recent_apps(4);
+        context_samples.push(t_ctx.elapsed().as_secs_f64() * 1000.0);
+
+        let t_res = std::time::Instant::now();
+        let resolved = vca::resolver::ReferenceResolver::resolve_intent(
+            &parsed_ref,
+            &session.context,
+            &session.registry,
+            &session.config.general.default_browser,
+        );
+        resolve_samples.push(t_res.elapsed().as_secs_f64() * 1000.0);
+
+        let actions = match parsed_cmd {
+            vca::intent::ParsedIntent::Actions { actions, .. } => actions,
+            _ => Vec::new(),
+        };
+        let _ = resolved;
+        let t_plan = std::time::Instant::now();
+        let (plan, _tok) = session.workflows.begin_workflow(
+            "Open Chrome and search for React documentation",
+            actions,
+            false,
+            &bench_cancel,
+        );
+        let _ = plan.id;
+        plan_samples.push(t_plan.elapsed().as_secs_f64() * 1000.0);
+        let _ = i;
+    }
+
+    println!(
+        "Phase 3 cold timings: parse={:.4} ms, context_lookup={:.4} ms, resolve={:.4} ms, workflow_plan={:.4} ms",
+        parse_samples[0], context_samples[0], resolve_samples[0], plan_samples[0]
+    );
+    if let Some(st) = compute_stats_ms(&parse_samples[1..]) {
+        println!(
+            "Transcript parsing warm (p50={:.4} ms, p95={:.4} ms, max={:.4} ms, n={})",
+            st.p50_ms, st.p95_ms, st.max_ms, st.count
+        );
+    }
+    if let Some(st) = compute_stats_ms(&context_samples[1..]) {
+        println!(
+            "Context lookup warm (p50={:.4} ms, p95={:.4} ms, max={:.4} ms, n={})",
+            st.p50_ms, st.p95_ms, st.max_ms, st.count
+        );
+    }
+    if let Some(st) = compute_stats_ms(&resolve_samples[1..]) {
+        println!(
+            "Reference resolution warm (p50={:.4} ms, p95={:.4} ms, max={:.4} ms, n={})",
+            st.p50_ms, st.p95_ms, st.max_ms, st.count
+        );
+    }
+    if let Some(st) = compute_stats_ms(&plan_samples[1..]) {
+        println!(
+            "Workflow planning warm (p50={:.4} ms, p95={:.4} ms, max={:.4} ms, n={})",
+            st.p50_ms, st.p95_ms, st.max_ms, st.count
+        );
+    }
+    session.context.reset();
+    session.workflows.clear_resumable();
+
     for i in 0..iterations {
         let t0 = std::time::Instant::now();
         let token = session.cancellation.begin_task(None);

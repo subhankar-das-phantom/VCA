@@ -28,11 +28,11 @@ Global PTT Hook (Win32 WH_KEYBOARD_LL: immediate key-down & key-up + missed-rele
    │       └─ Otherwise emit literal TypeText ONLY (never routed as command, never auto-submitted)
    │
    ▼ [Stage 4: Intent Resolution]
-   │    ├─ Layer 1: Deterministic Fast-Path Parser (aliases, verbs, slots, < 1 ms)
-   │    ├─ Layer 2: Context & Correction Resolver ("use Edge instead", "same question")
+   │    ├─ Layer 1: Deterministic Natural-Language Parser (`src/intent/parser.rs`, < 0.01 ms warm)
+   │    ├─ Layer 2: Contextual Reference & Correction Resolver (`src/resolver/reference.rs`, < 0.02 ms warm)
    │    └─ Layer 3: Optional Local CPU LLM (Phase 6, constrained structured JSON only)
    │
-   ▼ [Stage 5: Context Resolution] ── bind active browser/app/query/target field
+   ▼ [Stage 5: Context & Workflow Planning] ── `TaskContext` (bounded turns + TTL) & `WorkflowCoordinator` (`WorkflowPlan` + `Resumable` steps)
    │
    ▼ [Stage 6: Command Validation & Safety Policy] ── verify app/folder exists, classify risk
    │
@@ -74,6 +74,11 @@ Global PTT Hook (Win32 WH_KEYBOARD_LL: immediate key-down & key-up + missed-rele
 - **Resampling (`src/audio/resampler.rs`):** `MonoResampler` downmixes channels and resamples via pure-Rust `rubato::Fft` to 16 kHz mono `f32`.
 - **Bounded Speech Worker (`src/speech/worker.rs`, `vad.rs`, `engine.rs`):** Runs on a dedicated `vca-speech-worker` thread (`mpsc::channel(4)`). Preloads and warms `SileroVadBackend` (v4, 480-sample 30 ms frames) and `MoonshineOnnxEngine` (Tiny INT8) once when present on disk—never downloading silently on startup. ONNX Runtime global threads are bounded conservatively (`ort_intra_threads = 4`, `inter_threads = 1`, `spin_control = false`).
 - **Finalized-Only Handoff (`src/planner/voice.rs`):** `VoicePipelineCoordinator` verifies `TaskToken::is_stale()` at capture drain, pre-VAD, pre-STT, and post-STT; partial hypotheses are never forwarded, and `DictationMode` isolates dictated speech from command parsing and submission.
+
+### 3.5 Deterministic Command Engine, Contextual Resolution & Workflow Lifecycle (Phase 3)
+- **Conversational Fast-Path Parsing (`src/intent/parser.rs`):** `DeterministicParser` strips combinable polite lead-ins (`"Hello, can you please ..."`) and target articles/suffixes (`"the Chrome browser"`, `"my billing project"`) strictly at command boundaries while preserving literal search queries and dictation payloads, supporting multi-step compound clauses (`"Open Chrome and search for React documentation"`) and reference classification (`ReferenceKind`).
+- **Contextual Reference & Correction Resolution (`src/resolver/reference.rs`, `src/conversation/context.rs`):** `ReferenceResolver` consumes `ParsedIntent`, bounded `TaskContext` (`MAX_HISTORY_ENTRIES = 8`, `MAX_FIELD_CHARS = 512`, configurable TTL & `reset()`), and `ApplicationRegistry` to resolve `"use Edge instead"`, `"no, open VS Code instead"`, `"search the same thing on ChatGPT"`, and `"do the same"`, returning `ResolutionResult::NeedsClarification` rather than guessing when multiple recent targets are ambiguous.
+- **Workflow Lifecycle & Resumability (`src/execution/workflow.rs`, `src/planner/session.rs`):** `VcaSession` coordinates `WorkflowCoordinator` (`WorkflowId`, `WorkflowState`, `WorkflowStepState::Resumable`) so corrections atomically invalidate obsolete workflows (`TaskToken::is_stale()`) and explicit `"Stop"` preserves remaining unstarted steps for safe `"Continue"`, with `UntrustedDataGuard` + hardened `SafetyPolicy` (`src/safety/policy.rs`) gating every action.
 
 ---
 

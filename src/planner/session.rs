@@ -9,12 +9,14 @@ use crate::execution::action::{ActionKind, TaskId};
 use crate::execution::cancellation::CancellationController;
 use crate::execution::engine::ExecutionEngine;
 use crate::execution::result::TaskReport;
+use crate::execution::workflow::{WorkflowCoordinator, WorkflowReport};
 use crate::intent::{DeterministicParser, ParsedIntent};
+use crate::resolver::{ReferenceResolver, ResolutionResult};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Top-level coordinator binding conversation state, bounded context, cancellation,
-/// deterministic command routing, and the native execution engine.
+/// deterministic command routing, contextual resolution, and workflow execution.
 pub struct VcaSession<P: PlatformAutomation> {
     pub config: VcaConfig,
     pub registry: ApplicationRegistry,
@@ -22,6 +24,7 @@ pub struct VcaSession<P: PlatformAutomation> {
     pub context: TaskContext,
     pub cancellation: CancellationController,
     pub engine: ExecutionEngine<P>,
+    pub workflows: WorkflowCoordinator,
     next_task_id: AtomicU64,
 }
 
@@ -35,6 +38,7 @@ impl<P: PlatformAutomation> VcaSession<P> {
             context: TaskContext::default(),
             cancellation: CancellationController::new(),
             engine,
+            workflows: WorkflowCoordinator::new(),
             next_task_id: AtomicU64::new(1),
         }
     }
@@ -43,6 +47,7 @@ impl<P: PlatformAutomation> VcaSession<P> {
     pub async fn handle_utterance(&mut self, utterance: &str) -> Result<TaskReport, String> {
         let is_dictating = self.state_machine.is_dictating();
         if !is_dictating {
+            self.context.expire_if_needed();
             self.state_machine
                 .transition(ConversationState::CommandMode);
         }
@@ -80,139 +85,46 @@ impl<P: PlatformAutomation> VcaSession<P> {
                 Ok(report)
             }
 
-            ParsedIntent::Actions {
-                actions,
-                supersedes_active,
-            } => {
+            ParsedIntent::Actions { ref actions, .. }
                 if actions
                     .iter()
-                    .any(|a| matches!(a, ActionKind::CancelTask { .. }))
-                {
-                    let new_gen = self.cancellation.cancel_active("user stop/cancel");
-                    if let Some(prev_id) = self.context.last_task_id {
-                        self.context.mark_task_cancelled(prev_id);
-                    }
-                    self.state_machine.cancel();
-                    return Ok(TaskReport {
-                        task_id,
-                        generation: new_gen,
-                        outcomes: Vec::new(),
-                        cancelled: true,
-                        blocked_reason: None,
-                        confirmation_prompt: None,
-                    });
-                }
-
-                let token = self
-                    .cancellation
-                    .begin_task(supersedes_active.then_some("superseded by new command"));
-                self.record_context_from_actions(task_id, utterance, &actions);
-                self.execute_and_update_state(task_id, actions, &token)
-                    .await
-            }
-
-            ParsedIntent::SwitchBrowser { new_browser } => {
-                let token = self
-                    .cancellation
-                    .begin_task(Some("switched browser via correction"));
+                    .any(|a| matches!(a, ActionKind::CancelTask { .. })) =>
+            {
+                let new_gen = self
+                    .workflows
+                    .cancel_active(&self.cancellation, "user stop/cancel");
+                self.context.clear_active_workflow();
                 if let Some(prev_id) = self.context.last_task_id {
                     self.context.mark_task_cancelled(prev_id);
                 }
-
-                self.context.active_browser = Some(new_browser.clone());
-                self.context.active_app = Some(new_browser.clone());
-
-                let mut actions = Vec::new();
-                match (
-                    self.context.active_destination,
-                    self.context.active_query.clone(),
-                ) {
-                    (Some(AiDestination::SearchEngine) | None, Some(query)) => {
-                        actions.push(ActionKind::SearchWeb {
-                            query,
-                            browser_id: new_browser,
-                        });
-                    }
-                    (Some(dest), _) => {
-                        actions.push(ActionKind::NavigateBrowser {
-                            url: dest.url_for_query(self.context.active_query.as_deref()),
-                            browser_id: new_browser,
-                        });
-                    }
-                    (None, None) => {
-                        actions.push(ActionKind::OpenApplication {
-                            app_id: new_browser,
-                            args: Vec::new(),
-                        });
-                    }
-                }
-
-                self.record_context_from_actions(task_id, utterance, &actions);
-                self.execute_and_update_state(task_id, actions, &token)
-                    .await
-            }
-
-            ParsedIntent::SwitchDestination { new_destination } => {
-                let token = self
-                    .cancellation
-                    .begin_task(Some("switched AI destination via correction"));
-                let browser = self
-                    .context
-                    .preferred_browser(&self.config.general.default_browser)
-                    .to_string();
-                self.context.active_destination = Some(new_destination);
-                self.context.active_browser = Some(browser.clone());
-
-                let actions = vec![ActionKind::NavigateBrowser {
-                    url: new_destination.url_for_query(self.context.active_query.as_deref()),
-                    browser_id: browser,
-                }];
-                self.record_context_from_actions(task_id, utterance, &actions);
-                self.execute_and_update_state(task_id, actions, &token)
-                    .await
-            }
-
-            ParsedIntent::ReferenceRequest { kind, raw } => {
-                match crate::resolver::ReferenceResolver::resolve_intent(
-                    &ParsedIntent::ReferenceRequest {
-                        kind,
-                        raw: raw.clone(),
-                    },
-                    &self.context,
-                    &self.registry,
-                    &self.config.general.default_browser,
-                ) {
-                    crate::resolver::ResolutionResult::Resolved(cmd) => {
-                        let token = self.cancellation.begin_task(
-                            cmd.supersedes_active
-                                .then_some("resolved follow-up command"),
-                        );
-                        self.record_context_from_actions(task_id, utterance, &cmd.actions);
-                        self.execute_and_update_state(task_id, cmd.actions, &token)
-                            .await
-                    }
-                    crate::resolver::ResolutionResult::NeedsClarification(msg) => {
-                        self.state_machine
-                            .transition(ConversationState::WaitingForUser);
-                        Err(msg)
-                    }
-                    crate::resolver::ResolutionResult::NotFound => {
-                        self.state_machine
-                            .fail(format!("unresolved reference: '{raw}'"));
-                        Err(format!(
-                            "Could not resolve reference in '{raw}' from context."
-                        ))
-                    }
-                }
-            }
-
-            ParsedIntent::NeedsClarification { message } => {
-                self.state_machine
-                    .transition(ConversationState::WaitingForUser);
-                Err(message)
+                self.state_machine.cancel();
+                Ok(TaskReport {
+                    task_id,
+                    generation: new_gen,
+                    outcomes: Vec::new(),
+                    cancelled: true,
+                    blocked_reason: None,
+                    confirmation_prompt: None,
+                })
             }
 
             ParsedIntent::ContinueLastTask => {
+                if self.workflows.resumable_plan().is_some() {
+                    self.state_machine.transition(ConversationState::Executing);
+                    if let Some(wf_report) = self
+                        .workflows
+                        .continue_resumable(
+                            &self.engine,
+                            task_id,
+                            &self.registry,
+                            &self.cancellation,
+                        )
+                        .await
+                    {
+                        self.context.clear_active_workflow();
+                        return Ok(self.finalize_workflow_report(wf_report, false, false));
+                    }
+                }
                 if let Some(last_utterance) = self.context.interrupted_utterance.take() {
                     Box::pin(self.handle_utterance(&last_utterance)).await
                 } else {
@@ -220,35 +132,101 @@ impl<P: PlatformAutomation> VcaSession<P> {
                 }
             }
 
-            ParsedIntent::Unresolved { raw } => {
-                self.state_machine
-                    .fail(format!("unrecognized command: '{raw}'"));
-                Err(format!(
-                    "Unresolved command '{raw}'. Deterministic fast-path did not match; Phase 6 optional local reasoning is not enabled yet."
-                ))
+            other => {
+                match ReferenceResolver::resolve_intent(
+                    &other,
+                    &self.context,
+                    &self.registry,
+                    &self.config.general.default_browser,
+                ) {
+                    ResolutionResult::Resolved(cmd) => {
+                        if cmd.supersedes_active
+                            && let Some(prev_id) = self.context.last_task_id
+                        {
+                            self.context.mark_task_cancelled(prev_id);
+                        }
+                        if let Some(ref browser) = cmd.clarified_browser {
+                            self.context.active_browser = Some(browser.clone());
+                            self.context.active_app = Some(browser.clone());
+                        }
+                        if let Some(dest) = cmd.clarified_destination {
+                            self.context.active_destination = Some(dest);
+                        }
+
+                        let (plan, token) = self.workflows.begin_workflow(
+                            utterance,
+                            cmd.actions.clone(),
+                            cmd.supersedes_active,
+                            &self.cancellation,
+                        );
+                        self.context.set_active_workflow(plan.id.0);
+                        self.record_context_from_actions(task_id, utterance, &cmd.actions);
+
+                        let wants_dictation = cmd
+                            .actions
+                            .iter()
+                            .any(|a| matches!(a, ActionKind::EnterDictation { .. }));
+                        let exits_dictation = cmd
+                            .actions
+                            .iter()
+                            .any(|a| matches!(a, ActionKind::ExitDictation));
+
+                        self.state_machine.transition(ConversationState::Executing);
+                        let wf_report = self
+                            .workflows
+                            .execute_plan(
+                                &self.engine,
+                                task_id,
+                                plan,
+                                &self.registry,
+                                &self.cancellation,
+                                &token,
+                            )
+                            .await;
+                        self.context.clear_active_workflow();
+
+                        if wf_report.task_report.cancelled {
+                            self.context.mark_task_cancelled(task_id.0);
+                        }
+                        Ok(self.finalize_workflow_report(
+                            wf_report,
+                            wants_dictation,
+                            exits_dictation,
+                        ))
+                    }
+                    ResolutionResult::NeedsClarification(msg) => {
+                        self.state_machine
+                            .transition(ConversationState::WaitingForUser);
+                        Err(msg)
+                    }
+                    ResolutionResult::NotFound => match other {
+                        ParsedIntent::Unresolved { raw } => {
+                            self.state_machine
+                                .fail(format!("unrecognized command: '{raw}'"));
+                            Err(format!(
+                                "Unresolved command '{raw}'. Deterministic fast-path did not match; Phase 6 optional local reasoning is not enabled yet."
+                            ))
+                        }
+                        _ => {
+                            self.state_machine
+                                .fail(format!("unresolved reference: '{utterance}'"));
+                            Err(format!(
+                                "Could not resolve reference in '{utterance}' from context."
+                            ))
+                        }
+                    },
+                }
             }
         }
     }
 
-    async fn execute_and_update_state(
+    fn finalize_workflow_report(
         &mut self,
-        task_id: TaskId,
-        actions: Vec<ActionKind>,
-        token: &crate::execution::cancellation::TaskToken,
-    ) -> Result<TaskReport, String> {
-        let wants_dictation = actions
-            .iter()
-            .any(|a| matches!(a, ActionKind::EnterDictation { .. }));
-        let exits_dictation = actions
-            .iter()
-            .any(|a| matches!(a, ActionKind::ExitDictation));
-
-        self.state_machine.transition(ConversationState::Executing);
-        let report = self
-            .engine
-            .execute_plan(task_id, actions, &self.registry, &self.cancellation, token)
-            .await;
-
+        wf_report: WorkflowReport,
+        wants_dictation: bool,
+        exits_dictation: bool,
+    ) -> TaskReport {
+        let report = wf_report.task_report;
         if report.cancelled {
             self.state_machine.cancel();
         } else if let Some(ref prompt) = report.confirmation_prompt {
@@ -266,8 +244,7 @@ impl<P: PlatformAutomation> VcaSession<P> {
         } else if let Some(last) = report.outcomes.last() {
             self.state_machine.fail(last.message.clone());
         }
-
-        Ok(report)
+        report
     }
 
     fn record_context_from_actions(
@@ -338,22 +315,48 @@ impl<P: PlatformAutomation> VcaSession<P> {
             entry.query = Some(q);
         }
 
+        let mut resolved_apps = Vec::new();
+        if let Some(ref app) = entry.app_id {
+            resolved_apps.push(app.clone());
+        }
+        if let Some(ref browser) = entry.browser_id
+            && !resolved_apps.contains(browser)
+        {
+            resolved_apps.push(browser.clone());
+        }
+        let resolved_query = entry.query.clone();
+        let destination = entry.destination;
+
         self.context.push_history(entry);
+        self.context.record_turn(
+            utterance,
+            Some(task_id.0),
+            resolved_apps,
+            resolved_query,
+            destination,
+            false,
+        );
     }
 }
 
 fn extract_ai_query_if_present(utterance: &str) -> Option<String> {
-    let lower = utterance.trim().to_ascii_lowercase();
-    for prefix in ["ask gemini ", "ask chatgpt "] {
-        if lower.starts_with(prefix) {
-            let rest = utterance.trim()[prefix.len()..]
+    let trimmed = utterance.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    for prefix in ["ask gemini ", "ask chatgpt ", "ask chat gpt "] {
+        if let Some(idx) = lower.find(prefix) {
+            let rest = trimmed[idx + prefix.len()..]
                 .trim()
                 .trim_end_matches(['.', '!', '?'])
                 .trim();
             if !rest.is_empty()
                 && !matches!(
                     rest.to_ascii_lowercase().as_str(),
-                    "the same question" | "same question" | "that" | "it"
+                    "the same thing"
+                        | "same thing"
+                        | "the same question"
+                        | "same question"
+                        | "that"
+                        | "it"
                 )
             {
                 return Some(rest.to_string());
