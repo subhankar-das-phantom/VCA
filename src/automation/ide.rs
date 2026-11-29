@@ -1,4 +1,6 @@
-use crate::automation::controls::{EditableControlValidator, EditableTargetSelector};
+use crate::automation::controls::{
+    EditableControlValidator, EditableTargetSelector, matches_hint_tokens,
+};
 use crate::automation::platform::{EditableControlInfo, WindowInfo};
 
 /// Supported IDE / editor categories with specific prompt-field discovery heuristics.
@@ -487,10 +489,27 @@ fn resolve_by_label_hint(
             candidates: partial,
         }
     } else {
-        IdePromptResolution::NotFound(format!(
-            "no editable control matching '{hint}' found in '{app_id}' (available: {})",
-            build_prompt_hint_summary(valid)
-        ))
+        let token_matches: Vec<EditableControlInfo> = valid
+            .iter()
+            .filter(|c| matches_hint_tokens(c, hint))
+            .cloned()
+            .collect();
+        if token_matches.len() == 1 {
+            IdePromptResolution::Selected(token_matches[0].clone())
+        } else if token_matches.len() > 1 {
+            IdePromptResolution::Ambiguous {
+                prompt: format!(
+                    "Multiple editable controls matched '{hint}' in '{app_id}': {}",
+                    build_prompt_hint_summary(&token_matches)
+                ),
+                candidates: token_matches,
+            }
+        } else {
+            IdePromptResolution::NotFound(format!(
+                "no editable control matching '{hint}' found in '{app_id}' (available: {})",
+                build_prompt_hint_summary(valid)
+            ))
+        }
     }
 }
 

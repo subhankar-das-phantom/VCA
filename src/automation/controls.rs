@@ -509,7 +509,7 @@ fn normalized_words(text: &str) -> Vec<String> {
         .collect()
 }
 
-fn matches_hint_tokens(control: &EditableControlInfo, hint: &str) -> bool {
+pub(crate) fn matches_hint_tokens(control: &EditableControlInfo, hint: &str) -> bool {
     let hint_tokens = normalized_words(hint);
     if hint_tokens.is_empty() {
         return false;

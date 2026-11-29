@@ -563,7 +563,7 @@ async fn scenario_7_session_requests_clarification_without_dispatching_on_ambigu
 async fn scenario_8_focus_guard_mismatch_fails_safely_then_recovers() {
     let platform = MockPlatform::new();
     // Chrome is foreground, NOT Notepad.
-    platform.add_window(WindowInfo {
+    let chrome = WindowInfo {
         hwnd: 777,
         pid: 9001,
         process_name: "chrome.exe".to_string(),
@@ -573,7 +573,8 @@ async fn scenario_8_focus_guard_mismatch_fails_safely_then_recovers() {
         is_visible: true,
         is_minimized: false,
         is_elevated: false,
-    });
+    };
+    platform.add_window(chrome.clone());
 
     let mut session = VcaSession::new(
         platform.clone(),
@@ -581,7 +582,19 @@ async fn scenario_8_focus_guard_mismatch_fails_safely_then_recovers() {
         build_test_registry(None),
     );
     session.context.active_app = Some("notepad".to_string());
+    let enter_mismatch = session.handle_utterance("Type the prompt.").await.unwrap();
+    assert!(matches!(
+        enter_mismatch.outcomes[0].record.lifecycle,
+        ExecutionLifecycle::Failed { .. }
+    ));
+    assert!(!session.state_machine.is_dictating());
+
+    // Enter dictation legitimately with Notepad active, then switch foreground to Chrome.
+    session.handle_utterance("Open Notepad.").await.unwrap();
+    let _ = platform.take_calls();
     session.handle_utterance("Type the prompt.").await.unwrap();
+    assert!(session.state_machine.is_dictating());
+    *platform.foreground.lock().unwrap() = Some(chrome);
 
     // Fails safely because foreground is chrome.exe while expected app is notepad.
     let failed_report = session

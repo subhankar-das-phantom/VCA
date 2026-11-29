@@ -146,10 +146,15 @@ async fn refuses_to_send_keystrokes_when_foreground_target_mismatches() {
         build_test_registry(None),
     );
     session.context.active_app = Some("antigravity".to_string());
-    session.handle_utterance("Type the prompt.").await.unwrap();
+    let enter_err = session.handle_utterance("Type the prompt.").await.unwrap();
+    assert!(matches!(
+        enter_err.outcomes[0].record.lifecycle,
+        ExecutionLifecycle::Failed { .. }
+    ));
+    assert!(!session.state_machine.is_dictating());
 
     let report = session
-        .handle_utterance("Sensitive text that must not go to Chrome")
+        .handle_utterance("type Sensitive text that must not go to Chrome")
         .await
         .unwrap();
 

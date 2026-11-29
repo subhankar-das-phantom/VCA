@@ -155,8 +155,19 @@ impl Default for UiaSearchOptions {
     fn default() -> Self {
         Self {
             timeout_ms: 1500,
-            max_depth: 10,
-            max_nodes: 256,
+            max_depth: 14,
+            max_nodes: 400,
+        }
+    }
+}
+
+impl UiaSearchOptions {
+    /// Deeper bounded UIA tree budget suited for Electron/Chromium IDEs (VS Code, Antigravity).
+    pub fn for_ide() -> Self {
+        Self {
+            timeout_ms: 1800,
+            max_depth: 28,
+            max_nodes: 1500,
         }
     }
 }

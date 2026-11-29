@@ -2,7 +2,7 @@ use crate::automation::application::ApplicationRegistry;
 use crate::automation::controls::{
     EditableControlValidator, EditableResolution, EditableTargetSelector,
 };
-use crate::automation::ide::{IdePromptResolution, IdePromptRole, IdeTargetResolver};
+use crate::automation::ide::{IdeKind, IdePromptResolution, IdePromptRole, IdeTargetResolver};
 use crate::automation::platform::{AutomationError, PlatformAutomation, WindowInfo, WindowQuery};
 use crate::automation::readiness::WindowReadinessTracker;
 use crate::config::{GeneralConfig, SafetyConfig};
@@ -824,12 +824,17 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
 
         let win =
             EditableControlValidator::verify_foreground_window(self.platform.as_ref(), expected)?;
-        let options = crate::automation::platform::UiaSearchOptions::default();
         let app_label = expected_app_id
             .map(str::to_string)
             .unwrap_or_else(|| win.process_name.clone());
 
         if let Some(ide_kind) = IdeTargetResolver::classify_window(&win) {
+            let options = match ide_kind {
+                IdeKind::Antigravity | IdeKind::VsCode => {
+                    crate::automation::platform::UiaSearchOptions::for_ide()
+                }
+                _ => crate::automation::platform::UiaSearchOptions::default(),
+            };
             let controls = uia.discover_editable_controls(win.hwnd, &options, Some(token))?;
             return match IdeTargetResolver::resolve_prompt_control_with_intent(
                 ide_kind,
@@ -858,6 +863,7 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
             };
         }
 
+        let options = crate::automation::platform::UiaSearchOptions::default();
         let clean_hint = label_hint
             .map(str::trim)
             .filter(|s| !s.is_empty())

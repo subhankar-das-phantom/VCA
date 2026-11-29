@@ -1470,3 +1470,33 @@ async fn test8_stale_token_and_superseding_command_during_clarification() {
         "stale workflow typing must never execute after replacement: {calls:?}"
     );
 }
+
+#[tokio::test]
+async fn test8_failed_enter_dictation_never_traps_session_in_dictation_mode() {
+    let platform = MultiControlMockPlatform::new_chrome_new_tab();
+    let reg = build_test_registry(Some(&std::env::temp_dir()));
+    let mut session = VcaSession::new(platform.clone(), default_test_config(), reg);
+
+    // Context targets Chrome, but user is focused on Notepad when saying "Type the prompt".
+    session.handle_utterance("Open Chrome").await.unwrap();
+    let notepad = make_window(8888, 9888, "notepad.exe", "Untitled - Notepad", false);
+    platform.inner.add_window(notepad);
+
+    let failed_enter = session.handle_utterance("Type the prompt").await.unwrap();
+    assert!(matches!(
+        failed_enter.outcomes[0].record.lifecycle,
+        ExecutionLifecycle::Failed { .. }
+    ));
+    assert!(
+        !session.state_machine.is_dictating(),
+        "failed EnterDictation must NOT enter DictationMode"
+    );
+
+    // Repeating "Type the prompt" remains a command (not literal DictationText).
+    let retry_enter = session.handle_utterance("Type the prompt").await.unwrap();
+    assert!(matches!(
+        retry_enter.outcomes[0].record.kind,
+        ActionKind::EnterDictation { .. }
+    ));
+    assert!(!session.state_machine.is_dictating());
+}

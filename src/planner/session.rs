@@ -318,10 +318,10 @@ impl<P: PlatformAutomation> VcaSession<P> {
         } else if let Some(ref blocked) = report.blocked_reason {
             self.pending_target_clarification = None;
             self.state_machine.fail(blocked.clone());
-        } else if exits_dictation {
+        } else if exits_dictation && report.outcomes.iter().all(|o| o.is_completed()) {
             self.pending_target_clarification = None;
             self.state_machine.exit_dictation();
-        } else if wants_dictation {
+        } else if wants_dictation && report.outcomes.iter().all(|o| o.is_completed()) {
             self.pending_target_clarification = None;
             self.state_machine.enter_dictation();
         } else if report.outcomes.iter().all(|o| o.is_completed()) {

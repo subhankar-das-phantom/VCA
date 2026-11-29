@@ -378,10 +378,12 @@ fn handle_discover_editable(
             detail: e.to_string(),
         })?;
 
-    let focused_runtime = uia
+    let focused_elem = uia
         .get_focused_element()
         .ok()
-        .filter(|el| element_belongs_to_window(&walker, el, hwnd, win_pid))
+        .filter(|el| element_belongs_to_window(&walker, el, hwnd, win_pid));
+    let focused_runtime = focused_elem
+        .as_ref()
         .and_then(|el| el.get_runtime_id().ok());
 
     let max_depth = options.max_depth.max(1);
@@ -391,6 +393,16 @@ fn handle_discover_editable(
 
     let mut visited = 0usize;
     let mut results = Vec::new();
+    let mut seen_rids: Vec<Vec<i32>> = Vec::new();
+
+    if let Some(ref focused) = focused_elem
+        && let Some(info) = inspect_if_editable(focused, hwnd, win_pid, focused_runtime.as_deref())
+    {
+        if !info.runtime_id.is_empty() {
+            seen_rids.push(info.runtime_id.clone());
+        }
+        results.push(info);
+    }
 
     while let Some((elem, depth)) = queue.pop_front() {
         check_budget(
@@ -404,11 +416,16 @@ fn handle_discover_editable(
             break;
         }
 
-        if let Some(info) = inspect_if_editable(&elem, hwnd, win_pid, focused_runtime.as_deref()) {
+        if let Some(info) = inspect_if_editable(&elem, hwnd, win_pid, focused_runtime.as_deref())
+            && (info.runtime_id.is_empty() || !seen_rids.contains(&info.runtime_id))
+        {
+            if !info.runtime_id.is_empty() {
+                seen_rids.push(info.runtime_id.clone());
+            }
             results.push(info);
         }
 
-        if depth >= max_depth {
+        if depth >= max_depth || should_prune_subtree(&elem) {
             continue;
         }
 
@@ -630,10 +647,16 @@ fn element_belongs_to_window(
     }
 
     let mut cur = elem.clone();
-    for _ in 0..24 {
+    for _ in 0..64 {
         let Ok(parent) = walker.get_parent(&cur) else {
             break;
         };
+        if win_pid != 0
+            && let Ok(pid) = parent.get_process_id()
+            && pid == win_pid
+        {
+            return true;
+        }
         if let Ok(native) = parent.get_native_window_handle()
             && (HWND::from(native).0 as isize) == hwnd
         {
@@ -642,6 +665,21 @@ fn element_belongs_to_window(
         cur = parent;
     }
     false
+}
+
+fn should_prune_subtree(elem: &UIElement) -> bool {
+    matches!(
+        elem.get_control_type(),
+        Ok(ControlType::MenuBar
+            | ControlType::Menu
+            | ControlType::MenuItem
+            | ControlType::TitleBar
+            | ControlType::StatusBar
+            | ControlType::ScrollBar
+            | ControlType::Thumb
+            | ControlType::Separator
+            | ControlType::Image)
+    )
 }
 
 fn inspect_if_editable(

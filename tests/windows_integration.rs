@@ -113,14 +113,21 @@ mod win_tests {
                 "Verified focus guard triggered cleanly in non-active desktop: {}",
                 focus_rep.outcomes[0].message
             );
-            // Confirm TypeText also refuses to send keystrokes when foreground verification fails.
-            session.handle_utterance("Type the prompt").await.unwrap();
-            let blocked_type = session.handle_utterance("must not type").await.unwrap();
+            // Confirm failed EnterDictation stays out of DictationMode and TypeText also refuses when focus fails.
+            let enter_fail = session.handle_utterance("Type the prompt").await.unwrap();
+            assert!(matches!(
+                enter_fail.outcomes[0].record.lifecycle,
+                ExecutionLifecycle::Failed { .. }
+            ));
+            assert!(!session.state_machine.is_dictating());
+            let blocked_type = session
+                .handle_utterance("type must not type")
+                .await
+                .unwrap();
             assert!(matches!(
                 blocked_type.outcomes[0].record.lifecycle,
                 ExecutionLifecycle::Failed { .. }
             ));
-            session.handle_utterance("Finish dictation").await.unwrap();
         }
 
         // 5. Close Notepad cleanly
