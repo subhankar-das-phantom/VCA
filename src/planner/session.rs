@@ -172,6 +172,46 @@ impl<P: PlatformAutomation> VcaSession<P> {
                     .await
             }
 
+            ParsedIntent::ReferenceRequest { kind, raw } => {
+                match crate::resolver::ReferenceResolver::resolve_intent(
+                    &ParsedIntent::ReferenceRequest {
+                        kind,
+                        raw: raw.clone(),
+                    },
+                    &self.context,
+                    &self.registry,
+                    &self.config.general.default_browser,
+                ) {
+                    crate::resolver::ResolutionResult::Resolved(cmd) => {
+                        let token = self.cancellation.begin_task(
+                            cmd.supersedes_active
+                                .then_some("resolved follow-up command"),
+                        );
+                        self.record_context_from_actions(task_id, utterance, &cmd.actions);
+                        self.execute_and_update_state(task_id, cmd.actions, &token)
+                            .await
+                    }
+                    crate::resolver::ResolutionResult::NeedsClarification(msg) => {
+                        self.state_machine
+                            .transition(ConversationState::WaitingForUser);
+                        Err(msg)
+                    }
+                    crate::resolver::ResolutionResult::NotFound => {
+                        self.state_machine
+                            .fail(format!("unresolved reference: '{raw}'"));
+                        Err(format!(
+                            "Could not resolve reference in '{raw}' from context."
+                        ))
+                    }
+                }
+            }
+
+            ParsedIntent::NeedsClarification { message } => {
+                self.state_machine
+                    .transition(ConversationState::WaitingForUser);
+                Err(message)
+            }
+
             ParsedIntent::ContinueLastTask => {
                 if let Some(last_utterance) = self.context.interrupted_utterance.take() {
                     Box::pin(self.handle_utterance(&last_utterance)).await

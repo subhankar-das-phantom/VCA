@@ -3,6 +3,25 @@ use crate::config::DictationConfig;
 use crate::conversation::{AiDestination, TaskContext};
 use crate::execution::action::{ActionKind, KeyChord};
 
+/// Contextual reference or correction shape detected by the deterministic parser.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReferenceKind {
+    /// E.g., "Actually, use Edge instead", "No, open VS Code instead", "Change the target to Notepad"
+    Correction { replacement: String },
+    /// E.g., "Search the same thing on ChatGPT", "Ask Gemini the same question"
+    ReuseQuery {
+        destination: Option<AiDestination>,
+        target_phrase: Option<String>,
+    },
+    /// E.g., "Do the same", "Repeat that", "Do that again"
+    RepeatLast,
+    /// E.g., "Use that one", "Open that application", "Focus that app", "Close it"
+    TargetPronoun {
+        action_hint: Option<String>,
+        raw_target: String,
+    },
+}
+
 /// Structured output from the deterministic command router (Layer 1 & Layer 2).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ParsedIntent {
@@ -17,6 +36,10 @@ pub enum ParsedIntent {
     SwitchBrowser { new_browser: String },
     /// Context correction replacing the AI destination while preserving the previous query.
     SwitchDestination { new_destination: AiDestination },
+    /// Follow-up reference or correction delegated to `ReferenceResolver`.
+    ReferenceRequest { kind: ReferenceKind, raw: String },
+    /// Explicit clarification prompt when reference/command is ambiguous.
+    NeedsClarification { message: String },
     /// Replay previous interrupted or active task.
     ContinueLastTask,
     /// Unresolved command (falls back to Phase 6 optional local model or helpful message).

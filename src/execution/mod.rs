@@ -2,6 +2,7 @@ pub mod action;
 pub mod cancellation;
 pub mod engine;
 pub mod result;
+pub mod workflow;
 
 pub use action::{
     ActionId, ActionKind, ActionRecord, ExecutionLifecycle, KeyChord, KeyCode, Modifier,
@@ -10,3 +11,7 @@ pub use action::{
 pub use cancellation::{CancellationController, TaskToken};
 pub use engine::ExecutionEngine;
 pub use result::{ActionOutcome, ExecutionError, TaskReport};
+pub use workflow::{
+    WorkflowCoordinator, WorkflowId, WorkflowPlan, WorkflowReport, WorkflowState, WorkflowStep,
+    WorkflowStepState,
+};
