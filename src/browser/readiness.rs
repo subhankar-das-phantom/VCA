@@ -461,7 +461,7 @@ impl BrowserReadinessWaiter {
         timeout: Duration,
     ) -> Result<Option<String>, BrowserError> {
         ensure_not_stale(token, "before Page.getNavigationHistory")?;
-        let history = self
+        match self
             .transport
             .send_command(
                 session_id,
@@ -470,28 +470,43 @@ impl BrowserReadinessWaiter {
                 Some(token),
                 timeout,
             )
-            .await?;
-
-        if let Some(entries) = history.get("entries").and_then(Value::as_array)
-            && !entries.is_empty()
+            .await
         {
-            let idx = history
-                .get("currentIndex")
-                .and_then(Value::as_u64)
-                .map(|i| i as usize)
-                .unwrap_or_else(|| entries.len().saturating_sub(1));
-            if let Some(url) = entries
-                .get(idx)
-                .and_then(|e| e.get("url"))
-                .and_then(Value::as_str)
-                .filter(|u| !u.trim().is_empty())
-            {
-                return Ok(Some(url.to_string()));
+            Ok(history) => {
+                if let Some(entries) = history.get("entries").and_then(Value::as_array)
+                    && !entries.is_empty()
+                {
+                    let idx = history
+                        .get("currentIndex")
+                        .and_then(Value::as_u64)
+                        .map(|i| i as usize)
+                        .unwrap_or_else(|| entries.len().saturating_sub(1));
+                    if let Some(url) = entries
+                        .get(idx)
+                        .and_then(|e| e.get("url"))
+                        .and_then(Value::as_str)
+                        .filter(|u| !u.trim().is_empty())
+                    {
+                        return Ok(Some(url.to_string()));
+                    }
+                }
             }
+            Err(BrowserError::ProtocolError {
+                code: -32000,
+                ref message,
+                ..
+            }) if message.to_ascii_lowercase().contains("not attached") => {
+                debug!(
+                    detail = %message,
+                    "Page.getNavigationHistory reported transient mid-navigation detach; polling DOM/events"
+                );
+                return Ok(None);
+            }
+            Err(err) => return Err(err),
         }
 
         ensure_not_stale(token, "before DOM.getDocument fallback")?;
-        let doc = self
+        let doc = match self
             .transport
             .send_command(
                 session_id,
@@ -500,7 +515,16 @@ impl BrowserReadinessWaiter {
                 Some(token),
                 timeout,
             )
-            .await?;
+            .await
+        {
+            Ok(doc) => doc,
+            Err(BrowserError::ProtocolError {
+                code: -32000,
+                ref message,
+                ..
+            }) if message.to_ascii_lowercase().contains("not attached") => return Ok(None),
+            Err(err) => return Err(err),
+        };
 
         let url = doc
             .get("root")

@@ -477,8 +477,17 @@ impl BrowserNavigator {
         };
 
         let history_entry = if needs_history_fallback {
-            let history = self.fetch_navigation_history(session_id, token).await?;
-            current_history_entry(&history)
+            match self.fetch_navigation_history(session_id, token).await {
+                Ok(history) => current_history_entry(&history),
+                Err(BrowserError::ProtocolError {
+                    code: -32000,
+                    ref message,
+                    ..
+                }) if matched.is_some() && message.to_ascii_lowercase().contains("not attached") => {
+                    None
+                }
+                Err(err) => return Err(err),
+            }
         } else {
             None
         };
