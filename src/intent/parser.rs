@@ -1048,6 +1048,11 @@ fn split_compound_clauses(input: &str) -> Vec<&str> {
 
     let lower = clean.to_ascii_lowercase();
     if starts_with_payload_verb(&lower) {
+        if let Some((left, right)) = split_payload_followup(clean, &lower) {
+            let mut out = vec![left];
+            out.extend(split_compound_clauses(right));
+            return out;
+        }
         return vec![clean];
     }
 
@@ -1079,13 +1084,91 @@ fn split_compound_clauses(input: &str) -> Vec<&str> {
         let left = clean[..idx].trim().trim_end_matches([',', ';']).trim();
         let right = clean[idx + len..].trim();
         if !left.is_empty() && !right.is_empty() {
-            let mut out = vec![left];
+            let mut out = split_compound_clauses(left);
             out.extend(split_compound_clauses(right));
             return out;
         }
     }
 
+    if let Some((left, right)) = split_implicit_launch_action_boundary(clean, &lower) {
+        let mut out = vec![left];
+        out.extend(split_compound_clauses(right));
+        return out;
+    }
+
     vec![clean]
+}
+
+fn split_payload_followup<'a>(clean: &'a str, lower: &str) -> Option<(&'a str, &'a str)> {
+    // Preserve "type X and Y" / "search X and Y"; only split explicit sequential transitions
+    // ("then" / "and then") when the trailing segment clearly starts a VCA follow-up command.
+    for delim in [", and then ", " and then ", ", then ", " then "] {
+        if let Some(idx) = lower.rfind(delim) {
+            let left = clean[..idx].trim().trim_end_matches([',', ';']).trim();
+            let right = clean[idx + delim.len()..].trim();
+            if !left.is_empty() && !right.is_empty() && is_explicit_followup_command(right) {
+                return Some((left, right));
+            }
+        }
+    }
+    None
+}
+
+fn is_explicit_followup_command(raw_right: &str) -> bool {
+    let norm = normalize_command(strip_polite_prefixes(raw_right));
+    if matches!(
+        norm.as_str(),
+        "submit" | "submit the prompt" | "submit prompt" | "send the prompt" | "send prompt"
+    ) || is_finish_dictation_phrase(&norm)
+    {
+        return true;
+    }
+    if let Some(key_spec) = strip_any_prefix(&norm, &["press ", "hit "]) {
+        return KeyChord::parse(key_spec).is_ok();
+    }
+    strip_any_prefix(
+        &norm,
+        &[
+            "wait until ",
+            "wait for ",
+            "close ",
+            "quit ",
+            "exit ",
+            "focus ",
+            "switch to ",
+        ],
+    )
+    .is_some()
+}
+
+fn split_implicit_launch_action_boundary<'a>(
+    clean: &'a str,
+    lower: &str,
+) -> Option<(&'a str, &'a str)> {
+    let starts_with_launch = [
+        "open ",
+        "launch ",
+        "start ",
+        "focus ",
+        "focus on ",
+        "switch to ",
+    ]
+    .iter()
+    .any(|p| lower.starts_with(p));
+    if !starts_with_launch {
+        return None;
+    }
+
+    for marker in [" type ", " insert ", " press ", " hit "] {
+        if let Some(idx) = lower.find(marker) {
+            let left = clean[..idx].trim();
+            let right = clean[idx + 1..].trim();
+            if !left.is_empty() && !right.is_empty() {
+                return Some((left, right));
+            }
+        }
+    }
+    None
 }
 
 /// Inserts asynchronous `WaitForWindow` and `FocusApplication` when an interactive input action
@@ -1629,6 +1712,52 @@ mod tests {
                         expected_app_id: Some("notepad".to_string()),
                     },
                 ],
+                supersedes_active: false,
+            }
+        );
+
+        // Splits trailing "then press enter" cleanly off "type ..." and handles omitted separator after app name.
+        for phrase in [
+            "Open the chrome then type what's the gold rate today then press enter",
+            "Open the chrome type what's the gold rate today then press enter",
+        ] {
+            assert_eq!(
+                DeterministicParser::parse(phrase, false, &ctx, &reg, "chrome"),
+                ParsedIntent::Actions {
+                    actions: vec![
+                        ActionKind::OpenApplication {
+                            app_id: "chrome".to_string(),
+                            args: vec![],
+                        },
+                        ActionKind::WaitForWindow {
+                            app_id: "chrome".to_string(),
+                            timeout_ms: 0,
+                        },
+                        ActionKind::FocusApplication {
+                            app_id: "chrome".to_string(),
+                        },
+                        ActionKind::TypeText {
+                            text: "what's the gold rate today".to_string(),
+                            expected_app_id: Some("chrome".to_string()),
+                        },
+                        ActionKind::PressKey {
+                            chord: KeyChord::parse("Enter").unwrap(),
+                            expected_app_id: Some("chrome".to_string()),
+                        },
+                    ],
+                    supersedes_active: false,
+                }
+            );
+        }
+
+        // Literal prose containing "then" without a command still stays untouched inside TypeText.
+        assert_eq!(
+            DeterministicParser::parse("type step one then step two", false, &ctx, &reg, "chrome",),
+            ParsedIntent::Actions {
+                actions: vec![ActionKind::TypeText {
+                    text: "step one then step two".to_string(),
+                    expected_app_id: None,
+                }],
                 supersedes_active: false,
             }
         );
