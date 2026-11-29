@@ -363,4 +363,58 @@ mod win_tests {
             other => panic!("expected transcript, got {other:?}"),
         }
     }
+
+    #[tokio::test]
+    #[ignore = "Launches real Windows Notepad & verifies pinned focus/abort + UIA STA"]
+    async fn live_phase4a_window_pinning_and_abort_verification() {
+        let apps = built_in_app_defaults();
+        let discovered = discover_applications(&apps);
+        let cfg = ApplicationsConfig {
+            applications: apps,
+            folders: BTreeMap::new(),
+        };
+        let registry = ApplicationRegistry::from_config(&cfg, &discovered);
+        let platform = Arc::new(NativePlatform::new());
+        let mut session = VcaSession::new(platform.clone(), VcaConfig::default(), registry);
+
+        // Compound launch -> readiness -> focus -> type -> Enter on real Notepad.
+        let rep = session
+            .handle_utterance("Open Notepad then type Phase4A test then press enter")
+            .await
+            .expect("workflow returns TaskReport cleanly");
+        assert!(rep.outcomes.len() >= 3);
+        assert!(rep.outcomes[0].is_completed()); // Launch Notepad
+        assert!(rep.outcomes[1].is_completed()); // Window ready
+
+        if rep.outcomes[2].is_completed() {
+            // Active unlocked desktop: verify TypeText and PressKey(Enter) completed.
+            assert_eq!(rep.outcomes.len(), 5);
+            assert!(
+                rep.outcomes[3].is_completed(),
+                "TypeText: {:?}",
+                rep.outcomes[3]
+            );
+            assert!(
+                rep.outcomes[4].is_completed(),
+                "PressKey: {:?}",
+                rep.outcomes[4]
+            );
+            println!("Phase 4A live unlocked desktop Notepad + Enter passed.");
+        } else {
+            // Headless sandbox desktop: verify focus failure prevented BOTH TypeText and PressKey(Enter).
+            assert_eq!(
+                rep.outcomes.len(),
+                3,
+                "TypeText and PressKey(Enter) must never run after FocusApplication fails: {:?}",
+                rep.outcomes
+            );
+            println!(
+                "Phase 4A non-active desktop stopped cleanly before TypeText/Enter: {}",
+                rep.outcomes[2].message
+            );
+        }
+
+        let close_rep = session.handle_utterance("Close Notepad").await.unwrap();
+        assert!(close_rep.outcomes[0].is_completed());
+    }
 }

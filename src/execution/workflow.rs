@@ -4,7 +4,7 @@ use crate::execution::action::{
     ActionId, ActionKind, ActionRecord, ExecutionLifecycle, TaskId, VerificationStatus,
 };
 use crate::execution::cancellation::{CancellationController, TaskToken};
-use crate::execution::engine::ExecutionEngine;
+use crate::execution::engine::{ExecutionEngine, PinnedWindowTarget};
 use crate::execution::result::{ActionOutcome, TaskReport};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -215,6 +215,7 @@ pub struct WorkflowCoordinator {
     active_plan: Option<WorkflowPlan>,
     resumable_plan: Option<WorkflowPlan>,
     last_failed_plan: Option<WorkflowPlan>,
+    last_failed_pinned_target: Option<PinnedWindowTarget>,
     history: VecDeque<WorkflowHistoryEntry>,
     superseded_before_generation: u64,
     superseded_workflows: VecDeque<WorkflowId>,
@@ -257,6 +258,10 @@ impl WorkflowCoordinator {
 
     pub fn last_failed_plan(&self) -> Option<&WorkflowPlan> {
         self.last_failed_plan.as_ref()
+    }
+
+    pub fn last_failed_pinned_target(&self) -> Option<&PinnedWindowTarget> {
+        self.last_failed_pinned_target.as_ref()
     }
 
     pub fn history(&self) -> &VecDeque<WorkflowHistoryEntry> {
@@ -437,9 +442,23 @@ impl WorkflowCoordinator {
         &mut self,
         env: WorkflowDispatchEnv<'_, P>,
         task_id: TaskId,
+        plan: WorkflowPlan,
+        token: &TaskToken,
+        options: WorkflowExecutionOptions,
+    ) -> WorkflowReport {
+        self.execute_plan_with_pinned_options(env, task_id, plan, token, options, None)
+            .await
+    }
+
+    /// Executes workflow steps sequentially with an optional pre-verified `PinnedWindowTarget`.
+    pub async fn execute_plan_with_pinned_options<P: PlatformAutomation>(
+        &mut self,
+        env: WorkflowDispatchEnv<'_, P>,
+        task_id: TaskId,
         mut plan: WorkflowPlan,
         token: &TaskToken,
         options: WorkflowExecutionOptions,
+        initial_pinned: Option<PinnedWindowTarget>,
     ) -> WorkflowReport {
         let engine = env.engine;
         let registry = env.registry;
@@ -485,6 +504,7 @@ impl WorkflowCoordinator {
         let mut blocked_reason = None;
         let mut confirmation_prompt = None;
         let mut timed_out = false;
+        let mut pinned_target = initial_pinned;
 
         if !cancelled {
             let total_steps = plan.steps.len();
@@ -534,12 +554,13 @@ impl WorkflowCoordinator {
                     Some(limit) => {
                         match tokio::time::timeout(
                             limit,
-                            engine.execute_single(
+                            engine.execute_single_with_pinned(
                                 task_id,
                                 action.clone(),
                                 registry,
                                 cancellation,
                                 token,
+                                Some(&mut pinned_target),
                             ),
                         )
                         .await
@@ -575,7 +596,14 @@ impl WorkflowCoordinator {
                     }
                     None => {
                         engine
-                            .execute_single(task_id, action, registry, cancellation, token)
+                            .execute_single_with_pinned(
+                                task_id,
+                                action,
+                                registry,
+                                cancellation,
+                                token,
+                                Some(&mut pinned_target),
+                            )
                             .await
                     }
                 };
@@ -677,6 +705,7 @@ impl WorkflowCoordinator {
             plan.state = WorkflowState::Failed;
             if !superseded_now {
                 self.last_failed_plan = Some(plan.clone());
+                self.last_failed_pinned_target = pinned_target;
             }
         } else {
             plan.state = WorkflowState::Completed;

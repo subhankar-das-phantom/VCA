@@ -3,7 +3,7 @@ use crate::automation::controls::{
     EditableControlValidator, EditableResolution, EditableTargetSelector,
 };
 use crate::automation::ide::{IdePromptResolution, IdePromptRole, IdeTargetResolver};
-use crate::automation::platform::{AutomationError, PlatformAutomation, WindowQuery};
+use crate::automation::platform::{AutomationError, PlatformAutomation, WindowInfo, WindowQuery};
 use crate::automation::readiness::WindowReadinessTracker;
 use crate::config::{GeneralConfig, SafetyConfig};
 use crate::conversation::AiDestination;
@@ -18,6 +18,28 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
+
+/// Stable window identity captured during a workflow (`WaitForWindow` / `FocusApplication`)
+/// and revalidated before any subsequent UIA or keyboard input action.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PinnedWindowTarget {
+    pub app_id: Option<String>,
+    pub window: WindowInfo,
+}
+
+impl PinnedWindowTarget {
+    pub fn new(app_id: Option<String>, window: WindowInfo) -> Self {
+        Self { app_id, window }
+    }
+
+    pub fn matches_expected_app(&self, expected_app_id: Option<&str>) -> bool {
+        match (self.app_id.as_deref(), expected_app_id) {
+            (Some(pinned_app), Some(expected)) => pinned_app.eq_ignore_ascii_case(expected),
+            (_, None) => true,
+            (None, Some(_)) => false,
+        }
+    }
+}
 
 /// Executes typed, validated actions through the native platform backend while
 /// enforcing safety rules, readiness polling, and generation-stamped cancellation.
@@ -56,6 +78,7 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
         let mut cancelled = false;
         let mut blocked_reason = None;
         let mut confirmation_prompt = None;
+        let mut pinned_target: Option<PinnedWindowTarget> = None;
 
         for kind in actions {
             if token.is_stale() {
@@ -64,7 +87,14 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
             }
 
             let outcome = self
-                .execute_single(task_id, kind, registry, cancellation, token)
+                .execute_single_with_pinned(
+                    task_id,
+                    kind,
+                    registry,
+                    cancellation,
+                    token,
+                    Some(&mut pinned_target),
+                )
                 .await;
 
             match &outcome.record.lifecycle {
@@ -108,6 +138,20 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
         registry: &ApplicationRegistry,
         cancellation: &CancellationController,
         token: &TaskToken,
+    ) -> ActionOutcome {
+        self.execute_single_with_pinned(task_id, kind, registry, cancellation, token, None)
+            .await
+    }
+
+    /// Executes a single action while enforcing and updating a plan-scoped `PinnedWindowTarget`.
+    pub async fn execute_single_with_pinned(
+        &self,
+        task_id: TaskId,
+        kind: ActionKind,
+        registry: &ApplicationRegistry,
+        cancellation: &CancellationController,
+        token: &TaskToken,
+        pinned_target: Option<&mut Option<PinnedWindowTarget>>,
     ) -> ActionOutcome {
         let action_id = ActionId(self.next_action_id.fetch_add(1, Ordering::Relaxed));
         let mut record = ActionRecord::new(action_id, task_id, token.generation, kind);
@@ -181,7 +225,7 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
         record.transition(ExecutionLifecycle::Executing);
 
         let exec_res = self
-            .dispatch_action(&mut record, registry, cancellation, token)
+            .dispatch_action(&mut record, registry, cancellation, token, pinned_target)
             .await;
 
         match exec_res {
@@ -285,6 +329,7 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
         registry: &ApplicationRegistry,
         cancellation: &CancellationController,
         token: &TaskToken,
+        mut pinned_target: Option<&mut Option<PinnedWindowTarget>>,
     ) -> Result<(String, VerificationStatus), ExecutionError> {
         match &record.kind {
             ActionKind::OpenApplication { app_id, args } => {
@@ -300,6 +345,9 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
 
                 let launch = self.platform.launch_application(exe, &merged_args)?;
                 record.timestamps.native_api_returned_at = Some(Instant::now());
+                if let Some(slot) = pinned_target.as_deref_mut() {
+                    *slot = None;
+                }
 
                 let pid_note = launch
                     .pid
@@ -334,6 +382,12 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                     .is_some_and(|fg| fg.hwnd == focused.hwnd || fg.pid == focused.pid);
 
                 let status = if verified {
+                    if let Some(slot) = pinned_target.as_deref_mut() {
+                        *slot = Some(PinnedWindowTarget::new(
+                            Some(app_id.clone()),
+                            focused.clone(),
+                        ));
+                    }
                     VerificationStatus::Verified {
                         detail: format!("focused '{}' (hwnd {})", focused.title, focused.hwnd),
                     }
@@ -349,7 +403,11 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                 label_hint,
                 expected_app_id,
             } => {
-                let expected = self.resolve_expected_query(expected_app_id.as_deref(), registry);
+                let expected = self.resolve_expected_query_with_pinned(
+                    expected_app_id.as_deref(),
+                    pinned_target.as_deref().and_then(|s| s.as_ref()),
+                    registry,
+                )?;
                 let control_label = self.focus_editable_control_with_uia(
                     expected.as_ref(),
                     expected_app_id.as_deref(),
@@ -457,6 +515,12 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                 let now = Instant::now();
                 record.timestamps.native_api_returned_at = Some(now);
                 record.timestamps.app_ready_at = Some(now);
+                if let Some(slot) = pinned_target.as_deref_mut() {
+                    *slot = Some(PinnedWindowTarget::new(
+                        Some(app_id.clone()),
+                        ready.window.clone(),
+                    ));
+                }
                 Ok((
                     format!(
                         "Window ready: {} ('{}')",
@@ -475,7 +539,12 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                 text,
                 expected_app_id,
             } => {
-                let expected = self.resolve_expected_query(expected_app_id.as_deref(), registry);
+                let pinned_ref = pinned_target.as_deref().and_then(|s| s.as_ref());
+                let expected = self.resolve_expected_query_with_pinned(
+                    expected_app_id.as_deref(),
+                    pinned_ref,
+                    registry,
+                )?;
                 self.verify_editable_target_with_uia(
                     expected.as_ref(),
                     expected_app_id.as_deref(),
@@ -483,6 +552,7 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                     None,
                     token,
                 )?;
+                self.reverify_pinned_foreground(pinned_ref, expected_app_id.as_deref())?;
                 self.platform.type_text(text, expected.as_ref())?;
                 record.timestamps.native_api_returned_at = Some(Instant::now());
                 Ok((
@@ -497,7 +567,12 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                 chord,
                 expected_app_id,
             } => {
-                let expected = self.resolve_expected_query(expected_app_id.as_deref(), registry);
+                let pinned_ref = pinned_target.as_deref().and_then(|s| s.as_ref());
+                let expected = self.resolve_expected_query_with_pinned(
+                    expected_app_id.as_deref(),
+                    pinned_ref,
+                    registry,
+                )?;
                 self.platform.press_key(chord, expected.as_ref())?;
                 record.timestamps.native_api_returned_at = Some(Instant::now());
                 Ok((
@@ -509,7 +584,12 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
             }
 
             ActionKind::SubmitPrompt { expected_app_id } => {
-                let expected = self.resolve_expected_query(expected_app_id.as_deref(), registry);
+                let pinned_ref = pinned_target.as_deref().and_then(|s| s.as_ref());
+                let expected = self.resolve_expected_query_with_pinned(
+                    expected_app_id.as_deref(),
+                    pinned_ref,
+                    registry,
+                )?;
                 self.verify_editable_target_with_uia(
                     expected.as_ref(),
                     expected_app_id.as_deref(),
@@ -517,6 +597,7 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                     None,
                     token,
                 )?;
+                self.reverify_pinned_foreground(pinned_ref, expected_app_id.as_deref())?;
                 let enter = KeyChord {
                     modifiers: Vec::new(),
                     key: KeyCode::Enter,
@@ -617,6 +698,83 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
         expected_app_id
             .and_then(|id| registry.resolve_app(id))
             .map(|app| app.to_window_query(None))
+    }
+
+    fn resolve_expected_query_with_pinned(
+        &self,
+        expected_app_id: Option<&str>,
+        pinned: Option<&PinnedWindowTarget>,
+        registry: &ApplicationRegistry,
+    ) -> Result<Option<WindowQuery>, ExecutionError> {
+        self.reverify_pinned_foreground(pinned, expected_app_id)?;
+        let mut expected = self.resolve_expected_query(expected_app_id, registry);
+        if let (Some(query), Some(pin)) = (expected.as_mut(), pinned)
+            && pin.matches_expected_app(expected_app_id)
+        {
+            query.pid = Some(pin.window.pid);
+        }
+        Ok(expected)
+    }
+
+    fn reverify_pinned_foreground(
+        &self,
+        pinned: Option<&PinnedWindowTarget>,
+        expected_app_id: Option<&str>,
+    ) -> Result<(), ExecutionError> {
+        let Some(pin) = pinned else {
+            return Ok(());
+        };
+        if !pin.matches_expected_app(expected_app_id)
+            || !self.general.verify_foreground_before_typing
+        {
+            return Ok(());
+        }
+
+        let windows = self.platform.enumerate_windows()?;
+        let still_open = windows.iter().any(|w| {
+            w.is_visible
+                && !w.is_minimized
+                && w.hwnd == pin.window.hwnd
+                && w.pid == pin.window.pid
+                && w.process_name
+                    .eq_ignore_ascii_case(&pin.window.process_name)
+        });
+        if !still_open {
+            return Err(AutomationError::WindowNotFound(format!(
+                "pinned target '{}' (hwnd {}, pid {}) is no longer open",
+                pin.window.title, pin.window.hwnd, pin.window.pid
+            ))
+            .into());
+        }
+
+        let fg = self.platform.foreground_window()?.ok_or_else(|| {
+            AutomationError::WrongForegroundWindow {
+                expected: format!(
+                    "{} (hwnd {}, pid {})",
+                    pin.window.title, pin.window.hwnd, pin.window.pid
+                ),
+                actual: "<no foreground window>".to_string(),
+            }
+        })?;
+        if fg.hwnd != pin.window.hwnd
+            || fg.pid != pin.window.pid
+            || !fg
+                .process_name
+                .eq_ignore_ascii_case(&pin.window.process_name)
+        {
+            return Err(AutomationError::WrongForegroundWindow {
+                expected: format!(
+                    "{} (hwnd {}, pid {})",
+                    pin.window.title, pin.window.hwnd, pin.window.pid
+                ),
+                actual: format!(
+                    "{} ({}, hwnd {}, pid {})",
+                    fg.process_name, fg.title, fg.hwnd, fg.pid
+                ),
+            }
+            .into());
+        }
+        Ok(())
     }
 
     fn focus_editable_control_with_uia(

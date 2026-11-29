@@ -1,4 +1,5 @@
 use crate::automation::application::ApplicationRegistry;
+use crate::automation::controls::EditableControlValidator;
 use crate::automation::platform::PlatformAutomation;
 use crate::config::VcaConfig;
 use crate::conversation::{
@@ -6,10 +7,12 @@ use crate::conversation::{
     TaskHistoryEntry,
 };
 use crate::execution::action::{ActionKind, TaskId};
-use crate::execution::cancellation::CancellationController;
-use crate::execution::engine::ExecutionEngine;
+use crate::execution::cancellation::{CancellationController, TaskToken};
+use crate::execution::engine::{ExecutionEngine, PinnedWindowTarget};
 use crate::execution::result::TaskReport;
-use crate::execution::workflow::{WorkflowCoordinator, WorkflowReport, WorkflowStepState};
+use crate::execution::workflow::{
+    WorkflowCoordinator, WorkflowDispatchEnv, WorkflowId, WorkflowReport, WorkflowStepState,
+};
 use crate::intent::{DeterministicParser, ParsedIntent};
 use crate::resolver::{ReferenceResolver, ResolutionResult};
 use std::sync::Arc;
@@ -17,8 +20,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Debug, Clone)]
 struct PendingTargetClarification {
+    origin_workflow_id: WorkflowId,
+    origin_token: TaskToken,
     expected_app_id: Option<String>,
+    pinned_target: Option<PinnedWindowTarget>,
     remaining_actions: Vec<ActionKind>,
+}
+
+enum ClarificationWindowStatus {
+    Ready,
+    Closed(String),
+    ForegroundSwitched(String),
 }
 
 /// Top-level coordinator binding conversation state, bounded context, cancellation,
@@ -49,6 +61,48 @@ impl<P: PlatformAutomation> VcaSession<P> {
             pending_target_clarification: None,
             next_task_id: AtomicU64::new(1),
         }
+    }
+
+    /// Returns true if a control-target clarification is currently pending user input.
+    pub fn has_pending_clarification(&self) -> bool {
+        self.pending_target_clarification.is_some()
+    }
+
+    /// Returns the original `TaskToken` bound to the active pending clarification, if any.
+    pub fn pending_clarification_token(&self) -> Option<TaskToken> {
+        self.pending_target_clarification
+            .as_ref()
+            .map(|p| p.origin_token.clone())
+    }
+
+    /// Attempts to resume a pending target clarification explicitly bound to `caller_token`.
+    /// Rejects stale/cancelled tokens immediately without dispatching any OS/UIA actions.
+    pub async fn resume_clarification_with_token(
+        &mut self,
+        clarification_utterance: &str,
+        caller_token: &TaskToken,
+    ) -> Result<TaskReport, String> {
+        if caller_token.is_stale() {
+            if let Some(pending) = self.pending_target_clarification.take() {
+                self.workflows.mark_superseded(pending.origin_workflow_id);
+            }
+            self.state_machine.cancel();
+            return Err(
+                "cannot resume clarification with a stale or cancelled task token".to_string(),
+            );
+        }
+
+        let Some(pending) = self.pending_target_clarification.take() else {
+            return Err("no pending target clarification available to resume".to_string());
+        };
+        let task_id = TaskId(self.next_task_id.fetch_add(1, Ordering::Relaxed));
+        self.resume_clarification_internal(
+            task_id,
+            clarification_utterance,
+            pending,
+            Some(caller_token),
+        )
+        .await
     }
 
     /// Processes a resolved text utterance (from Phase 1 CLI/tests or Phase 2 STT).
@@ -90,6 +144,7 @@ impl<P: PlatformAutomation> VcaSession<P> {
                     .iter()
                     .any(|a| matches!(a, ActionKind::CancelTask { .. }))
             {
+                self.workflows.mark_superseded(pending.origin_workflow_id);
                 let new_gen = self
                     .workflows
                     .cancel_active(&self.cancellation, "user cancelled target clarification");
@@ -106,35 +161,16 @@ impl<P: PlatformAutomation> VcaSession<P> {
             }
 
             if !is_superseding_command_during_clarification(&parsed, utterance) {
-                let hint = clean_target_clarification_hint(utterance);
-                if hint.is_empty() {
-                    self.pending_target_clarification = Some(pending);
-                    self.state_machine
-                        .transition(ConversationState::WaitingForUser);
-                    return Err(
-                        "Please name the target field (for example, 'address bar') or say 'cancel'."
-                            .to_string(),
-                    );
-                }
-
-                let mut resumed_actions = Vec::with_capacity(pending.remaining_actions.len() + 2);
-                if let Some(ref app_id) = pending.expected_app_id
-                    && self.registry.resolve_app(app_id).is_some()
-                {
-                    resumed_actions.push(ActionKind::FocusApplication {
-                        app_id: app_id.clone(),
-                    });
-                }
-                resumed_actions.push(ActionKind::FocusControl {
-                    label_hint: hint,
-                    expected_app_id: pending.expected_app_id,
-                });
-                resumed_actions.extend(pending.remaining_actions);
-
-                return Ok(self
-                    .execute_planned_workflow(task_id, utterance, resumed_actions, false)
-                    .await);
+                return self
+                    .resume_clarification_internal(task_id, utterance, pending, None)
+                    .await;
             }
+
+            // A new command replaces the waiting clarification workflow and invalidates its token.
+            self.workflows.mark_superseded(pending.origin_workflow_id);
+            let _ = self
+                .cancellation
+                .begin_task(Some("superseded pending target clarification"));
         }
 
         match parsed {
@@ -196,7 +232,7 @@ impl<P: PlatformAutomation> VcaSession<P> {
                         .await
                     {
                         self.context.clear_active_workflow();
-                        return Ok(self.finalize_workflow_report(wf_report, false, false));
+                        return Ok(self.finalize_workflow_report(wf_report, false, false, None));
                     }
                 }
                 if let Some(last_utterance) = self.context.interrupted_utterance.take() {
@@ -228,11 +264,12 @@ impl<P: PlatformAutomation> VcaSession<P> {
                         }
 
                         Ok(self
-                            .execute_planned_workflow(
+                            .execute_planned_workflow_with_pinned(
                                 task_id,
                                 utterance,
                                 cmd.actions,
                                 cmd.supersedes_active,
+                                None,
                             )
                             .await)
                     }
@@ -267,28 +304,37 @@ impl<P: PlatformAutomation> VcaSession<P> {
         wf_report: WorkflowReport,
         wants_dictation: bool,
         exits_dictation: bool,
+        token: Option<TaskToken>,
     ) -> TaskReport {
         let report = wf_report.task_report;
         if report.cancelled {
+            self.pending_target_clarification = None;
             self.state_machine.cancel();
         } else if let Some(ref prompt) = report.confirmation_prompt {
+            self.pending_target_clarification = None;
             self.state_machine
                 .transition(ConversationState::WaitingForUser);
             let _ = prompt;
         } else if let Some(ref blocked) = report.blocked_reason {
+            self.pending_target_clarification = None;
             self.state_machine.fail(blocked.clone());
         } else if exits_dictation {
+            self.pending_target_clarification = None;
             self.state_machine.exit_dictation();
         } else if wants_dictation {
+            self.pending_target_clarification = None;
             self.state_machine.enter_dictation();
         } else if report.outcomes.iter().all(|o| o.is_completed()) {
+            self.pending_target_clarification = None;
             self.state_machine.transition(ConversationState::Idle);
         } else if let Some(last) = report.outcomes.last() {
             if last
                 .message
                 .contains("multiple plausible editable controls")
             {
-                self.capture_pending_target_clarification();
+                if let Some(tok) = token {
+                    self.capture_pending_target_clarification(tok);
+                }
                 self.state_machine
                     .transition(ConversationState::WaitingForUser);
             } else {
@@ -299,12 +345,13 @@ impl<P: PlatformAutomation> VcaSession<P> {
         report
     }
 
-    async fn execute_planned_workflow(
+    async fn execute_planned_workflow_with_pinned(
         &mut self,
         task_id: TaskId,
         utterance: &str,
         actions: Vec<ActionKind>,
         supersedes_active: bool,
+        initial_pinned: Option<PinnedWindowTarget>,
     ) -> TaskReport {
         let (plan, token) = self.workflows.begin_workflow(
             utterance,
@@ -323,15 +370,16 @@ impl<P: PlatformAutomation> VcaSession<P> {
             .any(|a| matches!(a, ActionKind::ExitDictation));
 
         self.state_machine.transition(ConversationState::Executing);
+        let options = self.workflows.execution_options();
         let wf_report = self
             .workflows
-            .execute_plan(
-                &self.engine,
+            .execute_plan_with_pinned_options(
+                WorkflowDispatchEnv::new(&self.engine, &self.registry, &self.cancellation),
                 task_id,
                 plan,
-                &self.registry,
-                &self.cancellation,
                 &token,
+                options,
+                initial_pinned,
             )
             .await;
         self.context.clear_active_workflow();
@@ -339,11 +387,150 @@ impl<P: PlatformAutomation> VcaSession<P> {
         if wf_report.task_report.cancelled {
             self.context.mark_task_cancelled(task_id.0);
         }
-        self.finalize_workflow_report(wf_report, wants_dictation, exits_dictation)
+        self.finalize_workflow_report(wf_report, wants_dictation, exits_dictation, Some(token))
     }
 
-    fn capture_pending_target_clarification(&mut self) {
-        let Some(failed_plan) = self.workflows.last_failed_plan() else {
+    async fn resume_clarification_internal(
+        &mut self,
+        task_id: TaskId,
+        utterance: &str,
+        pending: PendingTargetClarification,
+        caller_token: Option<&TaskToken>,
+    ) -> Result<TaskReport, String> {
+        if pending.origin_token.is_stale()
+            || caller_token.is_some_and(TaskToken::is_stale)
+            || self
+                .workflows
+                .is_superseded(pending.origin_workflow_id, pending.origin_token.generation)
+        {
+            self.state_machine.cancel();
+            return Err("pending target clarification workflow is stale or cancelled".to_string());
+        }
+
+        match self.validate_clarification_window(&pending) {
+            ClarificationWindowStatus::Ready => {}
+            ClarificationWindowStatus::Closed(reason) => {
+                self.state_machine.fail(reason.clone());
+                return Err(reason);
+            }
+            ClarificationWindowStatus::ForegroundSwitched(reason) => {
+                self.pending_target_clarification = Some(pending);
+                self.state_machine
+                    .transition(ConversationState::WaitingForUser);
+                return Err(reason);
+            }
+        }
+
+        let hint = clean_target_clarification_hint(utterance);
+        if hint.is_empty() {
+            self.pending_target_clarification = Some(pending);
+            self.state_machine
+                .transition(ConversationState::WaitingForUser);
+            return Err(
+                "Please name the target field (for example, 'address bar') or say 'cancel'."
+                    .to_string(),
+            );
+        }
+
+        let mut resumed_actions = Vec::with_capacity(pending.remaining_actions.len() + 1);
+        resumed_actions.push(ActionKind::FocusControl {
+            label_hint: hint,
+            expected_app_id: pending.expected_app_id,
+        });
+        resumed_actions.extend(pending.remaining_actions);
+
+        Ok(self
+            .execute_planned_workflow_with_pinned(
+                task_id,
+                utterance,
+                resumed_actions,
+                false,
+                pending.pinned_target,
+            )
+            .await)
+    }
+
+    fn validate_clarification_window(
+        &self,
+        pending: &PendingTargetClarification,
+    ) -> ClarificationWindowStatus {
+        let platform = self.engine.platform();
+        if let Some(ref pinned) = pending.pinned_target {
+            if let Some(ref app_id) = pending.expected_app_id
+                && let Some(app) = self.registry.resolve_app(app_id)
+                && !app
+                    .to_window_query(Some(pinned.window.pid))
+                    .matches(&pinned.window)
+            {
+                return ClarificationWindowStatus::Closed(format!(
+                    "original window '{}' no longer matches intended application '{app_id}'",
+                    pinned.window.title
+                ));
+            }
+
+            let windows = match platform.enumerate_windows() {
+                Ok(w) => w,
+                Err(e) => {
+                    return ClarificationWindowStatus::Closed(format!(
+                        "failed to verify target window existence: {e}"
+                    ));
+                }
+            };
+            let still_open = windows.iter().any(|w| {
+                w.is_visible
+                    && !w.is_minimized
+                    && w.hwnd == pinned.window.hwnd
+                    && w.pid == pinned.window.pid
+                    && w.process_name
+                        .eq_ignore_ascii_case(&pinned.window.process_name)
+            });
+            if !still_open {
+                return ClarificationWindowStatus::Closed(format!(
+                    "target window '{}' (hwnd {}, pid {}) was closed before clarification",
+                    pinned.window.title, pinned.window.hwnd, pinned.window.pid
+                ));
+            }
+
+            match platform.foreground_window() {
+                Ok(Some(fg))
+                    if fg.hwnd == pinned.window.hwnd
+                        && fg.pid == pinned.window.pid
+                        && fg
+                            .process_name
+                            .eq_ignore_ascii_case(&pinned.window.process_name) =>
+                {
+                    ClarificationWindowStatus::Ready
+                }
+                Ok(Some(fg)) => ClarificationWindowStatus::ForegroundSwitched(format!(
+                    "foreground switched away from '{}' (pid {}) to '{}' ({}, pid {}); switch back to resume or say 'cancel'",
+                    pinned.window.title, pinned.window.pid, fg.title, fg.process_name, fg.pid
+                )),
+                Ok(None) => ClarificationWindowStatus::ForegroundSwitched(format!(
+                    "no active foreground window; focus '{}' (pid {}) to resume or say 'cancel'",
+                    pinned.window.title, pinned.window.pid
+                )),
+                Err(e) => ClarificationWindowStatus::Closed(format!(
+                    "failed to inspect foreground window before clarification: {e}"
+                )),
+            }
+        } else if let Some(ref app_id) = pending.expected_app_id {
+            let expected = self
+                .registry
+                .resolve_app(app_id)
+                .map(|app| app.to_window_query(None));
+            match EditableControlValidator::verify_foreground_window(platform, expected.as_ref()) {
+                Ok(_) => ClarificationWindowStatus::Ready,
+                Err(e) => ClarificationWindowStatus::ForegroundSwitched(e.to_string()),
+            }
+        } else {
+            ClarificationWindowStatus::ForegroundSwitched(
+                "missing verified target window identity for clarification".to_string(),
+            )
+        }
+    }
+
+    fn capture_pending_target_clarification(&mut self, origin_token: TaskToken) {
+        let Some(failed_plan) = self.workflows.last_failed_plan().cloned() else {
             return;
         };
         let Some(failed_idx) = failed_plan
@@ -381,8 +568,27 @@ impl<P: PlatformAutomation> VcaSession<P> {
             })
             .or_else(|| self.context.active_app.clone());
 
+        let pinned_target = self
+            .workflows
+            .last_failed_pinned_target()
+            .cloned()
+            .filter(|pin| pin.matches_expected_app(expected_app_id.as_deref()))
+            .or_else(|| {
+                let fg = self.engine.platform().foreground_window().ok().flatten()?;
+                if let Some(ref app_id) = expected_app_id {
+                    let query = self.registry.resolve_app(app_id)?.to_window_query(None);
+                    if !query.matches(&fg) {
+                        return None;
+                    }
+                }
+                Some(PinnedWindowTarget::new(expected_app_id.clone(), fg))
+            });
+
         self.pending_target_clarification = Some(PendingTargetClarification {
+            origin_workflow_id: failed_plan.id,
+            origin_token,
             expected_app_id,
+            pinned_target,
             remaining_actions: remaining,
         });
     }

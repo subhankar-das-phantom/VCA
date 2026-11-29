@@ -1192,3 +1192,281 @@ async fn test7_explicit_focus_control_and_cancel_clarification() {
     assert!(calls2.contains(&RecordedCall::TypeText("rust lang".to_string())));
     assert!(calls2.contains(&RecordedCall::PressKey("Enter".to_string())));
 }
+
+// ---------------------------------------------------------------------------
+// Test 8: Phase 4A Hardening (1.1 conditional stop, 1.2 identity, 1.3 cancel/stale)
+// ---------------------------------------------------------------------------
+
+struct CloseWindowAfterTypePlatform {
+    inner: Arc<MockPlatform>,
+    uia: AmbiguousUiaBackend,
+    close_on_type: AtomicBool,
+}
+
+impl CloseWindowAfterTypePlatform {
+    fn new_notepad_closing_on_type() -> Arc<Self> {
+        let inner = MockPlatform::new();
+        let text_editor = EditableControlInfo {
+            control_type: "Document".to_string(),
+            ..make_edit_control("Text editor", "text-editor", true)
+        };
+        Arc::new(Self {
+            inner,
+            uia: AmbiguousUiaBackend {
+                controls: std::sync::Mutex::new(vec![text_editor]),
+            },
+            close_on_type: AtomicBool::new(true),
+        })
+    }
+}
+
+impl PlatformAutomation for CloseWindowAfterTypePlatform {
+    fn capabilities(&self) -> PlatformCapabilities {
+        let mut caps = self.inner.capabilities();
+        caps.can_read_accessibility_tree = true;
+        caps
+    }
+    fn launch_application(
+        &self,
+        executable: &Path,
+        args: &[String],
+    ) -> Result<LaunchResult, AutomationError> {
+        self.inner.launch_application(executable, args)
+    }
+    fn open_folder(&self, path: &Path) -> Result<(), AutomationError> {
+        self.inner.open_folder(path)
+    }
+    fn open_file(&self, path: &Path) -> Result<(), AutomationError> {
+        self.inner.open_file(path)
+    }
+    fn enumerate_windows(&self) -> Result<Vec<WindowInfo>, AutomationError> {
+        self.inner.enumerate_windows()
+    }
+    fn foreground_window(&self) -> Result<Option<WindowInfo>, AutomationError> {
+        self.inner.foreground_window()
+    }
+    fn focus_window(&self, hwnd: isize) -> Result<WindowInfo, AutomationError> {
+        self.inner.focus_window(hwnd)
+    }
+    fn close_window(&self, hwnd: isize) -> Result<(), AutomationError> {
+        self.inner.close_window(hwnd)
+    }
+    fn type_text(
+        &self,
+        text: &str,
+        expected_target: Option<&WindowQuery>,
+    ) -> Result<(), AutomationError> {
+        self.inner.type_text(text, expected_target)?;
+        if self.close_on_type.swap(false, Ordering::AcqRel) {
+            // Simulate target window closing right after TypeText and add an unrelated fallback Notepad
+            // with a different PID/HWND so only pinned identity prevents Enter from firing.
+            self.inner.windows.lock().unwrap().clear();
+            let decoy = make_window(9999, 8888, "notepad.exe", "Other Notepad", false);
+            self.inner.add_window(decoy);
+        }
+        Ok(())
+    }
+    fn press_key(
+        &self,
+        chord: &KeyChord,
+        expected_target: Option<&WindowQuery>,
+    ) -> Result<(), AutomationError> {
+        self.inner.press_key(chord, expected_target)
+    }
+    fn uia_backend(&self) -> Option<&dyn UiAutomationBackend> {
+        Some(&self.uia)
+    }
+}
+
+#[tokio::test]
+async fn test8_conditional_workflow_never_presses_enter_when_type_fails_or_window_closes() {
+    // 1) When TypeText fails (e.g. target window closed / wrong foreground), PressKey(Enter) never executes.
+    let platform = MultiControlMockPlatform::new_chrome_new_tab();
+    let mut session = VcaSession::new(
+        platform.clone(),
+        default_test_config(),
+        build_test_registry(Some(&std::env::temp_dir())),
+    );
+    let rep = session
+        .handle_utterance("Open Chrome then type hello world then press enter")
+        .await
+        .unwrap();
+    assert!(matches!(
+        &rep.outcomes.last().unwrap().record.lifecycle,
+        ExecutionLifecycle::Failed { .. }
+    ));
+    let calls = platform.inner.take_calls();
+    assert!(
+        !calls.iter().any(|c| matches!(c, RecordedCall::PressKey(_))),
+        "PressKey(Enter) must never execute when TypeText failed: {calls:?}"
+    );
+
+    // 2) Even if original window closes between TypeText and PressKey(Enter) while a decoy window of the
+    //    same process exists, pinned HWND+PID verification blocks PressKey(Enter).
+    let closing_platform = CloseWindowAfterTypePlatform::new_notepad_closing_on_type();
+    let mut session2 = VcaSession::new(
+        closing_platform.clone(),
+        default_test_config(),
+        build_test_registry(Some(&std::env::temp_dir())),
+    );
+    let rep2 = session2
+        .handle_utterance("Open Notepad then type hello world then press enter")
+        .await
+        .unwrap();
+    let last2 = rep2.outcomes.last().expect("has outcome");
+    assert!(
+        matches!(&last2.record.lifecycle, ExecutionLifecycle::Failed { error } if error.contains("no longer open") || error.contains("WrongForegroundWindow")),
+        "expected pinned window check to abort PressKey(Enter), got {last2:?}"
+    );
+    let calls2 = closing_platform.inner.take_calls();
+    assert!(calls2.contains(&RecordedCall::TypeText("hello world".to_string())));
+    assert!(
+        !calls2
+            .iter()
+            .any(|c| matches!(c, RecordedCall::PressKey(_))),
+        "Enter must NEVER fire into a replacement/decoy window: {calls2:?}"
+    );
+}
+
+#[tokio::test]
+async fn test8_clarification_enforces_window_identity_and_closed_abort() {
+    let platform = MultiControlMockPlatform::new_chrome_new_tab();
+    let reg = build_test_registry(Some(&std::env::temp_dir()));
+    let mut session = VcaSession::new(platform.clone(), default_test_config(), reg);
+
+    // Trigger ambiguity on Chrome -> enters WaitingForUser with pinned HWND/PID & token.
+    let _ = session
+        .handle_utterance("Open Chrome then type what is rust then press enter")
+        .await
+        .unwrap();
+    assert_eq!(
+        session.state_machine.state(),
+        ConversationState::WaitingForUser
+    );
+    assert!(session.has_pending_clarification());
+    let orig_token = session
+        .pending_clarification_token()
+        .expect("pending clarification stores TaskToken");
+    assert!(!orig_token.is_stale());
+    let chrome_win = platform
+        .inner
+        .foreground_window()
+        .unwrap()
+        .expect("chrome is foreground");
+    let _ = platform.inner.take_calls();
+
+    // Scenario C: Switch foreground to Notepad while Chrome clarification is pending.
+    let notepad_win = make_window(7777, 9777, "notepad.exe", "Untitled - Notepad", false);
+    platform.inner.add_window(notepad_win);
+
+    let err_switched = session
+        .handle_utterance("address bar")
+        .await
+        .expect_err("must refuse clarification when user switched to another app");
+    assert!(err_switched.contains("foreground switched away"));
+    assert_eq!(
+        session.state_machine.state(),
+        ConversationState::WaitingForUser
+    );
+    assert!(session.has_pending_clarification());
+    assert!(
+        platform.inner.take_calls().is_empty(),
+        "must NOT focus or type into Notepad when clarification was pending for Chrome"
+    );
+
+    // Switch foreground back to original Chrome HWND+PID -> clarification safely resumes!
+    *platform.inner.foreground.lock().unwrap() = Some(chrome_win);
+    let resumed = session
+        .handle_utterance("address bar")
+        .await
+        .expect("refocusing original window allows clarification resume");
+    assert!(resumed.outcomes.iter().all(|o| o.is_completed()));
+    let calls = platform.inner.take_calls();
+    assert!(calls.contains(&RecordedCall::TypeText("what is rust".to_string())));
+    assert!(calls.contains(&RecordedCall::PressKey("Enter".to_string())));
+
+    // Scenario D: Close Chrome while clarification is pending -> must abort cleanly.
+    for ctrl in platform.uia.controls.lock().unwrap().iter_mut() {
+        ctrl.has_keyboard_focus = false;
+    }
+    let _ = session
+        .handle_utterance("Open Chrome then type second query then press enter")
+        .await
+        .unwrap();
+    assert!(session.has_pending_clarification());
+    let _ = platform.inner.take_calls();
+
+    // Simulate user closing Chrome window.
+    platform.inner.windows.lock().unwrap().clear();
+    *platform.inner.foreground.lock().unwrap() = None;
+
+    let err_closed = session
+        .handle_utterance("address bar")
+        .await
+        .expect_err("closing target window must abort pending clarification");
+    assert!(err_closed.contains("was closed before clarification"));
+    assert!(!session.has_pending_clarification());
+    assert!(platform.inner.take_calls().is_empty());
+}
+
+#[tokio::test]
+async fn test8_stale_token_and_superseding_command_during_clarification() {
+    let platform = MultiControlMockPlatform::new_chrome_new_tab();
+    let reg = build_test_registry(Some(&std::env::temp_dir()));
+    let mut session = VcaSession::new(platform.clone(), default_test_config(), reg);
+
+    // 1) Cancellation via Ctrl+Shift+Escape invalidates pending clarification token cleanly.
+    let _ = session
+        .handle_utterance("Open Chrome then type test cancel then press enter")
+        .await
+        .unwrap();
+    let tok1 = session
+        .pending_clarification_token()
+        .expect("token captured");
+    session.cancellation.cancel_active("Ctrl+Shift+Escape");
+    assert!(tok1.is_stale());
+
+    let stale_err = session
+        .resume_clarification_with_token("address bar", &tok1)
+        .await
+        .expect_err("stale token after cancel must be rejected");
+    assert!(stale_err.contains("stale or cancelled"));
+    assert!(!session.has_pending_clarification());
+
+    // 2) New command replacing waiting clarification supersedes old workflow & invalidates its token.
+    let _ = platform.inner.take_calls();
+    let _ = session
+        .handle_utterance("Open Chrome then type superseded query then press enter")
+        .await
+        .unwrap();
+    let tok2 = session
+        .pending_clarification_token()
+        .expect("token2 captured");
+    assert!(!tok2.is_stale());
+
+    // User issues a new command ("Open Notepad") instead of naming Chrome's control.
+    let replaced = session
+        .handle_utterance("Open Notepad")
+        .await
+        .expect("new command runs cleanly");
+    assert!(replaced.outcomes[0].is_completed());
+    assert!(
+        tok2.is_stale(),
+        "superseded clarification token must be stale"
+    );
+    assert!(!session.has_pending_clarification());
+
+    let stale_err2 = session
+        .resume_clarification_with_token("address bar", &tok2)
+        .await
+        .expect_err("superseded token cannot resume old clarification");
+    assert!(stale_err2.contains("stale or cancelled"));
+
+    let calls = platform.inner.take_calls();
+    assert!(
+        !calls
+            .iter()
+            .any(|c| matches!(c, RecordedCall::TypeText(_) | RecordedCall::PressKey(_))),
+        "stale workflow typing must never execute after replacement: {calls:?}"
+    );
+}
