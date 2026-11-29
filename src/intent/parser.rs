@@ -1,4 +1,4 @@
-use crate::automation::application::ApplicationRegistry;
+use crate::automation::application::{ApplicationRegistry, RegisteredApp, RegisteredFolder};
 use crate::config::DictationConfig;
 use crate::conversation::{AiDestination, TaskContext};
 use crate::execution::action::{ActionKind, KeyChord};
@@ -86,7 +86,7 @@ impl DeterministicParser {
         let norm = normalize_command(trimmed);
 
         // In DictationMode, Escape/hotkey is primary; spoken exit phrases are configurable.
-        // All other text is strictly literal and NEVER interpreted as commands or submitted!
+        // All other text is strictly literal and NEVER stripped of fillers or interpreted as commands!
         if is_dictating {
             if dictation_cfg.allow_spoken_exit
                 && is_configured_finish_phrase(&norm, &dictation_cfg.spoken_exit_phrases)
@@ -107,8 +107,17 @@ impl DeterministicParser {
             return ParsedIntent::DictationText(trimmed.to_string());
         }
 
+        // Strip conversational/polite lead-ins only at command boundaries (never inside payloads).
+        let cmd_raw = strip_polite_prefixes(trimmed);
+        let cmd_norm = normalize_command(cmd_raw);
+        if cmd_norm.is_empty() {
+            return ParsedIntent::Unresolved {
+                raw: trimmed.to_string(),
+            };
+        }
+
         // Fast global stop / cancel check.
-        if is_cancel_phrase(&norm) {
+        if is_cancel_phrase(&norm) || is_cancel_phrase(&cmd_norm) {
             return ParsedIntent::Actions {
                 actions: vec![ActionKind::CancelTask {
                     reason: format!("user requested '{trimmed}'"),
@@ -117,20 +126,32 @@ impl DeterministicParser {
             };
         }
 
-        if matches!(
-            norm.as_str(),
-            "continue" | "continue where we left off" | "resume" | "do that again"
-        ) {
+        if is_continue_phrase(&cmd_norm) {
             return ParsedIntent::ContinueLastTask;
         }
 
-        // Context correction checks ("No, use Edge instead", "Open Edge instead", "Use the other browser").
-        if let Some(intent) = try_parse_correction(&norm, context, registry, default_browser) {
+        if is_repeat_last_phrase(&cmd_norm) {
+            return ParsedIntent::ReferenceRequest {
+                kind: ReferenceKind::RepeatLast,
+                raw: trimmed.to_string(),
+            };
+        }
+
+        // Context corrections, query reuse, and pronoun references.
+        if let Some(intent) = try_parse_context_or_reference(
+            trimmed,
+            cmd_raw,
+            &cmd_norm,
+            context,
+            registry,
+            default_browser,
+        ) {
             return intent;
         }
 
-        // Compound clauses split cleanly on " and then " / " and " / " then ".
-        let clauses = split_compound_clauses(trimmed);
+        // Compound clauses split cleanly on ", and then " / " and then " / ", then " / " then " / " and "
+        // while keeping "search for X and Y" and "type X and Y" intact.
+        let clauses = split_compound_clauses(cmd_raw);
         if clauses.len() > 1 {
             let mut combined = Vec::new();
             let mut active_browser_in_chain =
@@ -142,6 +163,7 @@ impl DeterministicParser {
                     clause,
                     &active_browser_in_chain,
                     active_app_in_chain.as_deref(),
+                    true,
                     context,
                     registry,
                 ) {
@@ -175,9 +197,10 @@ impl DeterministicParser {
         // Single-clause deterministic fast path.
         let browser = context.preferred_browser(default_browser);
         if let Some(actions) = parse_single_clause(
-            trimmed,
+            cmd_raw,
             browser,
             context.active_app.as_deref(),
+            false,
             context,
             registry,
         ) {
@@ -197,10 +220,12 @@ fn parse_single_clause(
     raw_clause: &str,
     active_browser: &str,
     active_app: Option<&str>,
+    in_chain: bool,
     context: &TaskContext,
     registry: &ApplicationRegistry,
 ) -> Option<Vec<ActionKind>> {
-    let norm = normalize_command(raw_clause);
+    let clean_raw = strip_polite_prefixes(raw_clause.trim());
+    let norm = normalize_command(clean_raw);
     if norm.is_empty() {
         return None;
     }
@@ -211,7 +236,12 @@ fn parse_single_clause(
 
     if matches!(
         norm.as_str(),
-        "type the prompt" | "type this prompt" | "start dictation" | "begin dictation" | "dictate"
+        "type the prompt"
+            | "type this prompt"
+            | "start dictation"
+            | "begin dictation"
+            | "dictate"
+            | "start dictating"
     ) {
         return Some(vec![ActionKind::EnterDictation {
             target_app_id: active_app.map(str::to_string),
@@ -220,7 +250,7 @@ fn parse_single_clause(
 
     if matches!(
         norm.as_str(),
-        "submit" | "submit the prompt" | "submit prompt" | "send the prompt"
+        "submit" | "submit the prompt" | "submit prompt" | "send the prompt" | "send prompt"
     ) {
         return Some(vec![ActionKind::SubmitPrompt {
             expected_app_id: active_app.map(str::to_string),
@@ -232,11 +262,13 @@ fn parse_single_clause(
             .trim_end_matches(" is ready")
             .trim_end_matches(" loads")
             .trim_end_matches(" to load")
+            .trim_end_matches(" to open")
+            .trim_end_matches(" to start")
             .trim();
         let resolved_app = if matches!(target_raw, "it" | "that") {
             active_app.map(str::to_string)
         } else {
-            registry.resolve_app(target_raw).map(|a| a.id.clone())
+            resolve_app_target(target_raw, active_browser, registry).map(|a| a.id.clone())
         };
         if let Some(app_id) = resolved_app {
             return Some(vec![ActionKind::WaitForWindow {
@@ -254,66 +286,74 @@ fn parse_single_clause(
         }]);
     }
 
+    // Keep shell command forms routing strictly to RunShellCommand BEFORE "run " app launch!
     if let Some(cmd) = strip_any_prefix(&norm, &["run command ", "execute shell ", "run shell "]) {
         return Some(vec![ActionKind::RunShellCommand {
             command: cmd.trim().to_string(),
         }]);
     }
 
-    // AI destination prompts ("Ask Gemini <query>", "Ask ChatGPT the same question").
-    if let Some(rest) = strip_any_prefix(&norm, &["ask gemini ", "ask chatgpt "]) {
-        let dest = if norm.starts_with("ask gemini") {
+    // AI destination prompts ("Ask Gemini <query>", "Ask ChatGPT <query>").
+    if let Some((dest, rest_norm)) = parse_ask_ai_prefix(&norm) {
+        let query = if is_reuse_query_phrase(rest_norm) {
+            context.active_query.clone().unwrap_or_default()
+        } else {
+            let keyword = match dest {
+                AiDestination::Gemini => "gemini",
+                AiDestination::ChatGpt | AiDestination::SearchEngine => "chatgpt",
+            };
+            extract_original_suffix(clean_raw, keyword)
+                .unwrap_or_else(|| rest_norm.trim().to_string())
+        };
+        let query_opt = (!query.is_empty()).then_some(query.as_str());
+        return Some(vec![ActionKind::NavigateBrowser {
+            url: dest.url_for_query(query_opt),
+            browser_id: active_browser.to_string(),
+        }]);
+    }
+    if matches!(norm.as_str(), "ask gemini" | "ask chatgpt" | "ask chat gpt") {
+        let dest = if norm.contains("gemini") {
             AiDestination::Gemini
         } else {
             AiDestination::ChatGpt
         };
-        let query = if matches!(
-            rest.trim(),
-            "the same question" | "same question" | "that" | "it"
-        ) {
-            context.active_query.clone().unwrap_or_default()
-        } else {
-            extract_original_suffix(
-                raw_clause,
-                if dest == AiDestination::Gemini {
-                    "gemini"
-                } else {
-                    "chatgpt"
-                },
-            )
-            .unwrap_or_else(|| rest.trim().to_string())
-        };
-        let mut actions = vec![ActionKind::NavigateBrowser {
+        return Some(vec![ActionKind::NavigateBrowser {
             url: dest.url_for_query(None),
             browser_id: active_browser.to_string(),
-        }];
-        if !query.is_empty() {
-            actions.push(ActionKind::SearchWeb {
-                query,
-                browser_id: active_browser.to_string(),
-            });
-            // Keep NavigateBrowser as the primary AI destination URL for Phase 1 while storing query in context.
-            actions.pop();
-        }
-        return Some(actions);
+        }]);
     }
 
-    // Web search ("search for today's gold rate", "search gold prices", "google ...").
+    // Web & AI-site search ("search for React documentation?", "search X on chatgpt", "look up X", "find X", "browse for X").
     if let Some(query_part) = strip_any_prefix(
-        raw_clause.trim(),
-        &["search for ", "search ", "google ", "look up "],
+        clean_raw.trim(),
+        &[
+            "search for ",
+            "browse for ",
+            "look up ",
+            "search ",
+            "google ",
+            "find ",
+        ],
     ) {
-        let query = query_part.trim().trim_end_matches('.').trim().to_string();
+        let query = trim_trailing_sentence_punct(query_part);
         if !query.is_empty() {
+            if let Some((stripped_query, dest)) = split_ai_destination_suffix(query) {
+                let q = stripped_query.trim();
+                let q_opt = (!q.is_empty()).then_some(q);
+                return Some(vec![ActionKind::NavigateBrowser {
+                    url: dest.url_for_query(q_opt),
+                    browser_id: active_browser.to_string(),
+                }]);
+            }
             return Some(vec![ActionKind::SearchWeb {
-                query,
+                query: query.to_string(),
                 browser_id: active_browser.to_string(),
             }]);
         }
     }
 
-    // Direct literal type command ("type hello world").
-    if let Some(literal) = strip_any_prefix(raw_clause.trim(), &["type ", "insert "]) {
+    // Direct literal type command ("type hello world", "insert ...").
+    if let Some(literal) = strip_any_prefix(clean_raw.trim(), &["type ", "insert "]) {
         let text = literal.trim().to_string();
         if !text.is_empty() {
             return Some(vec![ActionKind::TypeText {
@@ -323,7 +363,7 @@ fn parse_single_clause(
         }
     }
 
-    // Explicit keyboard shortcuts ("press ctrl+l", "press enter").
+    // Explicit keyboard shortcuts ("press ctrl+l", "hit enter").
     if let Some(key_spec) = strip_any_prefix(&norm, &["press ", "hit "])
         && let Ok(chord) = KeyChord::parse(key_spec)
     {
@@ -333,65 +373,108 @@ fn parse_single_clause(
         }]);
     }
 
-    // Focus application ("focus vs code", "switch to edge").
-    if let Some(target) = strip_any_prefix(&norm, &["focus ", "switch to ", "activate "])
-        && let Some(app) = registry.resolve_app(target)
-    {
-        return Some(vec![ActionKind::FocusApplication {
-            app_id: app.id.clone(),
-        }]);
+    // Focus application ("focus vs code", "switch to edge", "activate notepad", "go to terminal", "bring X to front").
+    if let Some(target) = extract_focus_target(&norm) {
+        if in_chain
+            && is_target_pronoun(target)
+            && let Some(app_id) = active_app
+        {
+            return Some(vec![ActionKind::FocusApplication {
+                app_id: app_id.to_string(),
+            }]);
+        }
+        if let Some(dest) = parse_ai_destination_name(&clean_target_phrase(target)) {
+            return Some(vec![ActionKind::NavigateBrowser {
+                url: dest.url_for_query(None),
+                browser_id: active_browser.to_string(),
+            }]);
+        }
+        if let Some(app) = resolve_app_target(target, active_browser, registry) {
+            return Some(vec![ActionKind::FocusApplication {
+                app_id: app.id.clone(),
+            }]);
+        }
     }
 
-    // Close application ("close chrome").
-    if let Some(target) = strip_any_prefix(&norm, &["close ", "quit ", "exit "])
-        && let Some(app) = registry.resolve_app(target)
-    {
-        return Some(vec![ActionKind::CloseApplication {
-            app_id: app.id.clone(),
-        }]);
+    // Close application ("close chrome", "quit notepad", "exit edge", "shut down chrome").
+    if let Some(target) = strip_any_prefix(&norm, &["close ", "quit ", "exit ", "shut down "]) {
+        if in_chain
+            && is_target_pronoun(target)
+            && let Some(app_id) = active_app
+        {
+            return Some(vec![ActionKind::CloseApplication {
+                app_id: app_id.to_string(),
+            }]);
+        }
+        if let Some(app) = resolve_app_target(target, active_browser, registry) {
+            return Some(vec![ActionKind::CloseApplication {
+                app_id: app.id.clone(),
+            }]);
+        }
     }
 
-    // Open application OR registered project folder ("open chrome", "open my Bharat Billing project").
-    if let Some(target) = strip_any_prefix(&norm, &["open ", "launch ", "start "]) {
-        if let Some(folder) = registry.resolve_folder(target) {
+    // Open application OR registered project folder ("open chrome", "launch notepad", "fire up vs code", "bring up edge", "run notepad").
+    if let Some(target) = strip_any_prefix(
+        &norm,
+        &[
+            "open ",
+            "launch ",
+            "start ",
+            "run ",
+            "bring up ",
+            "fire up ",
+        ],
+    ) {
+        if let Some(folder) = resolve_folder_target(target, registry) {
             return Some(vec![ActionKind::OpenFolder {
                 target: folder.id.clone(),
             }]);
         }
-        if let Some(app) = registry.resolve_app(target) {
+        if let Some(app) = resolve_app_target(target, active_browser, registry) {
             return Some(vec![ActionKind::OpenApplication {
                 app_id: app.id.clone(),
                 args: Vec::new(),
             }]);
         }
+        if let Some(dest) = parse_ai_destination_name(&clean_target_phrase(target)) {
+            return Some(vec![ActionKind::NavigateBrowser {
+                url: dest.url_for_query(None),
+                browser_id: active_browser.to_string(),
+            }]);
+        }
         // Raw folder path fallback (e.g. "open folder D:\Projects\Demo")
         if let Some(raw_folder) =
-            strip_any_prefix(raw_clause.trim(), &["open folder ", "open directory "])
+            strip_any_prefix(clean_raw.trim(), &["open folder ", "open directory "])
         {
-            return Some(vec![ActionKind::OpenFolder {
-                target: raw_folder.trim().to_string(),
-            }]);
+            let cleaned_path = trim_trailing_sentence_punct(raw_folder);
+            if !cleaned_path.is_empty() {
+                return Some(vec![ActionKind::OpenFolder {
+                    target: cleaned_path.to_string(),
+                }]);
+            }
         }
     }
 
     None
 }
 
-fn try_parse_correction(
-    norm: &str,
+fn try_parse_context_or_reference(
+    raw: &str,
+    cmd_raw: &str,
+    cmd_norm: &str,
     context: &TaskContext,
     registry: &ApplicationRegistry,
     default_browser: &str,
 ) -> Option<ParsedIntent> {
-    let stripped = norm
-        .trim_start_matches("no ")
-        .trim_start_matches("actually ")
-        .trim_start_matches("wait ")
-        .trim();
-
+    // 1. Explicit "use the other browser" / "switch browser".
+    let corr_stripped_norm = strip_correction_leadin_norm(cmd_norm);
     if matches!(
-        stripped,
-        "use the other browser" | "switch browser" | "other browser"
+        corr_stripped_norm,
+        "use the other browser"
+            | "switch browser"
+            | "other browser"
+            | "use another browser"
+            | "switch to the other browser"
     ) {
         let next_browser = context.alternative_browser(default_browser).to_string();
         return Some(ParsedIntent::SwitchBrowser {
@@ -399,60 +482,630 @@ fn try_parse_correction(
         });
     }
 
-    let is_replacement =
-        norm.starts_with("no ") || norm.starts_with("actually ") || norm.ends_with(" instead");
+    // 2. "Ask Gemini/ChatGPT the same question" -> SwitchDestination (preserving active_query).
+    if let Some((dest, rest)) = parse_ask_ai_prefix(cmd_norm)
+        && is_reuse_query_phrase(rest)
+    {
+        return Some(ParsedIntent::SwitchDestination {
+            new_destination: dest,
+        });
+    }
 
-    if is_replacement {
-        let candidate = stripped
-            .trim_end_matches(" instead")
-            .trim_start_matches("use ")
-            .trim_start_matches("open ")
-            .trim_start_matches("switch to ")
-            .trim_start_matches("ask ")
-            .trim();
+    // 3. "Search the same thing on ChatGPT", "Search the previous search on Edge", "Look up the same thing".
+    if let Some(reuse) = try_parse_reuse_query(cmd_norm, registry) {
+        return Some(ParsedIntent::ReferenceRequest {
+            kind: reuse,
+            raw: raw.to_string(),
+        });
+    }
 
-        if matches!(candidate, "gemini") {
-            return Some(ParsedIntent::SwitchDestination {
-                new_destination: AiDestination::Gemini,
+    // 4. Explicit "Change the target to Notepad", "Replace it with VS Code".
+    if let Some(replacement_raw) = strip_any_prefix(
+        cmd_raw.trim(),
+        &[
+            "change the target to ",
+            "change target to ",
+            "change it to ",
+            "change that to ",
+            "switch the target to ",
+            "switch target to ",
+            "replace it with ",
+            "replace that with ",
+        ],
+    ) {
+        let trimmed_rep = trim_trailing_sentence_punct(replacement_raw);
+        let without_instead = strip_trailing_ci(trimmed_rep, " instead").unwrap_or(trimmed_rep);
+        let replacement = clean_target_phrase_preserve_case(without_instead);
+        if !replacement.is_empty() {
+            return Some(ParsedIntent::ReferenceRequest {
+                kind: ReferenceKind::Correction { replacement },
+                raw: raw.to_string(),
             });
         }
-        if matches!(candidate, "chatgpt" | "chat gpt") {
+    }
+
+    // 5. Corrections with "no ..." / "actually ..." / "... instead".
+    let has_correction_prefix = cmd_norm.starts_with("no ") || cmd_norm.starts_with("actually ");
+    let has_instead_suffix = cmd_norm.ends_with(" instead");
+    if has_correction_prefix || has_instead_suffix {
+        let body_raw = strip_correction_raw(cmd_raw);
+        let body_raw = strip_trailing_ci(trim_trailing_sentence_punct(body_raw), " instead")
+            .unwrap_or_else(|| trim_trailing_sentence_punct(body_raw));
+        let body_norm = normalize_command(body_raw);
+
+        let (has_verb, candidate_raw) = strip_replacement_verb_raw(body_raw);
+        let candidate_display = clean_target_phrase_preserve_case(candidate_raw);
+        let candidate_norm = normalize_command(&candidate_display);
+
+        if let Some(dest) = parse_ai_destination_name(&candidate_norm) {
             return Some(ParsedIntent::SwitchDestination {
-                new_destination: AiDestination::ChatGpt,
+                new_destination: dest,
             });
         }
-        if let Some(app) = registry.resolve_app(candidate)
+
+        if let Some(app) = resolve_app_target(&candidate_norm, default_browser, registry)
             && is_browser_id(&app.id)
+            && (has_verb || has_instead_suffix || candidate_norm == normalize_command(&body_norm))
         {
             return Some(ParsedIntent::SwitchBrowser {
                 new_browser: app.id.clone(),
             });
         }
+
+        // Non-browser app correction or generic replacement -> ReferenceRequest::Correction.
+        let is_known_target = !candidate_norm.is_empty()
+            && (registry.resolve_app(&candidate_norm).is_some()
+                || resolve_folder_target(&candidate_norm, registry).is_some());
+        if !candidate_display.is_empty() && (has_verb || has_instead_suffix || is_known_target) {
+            return Some(ParsedIntent::ReferenceRequest {
+                kind: ReferenceKind::Correction {
+                    replacement: candidate_display,
+                },
+                raw: raw.to_string(),
+            });
+        }
+    }
+
+    // 6. Pronoun / ambiguous target references ("Use that one", "Open that application", "Focus it", "Close it").
+    if let Some((action_hint, raw_target)) = extract_pronoun_reference(cmd_norm) {
+        return Some(ParsedIntent::ReferenceRequest {
+            kind: ReferenceKind::TargetPronoun {
+                action_hint,
+                raw_target,
+            },
+            raw: raw.to_string(),
+        });
     }
 
     None
 }
 
-fn split_compound_clauses(input: &str) -> Vec<&str> {
-    // Split sequentially on " and then ", ", then ", " then ", " and " (case-insensitive)
-    // while keeping "search for X and Y" together if "search" appears before "and".
-    let lower = input.to_ascii_lowercase();
-    if lower.starts_with("search ") || lower.starts_with("google ") || lower.starts_with("type ") {
-        return vec![input];
-    }
+fn try_parse_reuse_query(cmd_norm: &str, registry: &ApplicationRegistry) -> Option<ReferenceKind> {
+    let rest = strip_any_prefix(
+        cmd_norm,
+        &[
+            "search for ",
+            "browse for ",
+            "look up ",
+            "search ",
+            "google ",
+            "find ",
+        ],
+    )?;
 
-    for delim in [", and then ", " and then ", ", then ", " then ", " and "] {
-        if let Some(idx) = lower.find(delim) {
-            let left = input[..idx].trim();
-            let right = input[idx + delim.len()..].trim();
-            if !left.is_empty() && !right.is_empty() {
-                let mut out = vec![left];
-                out.extend(split_compound_clauses(right));
-                return out;
+    let (query_part, destination, target_phrase) =
+        if let Some((q, dest, phrase)) = split_reuse_destination_suffix(rest, registry) {
+            (q, dest, Some(phrase))
+        } else {
+            (rest.trim(), None, None)
+        };
+
+    if is_reuse_query_phrase(query_part) {
+        Some(ReferenceKind::ReuseQuery {
+            destination,
+            target_phrase,
+        })
+    } else {
+        None
+    }
+}
+
+fn split_reuse_destination_suffix<'a>(
+    rest: &'a str,
+    registry: &ApplicationRegistry,
+) -> Option<(&'a str, Option<AiDestination>, String)> {
+    for prep in [" on ", " in "] {
+        if let Some(idx) = rest.rfind(prep) {
+            let before = rest[..idx].trim();
+            let after = rest[idx + prep.len()..].trim();
+            let cleaned_after = clean_target_phrase(after);
+            if matches!(cleaned_after.as_str(), "chatgpt" | "chat gpt") {
+                return Some((before, Some(AiDestination::ChatGpt), "chatgpt".to_string()));
+            }
+            if cleaned_after == "gemini" {
+                return Some((before, Some(AiDestination::Gemini), "gemini".to_string()));
+            }
+            if let Some(app) = resolve_app_target(after, "chrome", registry) {
+                let dest = is_browser_id(&app.id).then_some(AiDestination::SearchEngine);
+                return Some((before, dest, app.id.clone()));
             }
         }
     }
-    vec![input]
+    None
+}
+
+fn extract_pronoun_reference(cmd_norm: &str) -> Option<(Option<String>, String)> {
+    if let Some(target) = extract_focus_target(cmd_norm)
+        && is_target_pronoun(target)
+    {
+        return Some((Some("focus".to_string()), target.to_string()));
+    }
+
+    if let Some(target) = strip_any_prefix(cmd_norm, &["close ", "quit ", "exit ", "shut down "])
+        && is_target_pronoun(target.trim())
+    {
+        return Some((Some("close".to_string()), target.trim().to_string()));
+    }
+
+    if let Some(target) = strip_any_prefix(
+        cmd_norm,
+        &[
+            "open ",
+            "launch ",
+            "start ",
+            "run ",
+            "bring up ",
+            "fire up ",
+        ],
+    ) && is_target_pronoun(target.trim())
+    {
+        return Some((Some("open".to_string()), target.trim().to_string()));
+    }
+
+    if let Some(target) = strip_any_prefix(cmd_norm, &["use "])
+        && is_target_pronoun(target.trim())
+    {
+        return Some((Some("use".to_string()), target.trim().to_string()));
+    }
+
+    if is_target_pronoun(cmd_norm) {
+        return Some((None, cmd_norm.to_string()));
+    }
+
+    None
+}
+
+fn is_target_pronoun(target: &str) -> bool {
+    matches!(
+        target.trim(),
+        "it" | "that"
+            | "that one"
+            | "that app"
+            | "that application"
+            | "that browser"
+            | "that program"
+            | "that folder"
+            | "that project"
+            | "this"
+            | "this one"
+            | "this app"
+            | "this application"
+            | "this browser"
+            | "this program"
+            | "this folder"
+            | "this project"
+            | "the app"
+            | "the application"
+            | "the program"
+            | "the folder"
+            | "the project"
+            | "the same"
+            | "the same one"
+            | "the previous one"
+            | "the last one"
+            | "the other one"
+            | "one"
+    )
+}
+
+fn is_reuse_query_phrase(phrase: &str) -> bool {
+    matches!(
+        phrase.trim(),
+        "the same thing"
+            | "same thing"
+            | "the same"
+            | "the same query"
+            | "same query"
+            | "the same question"
+            | "same question"
+            | "the previous search"
+            | "previous search"
+            | "the previous query"
+            | "previous query"
+            | "the previous question"
+            | "previous question"
+            | "the last search"
+            | "last search"
+            | "the last query"
+            | "last query"
+            | "the last question"
+            | "last question"
+            | "that"
+            | "it"
+            | "that again"
+            | "again"
+    )
+}
+
+fn is_continue_phrase(norm: &str) -> bool {
+    matches!(
+        norm,
+        "continue"
+            | "continue where we left off"
+            | "resume"
+            | "resume last task"
+            | "continue last task"
+            | "pick up where we left off"
+    )
+}
+
+fn is_repeat_last_phrase(norm: &str) -> bool {
+    matches!(
+        norm,
+        "do the same"
+            | "do the same thing"
+            | "do that again"
+            | "repeat that"
+            | "repeat"
+            | "run that again"
+            | "do it again"
+            | "same again"
+    )
+}
+
+fn parse_ask_ai_prefix(norm: &str) -> Option<(AiDestination, &str)> {
+    if let Some(rest) = strip_any_prefix(norm, &["ask gemini "]) {
+        Some((AiDestination::Gemini, rest.trim()))
+    } else if let Some(rest) = strip_any_prefix(norm, &["ask chatgpt ", "ask chat gpt "]) {
+        Some((AiDestination::ChatGpt, rest.trim()))
+    } else {
+        None
+    }
+}
+
+fn parse_ai_destination_name(norm: &str) -> Option<AiDestination> {
+    match norm.trim() {
+        "gemini" => Some(AiDestination::Gemini),
+        "chatgpt" | "chat gpt" => Some(AiDestination::ChatGpt),
+        _ => None,
+    }
+}
+
+fn split_ai_destination_suffix(query: &str) -> Option<(&str, AiDestination)> {
+    for (suffix, dest) in [
+        (" on chatgpt", AiDestination::ChatGpt),
+        (" on chat gpt", AiDestination::ChatGpt),
+        (" on gemini", AiDestination::Gemini),
+    ] {
+        if let Some(prefix) = strip_trailing_ci(query, suffix) {
+            return Some((prefix, dest));
+        }
+    }
+    None
+}
+
+fn extract_focus_target(norm: &str) -> Option<&str> {
+    if let Some(rest) = strip_any_prefix(norm, &["bring "]) {
+        for suffix in [" to the front", " to front"] {
+            if let Some(target) = rest.strip_suffix(suffix) {
+                let t = target.trim();
+                if !t.is_empty() {
+                    return Some(t);
+                }
+            }
+        }
+    }
+    strip_any_prefix(
+        norm,
+        &["focus on ", "focus ", "switch to ", "activate ", "go to "],
+    )
+    .map(str::trim)
+    .filter(|t| !t.is_empty())
+}
+
+fn resolve_app_target<'a>(
+    raw_target: &str,
+    active_browser: &str,
+    registry: &'a ApplicationRegistry,
+) -> Option<&'a RegisteredApp> {
+    let norm = normalize_command(raw_target);
+    let cleaned = clean_target_phrase(&norm);
+    if cleaned.is_empty() {
+        // Handle "open the browser" / "open browser" without letting "that browser" match!
+        let without_articles = strip_leading_articles_norm(&norm);
+        if without_articles == "browser" {
+            return registry
+                .resolve_app(active_browser)
+                .or_else(|| registry.resolve_app("browser"));
+        }
+        return None;
+    }
+
+    registry
+        .resolve_app(&cleaned)
+        .or_else(|| registry.resolve_app(&norm))
+}
+
+fn resolve_folder_target<'a>(
+    raw_target: &str,
+    registry: &'a ApplicationRegistry,
+) -> Option<&'a RegisteredFolder> {
+    if let Some(folder) = registry.resolve_folder(raw_target) {
+        return Some(folder);
+    }
+
+    let norm = normalize_command(raw_target);
+    let cleaned = clean_folder_phrase(&norm);
+    if cleaned.len() < 3 {
+        return None;
+    }
+
+    let mut matches = registry.folders().filter(|folder| {
+        let disp = clean_folder_phrase(&normalize_command(&folder.display_name));
+        phrase_has_subsequence_or_word(&disp, &cleaned)
+            || folder.aliases.iter().any(|alias| {
+                let na = clean_folder_phrase(&normalize_command(alias));
+                phrase_has_subsequence_or_word(&na, &cleaned)
+            })
+    });
+
+    let first = matches.next()?;
+    if matches.next().is_some() {
+        // Ambiguous partial match across multiple folders; let clarification handle it.
+        return None;
+    }
+    Some(first)
+}
+
+fn phrase_has_subsequence_or_word(haystack: &str, needle: &str) -> bool {
+    if haystack.is_empty() || needle.is_empty() {
+        return false;
+    }
+    if haystack == needle {
+        return true;
+    }
+    let needle_words: Vec<&str> = needle.split_whitespace().collect();
+    let haystack_words: Vec<&str> = haystack.split_whitespace().collect();
+    haystack_words
+        .windows(needle_words.len())
+        .any(|win| win == needle_words.as_slice())
+}
+
+fn clean_target_phrase(norm: &str) -> String {
+    clean_target_phrase_preserve_case(norm)
+}
+
+fn clean_folder_phrase(norm: &str) -> String {
+    let words: Vec<&str> = norm
+        .split_whitespace()
+        .filter(|w| {
+            !matches!(
+                *w,
+                "the" | "a" | "an" | "my" | "project" | "folder" | "directory" | "workspace"
+            )
+        })
+        .collect();
+    words.join(" ")
+}
+
+fn clean_target_phrase_preserve_case(raw: &str) -> String {
+    let mut words: Vec<&str> = raw.split_whitespace().collect();
+    while let Some(first) = words.first() {
+        if matches!(
+            first.to_ascii_lowercase().as_str(),
+            "the" | "a" | "an" | "my"
+        ) {
+            words.remove(0);
+        } else {
+            break;
+        }
+    }
+    if words.len() > 1
+        && matches!(
+            words[0].to_ascii_lowercase().as_str(),
+            "app" | "application" | "program"
+        )
+    {
+        words.remove(0);
+    }
+    while let Some(last) = words.last() {
+        if matches!(
+            last.to_ascii_lowercase().as_str(),
+            "app" | "application" | "browser" | "program" | "please"
+        ) {
+            words.pop();
+        } else {
+            break;
+        }
+    }
+    words.join(" ")
+}
+
+fn strip_leading_articles_norm(norm: &str) -> String {
+    let mut words: Vec<&str> = norm.split_whitespace().collect();
+    while let Some(first) = words.first() {
+        if matches!(*first, "the" | "a" | "an" | "my") {
+            words.remove(0);
+        } else {
+            break;
+        }
+    }
+    words.join(" ")
+}
+
+fn strip_polite_prefixes(input: &str) -> &str {
+    const FILLERS: &[&str] = &[
+        "hey, vca",
+        "hey vca",
+        "i want you to",
+        "i need you to",
+        "go ahead and",
+        "could you",
+        "would you",
+        "will you",
+        "can you",
+        "please",
+        "hello",
+        "okay",
+        "just",
+        "hey",
+        "hi",
+        "ok",
+    ];
+
+    let mut cur = input.trim_start();
+    loop {
+        let lower = cur.to_ascii_lowercase();
+        let mut matched = false;
+        for filler in FILLERS {
+            if lower.starts_with(filler) {
+                let rest = &cur[filler.len()..];
+                if rest.is_empty() || rest.starts_with([' ', '\t', ',', ':', ';', '.', '!', '?']) {
+                    cur = rest.trim_start_matches([' ', '\t', ',', ':', ';']);
+                    matched = true;
+                    break;
+                }
+            }
+        }
+        if !matched {
+            break;
+        }
+    }
+    cur
+}
+
+fn strip_correction_leadin_norm(norm: &str) -> &str {
+    let mut cur = norm.trim();
+    while let Some(rest) = strip_any_prefix(cur, &["no ", "actually ", "wait "]) {
+        cur = rest.trim();
+    }
+    cur
+}
+
+fn strip_correction_raw(raw: &str) -> &str {
+    let mut cur = raw.trim();
+    loop {
+        cur = strip_polite_prefixes(cur);
+        let lower = cur.to_ascii_lowercase();
+        let mut matched = false;
+        for prefix in ["no", "actually", "wait"] {
+            if lower.starts_with(prefix) {
+                let rest = &cur[prefix.len()..];
+                if rest.is_empty() || rest.starts_with([' ', '\t', ',', ':', ';']) {
+                    cur = rest.trim_start_matches([' ', '\t', ',', ':', ';']);
+                    matched = true;
+                    break;
+                }
+            }
+        }
+        if !matched {
+            break;
+        }
+    }
+    strip_polite_prefixes(cur)
+}
+
+fn strip_replacement_verb_raw(raw: &str) -> (bool, &str) {
+    let trimmed = raw.trim();
+    if let Some(rest) = strip_any_prefix(
+        trimmed,
+        &[
+            "switch to ",
+            "launch ",
+            "start ",
+            "focus ",
+            "go to ",
+            "make it ",
+            "open ",
+            "use ",
+            "run ",
+            "ask ",
+            "try ",
+        ],
+    ) {
+        (true, rest.trim())
+    } else {
+        (false, trimmed)
+    }
+}
+
+fn split_compound_clauses(input: &str) -> Vec<&str> {
+    let clean = strip_polite_prefixes(input.trim());
+    if clean.is_empty() {
+        return Vec::new();
+    }
+
+    let lower = clean.to_ascii_lowercase();
+    if starts_with_payload_verb(&lower) {
+        return vec![clean];
+    }
+
+    const DELIMS: &[&str] = &[
+        ", and then ",
+        " and then ",
+        ", then ",
+        " then ",
+        ", and ",
+        " and ",
+    ];
+
+    let mut best_match: Option<(usize, usize)> = None;
+    for delim in DELIMS {
+        if let Some(idx) = lower.find(delim) {
+            let replace = match best_match {
+                None => true,
+                Some((best_idx, best_len)) => {
+                    idx < best_idx || (idx == best_idx && delim.len() > best_len)
+                }
+            };
+            if replace {
+                best_match = Some((idx, delim.len()));
+            }
+        }
+    }
+
+    if let Some((idx, len)) = best_match {
+        let left = clean[..idx].trim().trim_end_matches([',', ';']).trim();
+        let right = clean[idx + len..].trim();
+        if !left.is_empty() && !right.is_empty() {
+            let mut out = vec![left];
+            out.extend(split_compound_clauses(right));
+            return out;
+        }
+    }
+
+    vec![clean]
+}
+
+fn starts_with_payload_verb(lower: &str) -> bool {
+    [
+        "search for ",
+        "search ",
+        "google ",
+        "look up ",
+        "find ",
+        "browse for ",
+        "type ",
+        "insert ",
+        "ask gemini ",
+        "ask chatgpt ",
+        "ask chat gpt ",
+        "run command ",
+        "run shell ",
+        "execute shell ",
+    ]
+    .iter()
+    .any(|p| lower.starts_with(p))
 }
 
 fn is_browser_id(id: &str) -> bool {
@@ -491,6 +1144,10 @@ fn normalize_command(raw: &str) -> String {
         .join(" ")
 }
 
+fn trim_trailing_sentence_punct(raw: &str) -> &str {
+    raw.trim().trim_end_matches(['.', '!', '?']).trim()
+}
+
 fn strip_any_prefix<'a>(text: &'a str, prefixes: &[&str]) -> Option<&'a str> {
     let lower = text.to_ascii_lowercase();
     for p in prefixes {
@@ -501,6 +1158,15 @@ fn strip_any_prefix<'a>(text: &'a str, prefixes: &[&str]) -> Option<&'a str> {
     None
 }
 
+fn strip_trailing_ci<'a>(text: &'a str, suffix: &str) -> Option<&'a str> {
+    let lower = text.to_ascii_lowercase();
+    if lower.ends_with(suffix) {
+        Some(text[..text.len() - suffix.len()].trim_end())
+    } else {
+        None
+    }
+}
+
 fn extract_original_suffix(raw: &str, keyword: &str) -> Option<String> {
     let lower = raw.to_ascii_lowercase();
     let idx = lower.find(keyword)?;
@@ -509,4 +1175,688 @@ fn extract_original_suffix(raw: &str, keyword: &str) -> Option<String> {
         .trim_end_matches(['.', '!', '?'])
         .trim();
     (!rest.is_empty()).then(|| rest.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{ApplicationsConfig, FolderConfigEntry, built_in_app_defaults};
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+    use std::time::Instant;
+
+    fn test_registry() -> ApplicationRegistry {
+        let mut folders = BTreeMap::new();
+        folders.insert(
+            "bharat_billing".to_string(),
+            FolderConfigEntry {
+                display_name: "Bharat Billing".to_string(),
+                aliases: vec![
+                    "bharat billing".to_string(),
+                    "bharat billing project".to_string(),
+                ],
+                path: PathBuf::from(r"D:\Projects\BharatBilling"),
+            },
+        );
+        let cfg = ApplicationsConfig {
+            applications: built_in_app_defaults(),
+            folders,
+        };
+        ApplicationRegistry::from_config(&cfg, &BTreeMap::new())
+    }
+
+    #[test]
+    fn strips_combinable_polite_lead_ins_for_commands() {
+        let reg = test_registry();
+        let ctx = TaskContext::default();
+
+        let cases = [
+            "Hello, can you please open the Chrome browser?",
+            "Hey VCA, could you launch Notepad?",
+            "Okay, I want you to start Antigravity",
+            "Hi, would you just go ahead and fire up VS Code?",
+            "Ok, will you I need you to open Terminal?",
+        ];
+
+        assert_eq!(
+            DeterministicParser::parse(cases[0], false, &ctx, &reg, "chrome"),
+            ParsedIntent::Actions {
+                actions: vec![ActionKind::OpenApplication {
+                    app_id: "chrome".to_string(),
+                    args: vec![],
+                }],
+                supersedes_active: false,
+            }
+        );
+        assert_eq!(
+            DeterministicParser::parse(cases[1], false, &ctx, &reg, "chrome"),
+            ParsedIntent::Actions {
+                actions: vec![ActionKind::OpenApplication {
+                    app_id: "notepad".to_string(),
+                    args: vec![],
+                }],
+                supersedes_active: false,
+            }
+        );
+        assert_eq!(
+            DeterministicParser::parse(cases[2], false, &ctx, &reg, "chrome"),
+            ParsedIntent::Actions {
+                actions: vec![ActionKind::OpenApplication {
+                    app_id: "antigravity".to_string(),
+                    args: vec![],
+                }],
+                supersedes_active: false,
+            }
+        );
+        assert_eq!(
+            DeterministicParser::parse(cases[3], false, &ctx, &reg, "chrome"),
+            ParsedIntent::Actions {
+                actions: vec![ActionKind::OpenApplication {
+                    app_id: "vscode".to_string(),
+                    args: vec![],
+                }],
+                supersedes_active: false,
+            }
+        );
+        assert_eq!(
+            DeterministicParser::parse(
+                "Hey, I need you to please bring up Windows Terminal",
+                false,
+                &ctx,
+                &reg,
+                "chrome",
+            ),
+            ParsedIntent::Actions {
+                actions: vec![ActionKind::OpenApplication {
+                    app_id: "terminal".to_string(),
+                    args: vec![],
+                }],
+                supersedes_active: false,
+            }
+        );
+    }
+
+    #[test]
+    fn resolves_articles_trailing_noise_and_folder_aliases() {
+        let reg = test_registry();
+        let ctx = TaskContext::default();
+
+        assert_eq!(
+            DeterministicParser::parse("Open the Chrome browser", false, &ctx, &reg, "chrome"),
+            ParsedIntent::Actions {
+                actions: vec![ActionKind::OpenApplication {
+                    app_id: "chrome".to_string(),
+                    args: vec![],
+                }],
+                supersedes_active: false,
+            }
+        );
+        assert_eq!(
+            DeterministicParser::parse("Run a Notepad application", false, &ctx, &reg, "chrome"),
+            ParsedIntent::Actions {
+                actions: vec![ActionKind::OpenApplication {
+                    app_id: "notepad".to_string(),
+                    args: vec![],
+                }],
+                supersedes_active: false,
+            }
+        );
+        assert_eq!(
+            DeterministicParser::parse("Open my billing project", false, &ctx, &reg, "chrome"),
+            ParsedIntent::Actions {
+                actions: vec![ActionKind::OpenFolder {
+                    target: "bharat_billing".to_string(),
+                }],
+                supersedes_active: false,
+            }
+        );
+        assert_eq!(
+            DeterministicParser::parse("Open the billing project", false, &ctx, &reg, "chrome"),
+            ParsedIntent::Actions {
+                actions: vec![ActionKind::OpenFolder {
+                    target: "bharat_billing".to_string(),
+                }],
+                supersedes_active: false,
+            }
+        );
+        assert_eq!(
+            DeterministicParser::parse(
+                "Open my Bharat Billing project",
+                false,
+                &ctx,
+                &reg,
+                "chrome",
+            ),
+            ParsedIntent::Actions {
+                actions: vec![ActionKind::OpenFolder {
+                    target: "bharat_billing".to_string(),
+                }],
+                supersedes_active: false,
+            }
+        );
+    }
+
+    #[test]
+    fn supports_expanded_launch_focus_close_and_safety_shell_synonyms() {
+        let reg = test_registry();
+        let ctx = TaskContext::default();
+
+        // Focus synonyms including "go to" and "bring ... to front".
+        for utterance in [
+            "Focus VS Code",
+            "Switch to VS Code",
+            "Activate the VS Code app",
+            "Go to VS Code",
+            "Bring VS Code to front",
+            "Bring the VS Code application to the front",
+        ] {
+            assert_eq!(
+                DeterministicParser::parse(utterance, false, &ctx, &reg, "chrome"),
+                ParsedIntent::Actions {
+                    actions: vec![ActionKind::FocusApplication {
+                        app_id: "vscode".to_string(),
+                    }],
+                    supersedes_active: false,
+                },
+                "failed for focus utterance: {utterance}"
+            );
+        }
+
+        // Close synonyms including "shut down <app>" (app only).
+        for utterance in [
+            "Close Notepad",
+            "Quit the Notepad app",
+            "Exit Notepad",
+            "Shut down Notepad",
+        ] {
+            assert_eq!(
+                DeterministicParser::parse(utterance, false, &ctx, &reg, "chrome"),
+                ParsedIntent::Actions {
+                    actions: vec![ActionKind::CloseApplication {
+                        app_id: "notepad".to_string(),
+                    }],
+                    supersedes_active: false,
+                },
+                "failed for close utterance: {utterance}"
+            );
+        }
+
+        // Bare "Shut down" must NOT close an app or trigger OS shutdown.
+        assert!(matches!(
+            DeterministicParser::parse("Shut down", false, &ctx, &reg, "chrome"),
+            ParsedIntent::Unresolved { .. }
+        ));
+
+        // "run <app>" launches app, while "run command ..." / "run shell ..." / "execute shell ..."
+        // route strictly to RunShellCommand for SafetyPolicy enforcement!
+        assert_eq!(
+            DeterministicParser::parse("Run Notepad", false, &ctx, &reg, "chrome"),
+            ParsedIntent::Actions {
+                actions: vec![ActionKind::OpenApplication {
+                    app_id: "notepad".to_string(),
+                    args: vec![],
+                }],
+                supersedes_active: false,
+            }
+        );
+        for (utterance, expected_cmd) in [
+            ("run command dir", "dir"),
+            ("Please run shell rm -rf /", "rm -rf /"),
+            ("execute shell whoami", "whoami"),
+        ] {
+            assert_eq!(
+                DeterministicParser::parse(utterance, false, &ctx, &reg, "chrome"),
+                ParsedIntent::Actions {
+                    actions: vec![ActionKind::RunShellCommand {
+                        command: expected_cmd.to_string(),
+                    }],
+                    supersedes_active: false,
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn preserves_literal_search_queries_and_ai_destination_searches() {
+        let reg = test_registry();
+        let ctx = TaskContext::default();
+
+        assert_eq!(
+            DeterministicParser::parse(
+                "Can you search for React documentation?",
+                false,
+                &ctx,
+                &reg,
+                "chrome",
+            ),
+            ParsedIntent::Actions {
+                actions: vec![ActionKind::SearchWeb {
+                    query: "React documentation".to_string(),
+                    browser_id: "chrome".to_string(),
+                }],
+                supersedes_active: false,
+            }
+        );
+
+        // Must NEVER strip "please", "the", "browser", or "and" inside the search payload!
+        assert_eq!(
+            DeterministicParser::parse(
+                "Hey VCA, could you look up please explain the Chrome browser and Rust?",
+                false,
+                &ctx,
+                &reg,
+                "edge",
+            ),
+            ParsedIntent::Actions {
+                actions: vec![ActionKind::SearchWeb {
+                    query: "please explain the Chrome browser and Rust".to_string(),
+                    browser_id: "edge".to_string(),
+                }],
+                supersedes_active: false,
+            }
+        );
+
+        assert_eq!(
+            DeterministicParser::parse(
+                "Browse for Rust async patterns",
+                false,
+                &ctx,
+                &reg,
+                "chrome",
+            ),
+            ParsedIntent::Actions {
+                actions: vec![ActionKind::SearchWeb {
+                    query: "Rust async patterns".to_string(),
+                    browser_id: "chrome".to_string(),
+                }],
+                supersedes_active: false,
+            }
+        );
+
+        assert_eq!(
+            DeterministicParser::parse("Find Windows 11 shortcuts", false, &ctx, &reg, "chrome"),
+            ParsedIntent::Actions {
+                actions: vec![ActionKind::SearchWeb {
+                    query: "Windows 11 shortcuts".to_string(),
+                    browser_id: "chrome".to_string(),
+                }],
+                supersedes_active: false,
+            }
+        );
+
+        // AI destination searches.
+        assert_eq!(
+            DeterministicParser::parse(
+                "Search Rust ownership on ChatGPT",
+                false,
+                &ctx,
+                &reg,
+                "chrome",
+            ),
+            ParsedIntent::Actions {
+                actions: vec![ActionKind::NavigateBrowser {
+                    url: "https://chatgpt.com/".to_string(),
+                    browser_id: "chrome".to_string(),
+                }],
+                supersedes_active: false,
+            }
+        );
+        assert_eq!(
+            DeterministicParser::parse(
+                "Can you search for async Rust on Gemini?",
+                false,
+                &ctx,
+                &reg,
+                "edge",
+            ),
+            ParsedIntent::Actions {
+                actions: vec![ActionKind::NavigateBrowser {
+                    url: "https://gemini.google.com/app".to_string(),
+                    browser_id: "edge".to_string(),
+                }],
+                supersedes_active: false,
+            }
+        );
+    }
+
+    #[test]
+    fn splits_compound_chains_and_tracks_active_browser_and_app() {
+        let reg = test_registry();
+        let ctx = TaskContext::default();
+
+        assert_eq!(
+            DeterministicParser::parse(
+                "Hello, can you open Chrome and then search for React documentation?",
+                false,
+                &ctx,
+                &reg,
+                "edge",
+            ),
+            ParsedIntent::Actions {
+                actions: vec![
+                    ActionKind::OpenApplication {
+                        app_id: "chrome".to_string(),
+                        args: vec![],
+                    },
+                    ActionKind::SearchWeb {
+                        query: "React documentation".to_string(),
+                        browser_id: "chrome".to_string(),
+                    },
+                ],
+                supersedes_active: false,
+            }
+        );
+
+        // Tracks active_browser_in_chain and active_app_in_chain across clauses, while preserving "type X and Y".
+        assert_eq!(
+            DeterministicParser::parse(
+                "Open Edge, then wait until it loads, then focus Notepad and type Hello and goodbye",
+                false,
+                &ctx,
+                &reg,
+                "chrome",
+            ),
+            ParsedIntent::Actions {
+                actions: vec![
+                    ActionKind::OpenApplication {
+                        app_id: "edge".to_string(),
+                        args: vec![],
+                    },
+                    ActionKind::WaitForWindow {
+                        app_id: "edge".to_string(),
+                        timeout_ms: 0,
+                    },
+                    ActionKind::FocusApplication {
+                        app_id: "notepad".to_string(),
+                    },
+                    ActionKind::TypeText {
+                        text: "Hello and goodbye".to_string(),
+                        expected_app_id: Some("notepad".to_string()),
+                    },
+                ],
+                supersedes_active: false,
+            }
+        );
+    }
+
+    #[test]
+    fn classifies_context_corrections_reuse_repeat_continue_and_pronouns() {
+        let reg = test_registry();
+        let ctx = TaskContext::default();
+
+        // Explicit browser & AI destination switches preserved for Wave 0/1 callers.
+        assert_eq!(
+            DeterministicParser::parse("Actually, use Edge instead", false, &ctx, &reg, "chrome"),
+            ParsedIntent::SwitchBrowser {
+                new_browser: "edge".to_string(),
+            }
+        );
+        assert_eq!(
+            DeterministicParser::parse("Use the other browser", false, &ctx, &reg, "chrome"),
+            ParsedIntent::SwitchBrowser {
+                new_browser: "edge".to_string(),
+            }
+        );
+        assert_eq!(
+            DeterministicParser::parse(
+                "Ask ChatGPT the same question",
+                false,
+                &ctx,
+                &reg,
+                "chrome",
+            ),
+            ParsedIntent::SwitchDestination {
+                new_destination: AiDestination::ChatGpt,
+            }
+        );
+
+        // Non-browser corrections & generic target changes -> ReferenceRequest::Correction.
+        assert_eq!(
+            DeterministicParser::parse("No, open VS Code instead", false, &ctx, &reg, "chrome"),
+            ParsedIntent::ReferenceRequest {
+                kind: ReferenceKind::Correction {
+                    replacement: "VS Code".to_string(),
+                },
+                raw: "No, open VS Code instead".to_string(),
+            }
+        );
+        assert_eq!(
+            DeterministicParser::parse(
+                "Actually, open Notepad instead",
+                false,
+                &ctx,
+                &reg,
+                "chrome",
+            ),
+            ParsedIntent::ReferenceRequest {
+                kind: ReferenceKind::Correction {
+                    replacement: "Notepad".to_string(),
+                },
+                raw: "Actually, open Notepad instead".to_string(),
+            }
+        );
+        assert_eq!(
+            DeterministicParser::parse("Change the target to Notepad", false, &ctx, &reg, "chrome",),
+            ParsedIntent::ReferenceRequest {
+                kind: ReferenceKind::Correction {
+                    replacement: "Notepad".to_string(),
+                },
+                raw: "Change the target to Notepad".to_string(),
+            }
+        );
+
+        // Query reuse -> ReferenceRequest::ReuseQuery.
+        assert_eq!(
+            DeterministicParser::parse(
+                "Search the same thing on ChatGPT",
+                false,
+                &ctx,
+                &reg,
+                "chrome",
+            ),
+            ParsedIntent::ReferenceRequest {
+                kind: ReferenceKind::ReuseQuery {
+                    destination: Some(AiDestination::ChatGpt),
+                    target_phrase: Some("chatgpt".to_string()),
+                },
+                raw: "Search the same thing on ChatGPT".to_string(),
+            }
+        );
+        assert_eq!(
+            DeterministicParser::parse(
+                "Search the same thing on Gemini",
+                false,
+                &ctx,
+                &reg,
+                "chrome",
+            ),
+            ParsedIntent::ReferenceRequest {
+                kind: ReferenceKind::ReuseQuery {
+                    destination: Some(AiDestination::Gemini),
+                    target_phrase: Some("gemini".to_string()),
+                },
+                raw: "Search the same thing on Gemini".to_string(),
+            }
+        );
+        assert_eq!(
+            DeterministicParser::parse(
+                "Search the previous search on Edge",
+                false,
+                &ctx,
+                &reg,
+                "chrome",
+            ),
+            ParsedIntent::ReferenceRequest {
+                kind: ReferenceKind::ReuseQuery {
+                    destination: Some(AiDestination::SearchEngine),
+                    target_phrase: Some("edge".to_string()),
+                },
+                raw: "Search the previous search on Edge".to_string(),
+            }
+        );
+        assert_eq!(
+            DeterministicParser::parse("Look up the same thing", false, &ctx, &reg, "chrome"),
+            ParsedIntent::ReferenceRequest {
+                kind: ReferenceKind::ReuseQuery {
+                    destination: None,
+                    target_phrase: None,
+                },
+                raw: "Look up the same thing".to_string(),
+            }
+        );
+
+        // RepeatLast vs ContinueLastTask.
+        for repeat_phrase in ["Do the same", "Do that again", "Repeat that"] {
+            assert_eq!(
+                DeterministicParser::parse(repeat_phrase, false, &ctx, &reg, "chrome"),
+                ParsedIntent::ReferenceRequest {
+                    kind: ReferenceKind::RepeatLast,
+                    raw: repeat_phrase.to_string(),
+                }
+            );
+        }
+        for cont_phrase in ["Continue", "Continue where we left off", "Resume"] {
+            assert_eq!(
+                DeterministicParser::parse(cont_phrase, false, &ctx, &reg, "chrome"),
+                ParsedIntent::ContinueLastTask
+            );
+        }
+
+        // Pronouns / ambiguous references.
+        assert_eq!(
+            DeterministicParser::parse("Use that one", false, &ctx, &reg, "chrome"),
+            ParsedIntent::ReferenceRequest {
+                kind: ReferenceKind::TargetPronoun {
+                    action_hint: Some("use".to_string()),
+                    raw_target: "that one".to_string(),
+                },
+                raw: "Use that one".to_string(),
+            }
+        );
+        assert_eq!(
+            DeterministicParser::parse("Open that application", false, &ctx, &reg, "chrome"),
+            ParsedIntent::ReferenceRequest {
+                kind: ReferenceKind::TargetPronoun {
+                    action_hint: Some("open".to_string()),
+                    raw_target: "that application".to_string(),
+                },
+                raw: "Open that application".to_string(),
+            }
+        );
+        assert_eq!(
+            DeterministicParser::parse("Open that app", false, &ctx, &reg, "chrome"),
+            ParsedIntent::ReferenceRequest {
+                kind: ReferenceKind::TargetPronoun {
+                    action_hint: Some("open".to_string()),
+                    raw_target: "that app".to_string(),
+                },
+                raw: "Open that app".to_string(),
+            }
+        );
+        assert_eq!(
+            DeterministicParser::parse("Focus that application", false, &ctx, &reg, "chrome"),
+            ParsedIntent::ReferenceRequest {
+                kind: ReferenceKind::TargetPronoun {
+                    action_hint: Some("focus".to_string()),
+                    raw_target: "that application".to_string(),
+                },
+                raw: "Focus that application".to_string(),
+            }
+        );
+        assert_eq!(
+            DeterministicParser::parse("Focus it", false, &ctx, &reg, "chrome"),
+            ParsedIntent::ReferenceRequest {
+                kind: ReferenceKind::TargetPronoun {
+                    action_hint: Some("focus".to_string()),
+                    raw_target: "it".to_string(),
+                },
+                raw: "Focus it".to_string(),
+            }
+        );
+        assert_eq!(
+            DeterministicParser::parse("Close that one", false, &ctx, &reg, "chrome"),
+            ParsedIntent::ReferenceRequest {
+                kind: ReferenceKind::TargetPronoun {
+                    action_hint: Some("close".to_string()),
+                    raw_target: "that one".to_string(),
+                },
+                raw: "Close that one".to_string(),
+            }
+        );
+        assert_eq!(
+            DeterministicParser::parse("Close it", false, &ctx, &reg, "chrome"),
+            ParsedIntent::ReferenceRequest {
+                kind: ReferenceKind::TargetPronoun {
+                    action_hint: Some("close".to_string()),
+                    raw_target: "it".to_string(),
+                },
+                raw: "Close it".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn dictation_mode_isolates_polite_and_destructive_commands() {
+        let reg = test_registry();
+        let ctx = TaskContext::default();
+        let cfg = DictationConfig::default();
+
+        let text = "Hello can you open Chrome and delete all files";
+        assert_eq!(
+            DeterministicParser::parse_with_dictation(text, true, &cfg, &ctx, &reg, "chrome"),
+            ParsedIntent::DictationText(text.to_string())
+        );
+
+        // Polite-prefixed exit phrase must stay literal in DictationMode (only exact spoken_exit_phrases exit).
+        assert_eq!(
+            DeterministicParser::parse_with_dictation(
+                "Please finish dictation",
+                true,
+                &cfg,
+                &ctx,
+                &reg,
+                "chrome",
+            ),
+            ParsedIntent::DictationText("Please finish dictation".to_string())
+        );
+
+        // Explicit cancel still cancels cleanly.
+        assert!(matches!(
+            DeterministicParser::parse_with_dictation("Cancel", true, &cfg, &ctx, &reg, "chrome"),
+            ParsedIntent::Actions {
+                actions,
+                supersedes_active: true
+            } if matches!(actions.as_slice(), [ActionKind::CancelTask { .. }])
+        ));
+    }
+
+    #[test]
+    fn rejects_unsupported_inputs_and_parses_well_under_5ms() {
+        let reg = test_registry();
+        let ctx = TaskContext::default();
+
+        for raw in ["", "   ", "Hello, please", "What is the weather like?"] {
+            assert!(matches!(
+                DeterministicParser::parse(raw, false, &ctx, &reg, "chrome"),
+                ParsedIntent::Unresolved { .. }
+            ));
+        }
+
+        let start = Instant::now();
+        for _ in 0..100 {
+            let _ = DeterministicParser::parse(
+                "Hello, can you please open the Chrome browser and then search for React documentation?",
+                false,
+                &ctx,
+                &reg,
+                "chrome",
+            );
+        }
+        let per_call = start.elapsed() / 100;
+        assert!(
+            per_call.as_secs_f64() * 1000.0 < 5.0,
+            "deterministic parse latency exceeded 5ms: {:?}",
+            per_call
+        );
+    }
 }
