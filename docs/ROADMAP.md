@@ -56,7 +56,7 @@
 - [x] Implemented `EditableControlValidator` (`src/automation/controls.rs`) + hardened `input.rs` + `IdeTargetResolver` (`src/automation/ide.rs` for Antigravity IDE, VS Code, Notepad) enforcing enabled/visible/non-read-only/non-password checks and returning `AmbiguousTarget` (`WaitingForUser`) clarification when multiple plausible controls exist—keeping browser DOM/address-bar automation strictly separate for Phase 5 CDP.
 - [x] Added Phase 4A conditional execution & identity pinning (`eb1093c`), detached GUI exe launching (`bff2085`), safe dictation recovery (`d9edd66`), and `moonshine-base` INT8 upgrade (`87b084d`, `20.5 MB` encoder / `42.4 MB` decoder / `3.76 MB` tokenizer + Silero VAD v4 SHA-256 verified).
 - [x] Live COM STA Notepad UIA check (`live_uia_sta_discovers_editable_controls_on_notepad`) verified real `RichEditD2DPT` `"Text editor"` discovery (`322.26 ms`), and `live_phase4a_window_pinning_and_abort_verification` confirmed focus-failure stops both `TypeText` and `PressKey(Enter)` cleanly in non-active sandbox desktop.
-- [ ] Run `cargo test --test windows_integration live_phase4a_window_pinning_and_abort_verification -- --ignored --nocapture` from an unlocked interactive Windows 11 user desktop terminal for `SetForegroundWindow` + live keystroke sign-off (since `WinSta0\exebox` sandbox sessions block `SetForegroundWindow`).
+- [x] Unlocked interactive Windows 11 desktop sign-off completed (`3150f6e`): `live_phase4a_window_pinning_and_abort_verification` passed all 5 workflow steps (`Phase 4A live unlocked desktop Notepad + Enter passed.`, `0.51s`), handling same-PID WinUI 3 Notepad window handoff cleanly while preserving strict exact-`HWND` validation on clarification resumes.
 
 ---
 
