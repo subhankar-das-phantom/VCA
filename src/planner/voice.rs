@@ -1,10 +1,14 @@
 use crate::audio::capture::{ActiveCaptureHandle, AudioCaptureBackend};
 use crate::audio::resampler::AudioFormatSpec;
 use crate::automation::platform::PlatformAutomation;
-use crate::conversation::{ConversationMode, ConversationState};
+use crate::conversation::{
+    ConversationMode, ConversationState, DictationSessionManager, DictationTarget,
+};
 use crate::diagnostics::StageTimestamps;
+use crate::execution::action::ActionKind;
 use crate::execution::cancellation::TaskToken;
 use crate::execution::result::TaskReport;
+use crate::intent::{DeterministicParser, ParsedIntent};
 use crate::planner::VcaSession;
 use crate::speech::SpeechError;
 use crate::speech::worker::{SpeechJobOutcome, SpeechPipelineWorker};
@@ -77,15 +81,21 @@ pub struct VoicePipelineCoordinator<P: PlatformAutomation, A: AudioCaptureBacken
     pub session: VcaSession<P>,
     pub audio: Arc<A>,
     pub worker: Arc<SpeechPipelineWorker>,
+    pub dictation: DictationSessionManager,
     active_capture: Option<InFlightCapture>,
 }
 
 impl<P: PlatformAutomation, A: AudioCaptureBackend> VoicePipelineCoordinator<P, A> {
     pub fn new(session: VcaSession<P>, audio: Arc<A>, worker: SpeechPipelineWorker) -> Self {
+        let mut dictation = DictationSessionManager::new();
+        if session.state_machine.is_dictating() {
+            dictation.begin(Self::capture_dictation_target(&session));
+        }
         Self {
             session,
             audio,
             worker: Arc::new(worker),
+            dictation,
             active_capture: None,
         }
     }
@@ -150,6 +160,7 @@ impl<P: PlatformAutomation, A: AudioCaptureBackend> VoicePipelineCoordinator<P, 
 
         if in_flight.token.is_stale() {
             self.session.state_machine.cancel();
+            self.dictation.cancel();
             return Err(VoiceCycleResult::Cancelled {
                 reason: "cancelled while recording".to_string(),
             });
@@ -193,10 +204,12 @@ impl<P: PlatformAutomation, A: AudioCaptureBackend> VoicePipelineCoordinator<P, 
         match job_res {
             Ok(SpeechJobOutcome::Cancelled { reason }) => {
                 self.session.state_machine.cancel();
+                self.dictation.cancel();
                 VoiceCycleResult::Cancelled { reason }
             }
             _ if release.token.is_stale() => {
                 self.session.state_machine.cancel();
+                self.dictation.cancel();
                 VoiceCycleResult::Cancelled {
                     reason: "cancelled before session dispatch".to_string(),
                 }
@@ -207,8 +220,32 @@ impl<P: PlatformAutomation, A: AudioCaptureBackend> VoicePipelineCoordinator<P, 
                 vad_ms,
                 ..
             }) => {
+                let was_dictating = self.session.state_machine.is_dictating();
+                if was_dictating && !self.dictation.is_active() {
+                    self.dictation
+                        .begin(Self::capture_dictation_target(&self.session));
+                }
+
+                if was_dictating {
+                    let parsed = DeterministicParser::parse_with_dictation(
+                        &outcome.text,
+                        true,
+                        &self.session.config.dictation,
+                        &self.session.context,
+                        &self.session.registry,
+                        &self.session.config.general.default_browser,
+                    );
+                    if matches!(parsed, ParsedIntent::DictationText(_))
+                        && let Some(msg) = self.check_dictation_target_drift()
+                    {
+                        self.restore_mode_after_noop_or_error(None);
+                        return VoiceCycleResult::RecoveredError { message: msg };
+                    }
+                }
+
                 // Only finalized transcripts reach VcaSession; dictation mode stays strictly isolated.
                 let session_res = self.session.handle_utterance(&outcome.text).await;
+                self.sync_dictation_after_utterance(was_dictating, &outcome.text, &session_res);
                 let timestamps = StageTimestamps {
                     ptt_release_at: Some(release.release_at),
                     audio_finalized_at: Some(release.audio_finalized_at),
@@ -270,6 +307,7 @@ impl<P: PlatformAutomation, A: AudioCaptureBackend> VoicePipelineCoordinator<P, 
         self.active_capture.take();
         self.session.cancellation.cancel_active(reason);
         self.session.state_machine.cancel();
+        self.dictation.cancel();
         VoiceCycleResult::Cancelled {
             reason: reason.to_string(),
         }
@@ -279,6 +317,138 @@ impl<P: PlatformAutomation, A: AudioCaptureBackend> VoicePipelineCoordinator<P, 
     pub fn on_finish_dictation_hotkey(&mut self) {
         if self.session.state_machine.is_dictating() {
             self.session.state_machine.exit_dictation();
+            self.dictation.exit_via_hotkey();
+        } else if self.dictation.is_active() {
+            self.dictation.exit_via_hotkey();
+        }
+    }
+
+    fn capture_dictation_target(session: &VcaSession<P>) -> Option<DictationTarget> {
+        let mut app_id = session
+            .context
+            .active_input_target
+            .as_ref()
+            .map(|t| t.app_id.clone())
+            .or_else(|| session.context.active_app.clone());
+        let mut hwnd = session
+            .context
+            .active_input_target
+            .as_ref()
+            .and_then(|t| t.hwnd_raw);
+
+        if hwnd.is_none()
+            && let Ok(Some(win)) = session.engine.platform().foreground_window()
+        {
+            let fg_app = session
+                .registry
+                .apps()
+                .find(|app| app.to_window_query(None).matches(&win))
+                .map(|app| app.id.clone());
+            if app_id.is_none() || app_id.as_deref() == fg_app.as_deref() {
+                hwnd = Some(win.hwnd);
+                if app_id.is_none() {
+                    app_id = fg_app;
+                }
+            }
+        }
+
+        if app_id.is_none() && hwnd.is_none() {
+            None
+        } else {
+            Some(DictationTarget {
+                app_id,
+                hwnd,
+                control_name: None,
+            })
+        }
+    }
+
+    fn check_dictation_target_drift(&self) -> Option<String> {
+        if !self.session.config.general.verify_foreground_before_typing {
+            return None;
+        }
+        let locked = self.dictation.target()?;
+        let fg_opt = self.session.engine.platform().foreground_window().ok()?;
+        if fg_opt.is_none() && locked.hwnd.is_none() {
+            return None;
+        }
+        let (fg_app_id, fg_hwnd, fg_desc) = match fg_opt {
+            Some(ref win) => {
+                let resolved_app = self
+                    .session
+                    .registry
+                    .apps()
+                    .find(|app| app.to_window_query(None).matches(win))
+                    .map(|app| app.id.clone());
+                (
+                    resolved_app,
+                    Some(win.hwnd),
+                    format!("'{}' (hwnd {})", win.process_name, win.hwnd),
+                )
+            }
+            None => (None, None, "<no foreground window>".to_string()),
+        };
+        if self.dictation.matches_target(fg_app_id.as_deref(), fg_hwnd) {
+            None
+        } else {
+            Some(format!(
+                "dictation target drift: expected app {:?} (hwnd {:?}), found {}",
+                locked.app_id, locked.hwnd, fg_desc
+            ))
+        }
+    }
+
+    fn sync_dictation_after_utterance(
+        &mut self,
+        was_dictating: bool,
+        transcript: &str,
+        session_res: &Result<TaskReport, String>,
+    ) {
+        let now_dictating = self.session.state_machine.is_dictating();
+        let cancelled = self.session.state_machine.state() == ConversationState::Cancelled
+            || matches!(session_res, Ok(report) if report.cancelled);
+
+        if cancelled {
+            self.dictation.cancel();
+            return;
+        }
+
+        if !was_dictating && now_dictating {
+            self.dictation
+                .begin(Self::capture_dictation_target(&self.session));
+            return;
+        }
+
+        if was_dictating && now_dictating {
+            if let Ok(report) = session_res
+                && report.blocked_reason.is_none()
+                && report.confirmation_prompt.is_none()
+                && report.outcomes.iter().all(|o| o.is_completed())
+            {
+                self.dictation.record_literal_segment(transcript);
+            }
+            return;
+        }
+
+        if was_dictating && !now_dictating {
+            if !self
+                .dictation
+                .exit_via_spoken_phrase_with_config(transcript, &self.session.config.dictation)
+            {
+                self.dictation.finish();
+            }
+            return;
+        }
+
+        if self.dictation.can_submit_explicitly()
+            && let Ok(report) = session_res
+            && report.blocked_reason.is_none()
+            && report.confirmation_prompt.is_none()
+            && report.outcomes.iter().any(|o| {
+                o.is_completed() && matches!(o.record.kind, ActionKind::SubmitPrompt { .. })
+            })
+        {
+            self.dictation.mark_submitted();
         }
     }
 
@@ -313,17 +483,22 @@ mod tests {
     use crate::config::{
         ApplicationsConfig, AudioConfig, SpeechConfig, VcaConfig, built_in_app_defaults,
     };
+    use crate::conversation::DictationSessionState;
     use crate::execution::action::KeyChord;
     use crate::speech::engine::{TranscriptionEngine, TranscriptionOutcome};
     use crate::speech::vad::EnergyVad;
     use std::collections::BTreeMap;
     use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
     #[derive(Default)]
     struct CountingMockPlatform {
         action_count: AtomicUsize,
+        foreground: Mutex<Option<WindowInfo>>,
+        typed_texts: Mutex<Vec<String>>,
+        pressed_keys: Mutex<Vec<String>>,
     }
 
     impl CountingMockPlatform {
@@ -333,6 +508,18 @@ mod tests {
 
         fn action_count(&self) -> usize {
             self.action_count.load(Ordering::SeqCst)
+        }
+
+        fn set_foreground(&self, win: Option<WindowInfo>) {
+            *self.foreground.lock().unwrap() = win;
+        }
+
+        fn take_typed_texts(&self) -> Vec<String> {
+            std::mem::take(&mut *self.typed_texts.lock().unwrap())
+        }
+
+        fn take_pressed_keys(&self) -> Vec<String> {
+            std::mem::take(&mut *self.pressed_keys.lock().unwrap())
         }
     }
 
@@ -377,7 +564,7 @@ mod tests {
         }
 
         fn foreground_window(&self) -> Result<Option<WindowInfo>, AutomationError> {
-            Ok(None)
+            Ok(self.foreground.lock().unwrap().clone())
         }
 
         fn focus_window(&self, hwnd: isize) -> Result<WindowInfo, AutomationError> {
@@ -392,19 +579,43 @@ mod tests {
 
         fn type_text(
             &self,
-            _text: &str,
-            _expected_target: Option<&WindowQuery>,
+            text: &str,
+            expected_target: Option<&WindowQuery>,
         ) -> Result<(), AutomationError> {
+            if let Some(query) = expected_target {
+                let fg = self.foreground.lock().unwrap().clone();
+                if let Some(ref win) = fg
+                    && !query.matches(win)
+                {
+                    return Err(AutomationError::WrongForegroundWindow {
+                        expected: query.app_id.clone(),
+                        actual: win.process_name.clone(),
+                    });
+                }
+            }
             self.action_count.fetch_add(1, Ordering::SeqCst);
+            self.typed_texts.lock().unwrap().push(text.to_string());
             Ok(())
         }
 
         fn press_key(
             &self,
-            _chord: &KeyChord,
-            _expected_target: Option<&WindowQuery>,
+            chord: &KeyChord,
+            expected_target: Option<&WindowQuery>,
         ) -> Result<(), AutomationError> {
+            if let Some(query) = expected_target {
+                let fg = self.foreground.lock().unwrap().clone();
+                if let Some(ref win) = fg
+                    && !query.matches(win)
+                {
+                    return Err(AutomationError::WrongForegroundWindow {
+                        expected: query.app_id.clone(),
+                        actual: win.process_name.clone(),
+                    });
+                }
+            }
             self.action_count.fetch_add(1, Ordering::SeqCst);
+            self.pressed_keys.lock().unwrap().push(chord.to_string());
             Ok(())
         }
     }
@@ -512,7 +723,45 @@ mod tests {
             "chrome".to_string(),
             (PathBuf::from(r"C:\MockApps\chrome.exe"), "mock".to_string()),
         );
+        discovered.insert(
+            "notepad".to_string(),
+            (
+                PathBuf::from(r"C:\MockApps\notepad.exe"),
+                "mock".to_string(),
+            ),
+        );
         ApplicationRegistry::from_config(&cfg, &discovered)
+    }
+
+    fn make_window(hwnd: isize, process_name: &str, title: &str) -> WindowInfo {
+        WindowInfo {
+            hwnd,
+            pid: 4200,
+            process_name: process_name.to_string(),
+            exe_path: None,
+            title: title.to_string(),
+            class_name: "MockWin".to_string(),
+            is_visible: true,
+            is_minimized: false,
+            is_elevated: false,
+        }
+    }
+
+    fn forged_transcript_outcome(text: &str) -> Result<SpeechJobOutcome, SpeechError> {
+        Ok(SpeechJobOutcome::Transcript {
+            outcome: TranscriptionOutcome {
+                text: text.to_string(),
+                inference_ms: 1.0,
+                audio_duration_ms: 1000.0,
+                rtf: 0.01,
+                was_cold: false,
+            },
+            resample_ms: 0.1,
+            vad_ms: 0.1,
+            trimmed_samples: 16_000,
+            speech_frames: 20,
+            total_frames: 40,
+        })
     }
 
     #[tokio::test]
@@ -636,5 +885,233 @@ mod tests {
             .await;
         assert!(matches!(late_res, VoiceCycleResult::Cancelled { .. }));
         assert_eq!(platform.action_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn voice_coordinator_dictation_lifecycle_locks_target_blocks_drift_and_requires_explicit_submit()
+     {
+        let platform = CountingMockPlatform::new();
+        let notepad_win = make_window(1001, "notepad.exe", "Untitled - Notepad");
+        let chrome_win = make_window(2002, "chrome.exe", "Google Chrome");
+        platform.set_foreground(Some(notepad_win.clone()));
+
+        let mut session = VcaSession::new(platform.clone(), VcaConfig::default(), test_registry());
+        session.handle_utterance("Open Notepad.").await.unwrap();
+        let _ = platform.action_count();
+
+        let worker = SpeechPipelineWorker::spawn_with_backends(
+            AudioConfig::default(),
+            SpeechConfig::default(),
+            EnergyVad::new(480, 0.05),
+            MockStt {
+                text: "unused".to_string(),
+                delay: Duration::ZERO,
+            },
+            true,
+        );
+        let mut coord =
+            VoicePipelineCoordinator::new(session, StaticAudioBackend::speech_burst(), worker);
+
+        // 1. Enter dictation via voice release -> locks target to notepad + hwnd 1001.
+        coord.on_ptt_pressed();
+        let rel_enter = coord.begin_ptt_release().unwrap();
+        let enter_res = coord
+            .finish_ptt_release(
+                rel_enter,
+                forged_transcript_outcome("Type the prompt."),
+                Instant::now(),
+            )
+            .await;
+        assert!(matches!(enter_res, VoiceCycleResult::Executed { .. }));
+        assert!(coord.dictation.is_active());
+        assert_eq!(
+            coord.dictation.target(),
+            Some(&DictationTarget {
+                app_id: Some("notepad".to_string()),
+                hwnd: Some(1001),
+                control_name: None,
+            })
+        );
+
+        // 2. Command-like utterances are typed literally with zero execution or auto-submission.
+        for phrase in ["Open Chrome", "Run command calc", "Submit the prompt"] {
+            coord.on_ptt_pressed();
+            let rel = coord.begin_ptt_release().unwrap();
+            let res = coord
+                .finish_ptt_release(rel, forged_transcript_outcome(phrase), Instant::now())
+                .await;
+            assert!(matches!(res, VoiceCycleResult::Executed { .. }));
+            assert!(coord.dictation.is_active());
+        }
+        assert_eq!(coord.dictation.segments_count(), 3);
+        assert_eq!(
+            platform.take_typed_texts(),
+            vec![
+                "Open Chrome".to_string(),
+                "Run command calc".to_string(),
+                "Submit the prompt".to_string(),
+            ]
+        );
+        assert!(platform.take_pressed_keys().is_empty());
+
+        // 3. Foreground drift (to Chrome or another Notepad hwnd) blocks typing while keeping DictationMode safe.
+        platform.set_foreground(Some(chrome_win));
+        coord.on_ptt_pressed();
+        let rel_drift = coord.begin_ptt_release().unwrap();
+        let drift_res = coord
+            .finish_ptt_release(
+                rel_drift,
+                forged_transcript_outcome("Should not leak to Chrome"),
+                Instant::now(),
+            )
+            .await;
+        assert!(matches!(
+            drift_res,
+            VoiceCycleResult::RecoveredError { ref message } if message.contains("target drift")
+        ));
+        assert!(platform.take_typed_texts().is_empty());
+        assert!(coord.session.state_machine.is_dictating());
+        assert!(coord.dictation.is_active());
+        assert_eq!(coord.dictation.segments_count(), 3);
+
+        // Same-app different hwnd drift is also caught!
+        platform.set_foreground(Some(make_window(1002, "notepad.exe", "Other Notepad")));
+        coord.on_ptt_pressed();
+        let rel_hwnd_drift = coord.begin_ptt_release().unwrap();
+        let hwnd_drift_res = coord
+            .finish_ptt_release(
+                rel_hwnd_drift,
+                forged_transcript_outcome("Should not leak to wrong hwnd"),
+                Instant::now(),
+            )
+            .await;
+        assert!(matches!(
+            hwnd_drift_res,
+            VoiceCycleResult::RecoveredError { .. }
+        ));
+        assert!(platform.take_typed_texts().is_empty());
+
+        // 4. Restore target window -> spoken exit transitions to ReadyForExplicitSubmit without pressing Enter.
+        platform.set_foreground(Some(notepad_win));
+        coord.on_ptt_pressed();
+        let rel_exit = coord.begin_ptt_release().unwrap();
+        let exit_res = coord
+            .finish_ptt_release(
+                rel_exit,
+                forged_transcript_outcome("Finish dictation."),
+                Instant::now(),
+            )
+            .await;
+        assert!(matches!(exit_res, VoiceCycleResult::Executed { .. }));
+        assert!(!coord.session.state_machine.is_dictating());
+        assert_eq!(
+            coord.dictation.state(),
+            DictationSessionState::ReadyForExplicitSubmit
+        );
+        assert!(coord.dictation.can_submit_explicitly());
+        assert!(platform.take_pressed_keys().is_empty());
+
+        // 5. Explicit SubmitPrompt sends Enter and transitions DictationSessionManager to Inactive.
+        coord.on_ptt_pressed();
+        let rel_submit = coord.begin_ptt_release().unwrap();
+        let submit_res = coord
+            .finish_ptt_release(
+                rel_submit,
+                forged_transcript_outcome("Submit the prompt."),
+                Instant::now(),
+            )
+            .await;
+        assert!(matches!(submit_res, VoiceCycleResult::Executed { .. }));
+        assert_eq!(coord.dictation.state(), DictationSessionState::Inactive);
+        assert!(!coord.dictation.can_submit_explicitly());
+        assert_eq!(platform.take_pressed_keys(), vec!["Enter".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn voice_coordinator_dictation_hotkey_exit_cancel_and_noop_preservation() {
+        let platform = CountingMockPlatform::new();
+        let mut session = VcaSession::new(platform.clone(), VcaConfig::default(), test_registry());
+        session.handle_utterance("Type the prompt.").await.unwrap();
+
+        let worker = SpeechPipelineWorker::spawn_with_backends(
+            AudioConfig::default(),
+            SpeechConfig::default(),
+            EnergyVad::new(480, 0.05),
+            MockStt {
+                text: "unused".to_string(),
+                delay: Duration::ZERO,
+            },
+            true,
+        );
+        let mut coord =
+            VoicePipelineCoordinator::new(session, StaticAudioBackend::speech_burst(), worker);
+        assert!(coord.dictation.is_active());
+
+        // Transient NoSpeech keeps both state_machine and DictationSessionManager active.
+        coord.on_ptt_pressed();
+        let rel_noop = coord.begin_ptt_release().unwrap();
+        let noop_res = coord
+            .finish_ptt_release(
+                rel_noop,
+                Ok(SpeechJobOutcome::NoSpeech {
+                    reason: "silence".to_string(),
+                    vad_ms: 0.1,
+                    resample_ms: 0.1,
+                }),
+                Instant::now(),
+            )
+            .await;
+        assert!(matches!(noop_res, VoiceCycleResult::NoSpeech { .. }));
+        assert!(coord.session.state_machine.is_dictating());
+        assert!(coord.dictation.is_active());
+
+        // Record a segment, then exit via hotkey -> ReadyForExplicitSubmit (zero Enter keys).
+        coord.on_ptt_pressed();
+        let rel_seg = coord.begin_ptt_release().unwrap();
+        let seg_res = coord
+            .finish_ptt_release(
+                rel_seg,
+                forged_transcript_outcome("Hello world"),
+                Instant::now(),
+            )
+            .await;
+        assert!(matches!(seg_res, VoiceCycleResult::Executed { .. }));
+        assert_eq!(coord.dictation.segments_count(), 1);
+
+        coord.on_finish_dictation_hotkey();
+        assert_eq!(coord.session.state_machine.state(), ConversationState::Idle);
+        assert_eq!(
+            coord.dictation.state(),
+            DictationSessionState::ReadyForExplicitSubmit
+        );
+        assert!(platform.take_pressed_keys().is_empty());
+
+        // Re-enter dictation, record text, then cancel -> Inactive and discarded.
+        coord
+            .session
+            .handle_utterance("Type the prompt.")
+            .await
+            .unwrap();
+        coord.on_ptt_pressed();
+        let rel_seg2 = coord.begin_ptt_release().unwrap();
+        let _ = coord
+            .finish_ptt_release(
+                rel_seg2,
+                forged_transcript_outcome("Discard me"),
+                Instant::now(),
+            )
+            .await;
+        assert!(coord.dictation.is_active());
+        assert_eq!(coord.dictation.segments_count(), 1);
+
+        let cancel_res = coord.on_cancel("user pressed cancel");
+        assert!(matches!(cancel_res, VoiceCycleResult::Cancelled { .. }));
+        assert_eq!(
+            coord.session.state_machine.state(),
+            ConversationState::Cancelled
+        );
+        assert_eq!(coord.dictation.state(), DictationSessionState::Inactive);
+        assert!(!coord.dictation.can_submit_explicitly());
+        assert_eq!(coord.dictation.segments_count(), 0);
     }
 }
