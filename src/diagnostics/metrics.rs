@@ -142,3 +142,56 @@ pub fn sample_process_memory() -> ProcessMemoryMetrics {
 pub fn sample_process_memory() -> ProcessMemoryMetrics {
     ProcessMemoryMetrics::default()
 }
+
+/// Snapshot of VCA's own process CPU time usage in milliseconds.
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct ProcessCpuMetrics {
+    pub kernel_ms: f64,
+    pub user_ms: f64,
+    pub total_cpu_ms: f64,
+}
+
+#[cfg(target_os = "windows")]
+fn filetime_to_ms(ft: windows::Win32::Foundation::FILETIME) -> f64 {
+    let ticks = (u64::from(ft.dwHighDateTime) << 32) | u64::from(ft.dwLowDateTime);
+    (ticks as f64) / 10_000.0
+}
+
+/// Queries current process CPU times via Win32 `GetProcessTimes`.
+#[cfg(target_os = "windows")]
+pub fn sample_process_cpu() -> ProcessCpuMetrics {
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+
+    let mut creation = FILETIME::default();
+    let mut exit = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+
+    let ok = unsafe {
+        GetProcessTimes(
+            GetCurrentProcess(),
+            &raw mut creation,
+            &raw mut exit,
+            &raw mut kernel,
+            &raw mut user,
+        )
+    };
+
+    if ok.is_ok() {
+        let kernel_ms = filetime_to_ms(kernel);
+        let user_ms = filetime_to_ms(user);
+        ProcessCpuMetrics {
+            kernel_ms,
+            user_ms,
+            total_cpu_ms: kernel_ms + user_ms,
+        }
+    } else {
+        ProcessCpuMetrics::default()
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn sample_process_cpu() -> ProcessCpuMetrics {
+    ProcessCpuMetrics::default()
+}
