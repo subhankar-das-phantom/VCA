@@ -13,6 +13,7 @@ pub struct CaptureCallbackMetrics {
     pub max_callback_us: AtomicU64,
     pub device_error_count: AtomicU64,
     pub device_disconnected: AtomicBool,
+    pub recovery_attempts: AtomicU64,
 }
 
 impl CaptureCallbackMetrics {
@@ -25,7 +26,12 @@ impl CaptureCallbackMetrics {
             max_callback_us: self.max_callback_us.load(Ordering::Relaxed),
             device_error_count: self.device_error_count.load(Ordering::Relaxed),
             device_disconnected: self.device_disconnected.load(Ordering::Acquire),
+            recovery_attempts: self.recovery_attempts.load(Ordering::Relaxed),
         }
+    }
+
+    pub fn record_recovery_attempt(&self) {
+        self.recovery_attempts.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn record_callback_duration_us(&self, us: u64) {
@@ -54,6 +60,14 @@ pub struct CaptureMetricsSnapshot {
     pub max_callback_us: u64,
     pub device_error_count: u64,
     pub device_disconnected: bool,
+    pub recovery_attempts: u64,
+}
+
+impl CaptureMetricsSnapshot {
+    /// Returns `true` if any samples were dropped or overflow events were recorded.
+    pub fn had_overflow(&self) -> bool {
+        self.overflow_events > 0 || self.dropped_samples > 0
+    }
 }
 
 /// Bounded lock-free SPSC ring buffer separating real-time WASAPI audio capture
@@ -144,5 +158,54 @@ impl RingConsumer {
 
     pub fn metrics(&self) -> &Arc<CaptureCallbackMetrics> {
         &self.metrics
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overflow_counters_and_snapshot_flag_track_dropped_samples() {
+        let (mut prod, mut cons, metrics) = BoundedAudioRing::with_capacity(256);
+
+        let within_cap = vec![0.25f32; 128];
+        assert_eq!(prod.push_nonblocking(&within_cap), 128);
+        let snap_ok = metrics.snapshot();
+        assert_eq!(snap_ok.pushed_samples, 128);
+        assert_eq!(snap_ok.dropped_samples, 0);
+        assert_eq!(snap_ok.overflow_events, 0);
+        assert!(!snap_ok.had_overflow());
+
+        let excess = vec![0.5f32; 200];
+        let pushed = prod.push_nonblocking(&excess);
+        assert_eq!(pushed, 128);
+        let snap_overflow = metrics.snapshot();
+        assert_eq!(snap_overflow.pushed_samples, 256);
+        assert_eq!(snap_overflow.dropped_samples, 72);
+        assert_eq!(snap_overflow.overflow_events, 1);
+        assert!(snap_overflow.had_overflow());
+
+        let mut drained = Vec::new();
+        assert_eq!(cons.drain_all(&mut drained), 256);
+        assert_eq!(&drained[..128], &within_cap[..]);
+        assert_eq!(&drained[128..], &excess[..128]);
+    }
+
+    #[test]
+    fn recovery_attempts_and_disconnect_flags_are_captured_in_snapshot() {
+        let (_prod, _cons, metrics) = BoundedAudioRing::with_capacity(256);
+        assert_eq!(metrics.snapshot().recovery_attempts, 0);
+
+        metrics.record_recovery_attempt();
+        metrics.record_recovery_attempt();
+        metrics.device_error_count.fetch_add(1, Ordering::Relaxed);
+        metrics.device_disconnected.store(true, Ordering::Release);
+
+        let snap = metrics.snapshot();
+        assert_eq!(snap.recovery_attempts, 2);
+        assert_eq!(snap.device_error_count, 1);
+        assert!(snap.device_disconnected);
+        assert!(!snap.had_overflow());
     }
 }

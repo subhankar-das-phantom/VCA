@@ -29,6 +29,13 @@ pub struct CapturedAudio {
     pub device_error: Option<String>,
 }
 
+impl CapturedAudio {
+    /// Returns `true` if the real-time capture ring buffer dropped any samples due to overflow.
+    pub fn had_overflow(&self) -> bool {
+        self.metrics.had_overflow()
+    }
+}
+
 /// Handle to a live recording session; dropping or calling `stop_and_drain` halts capture cleanly.
 pub trait ActiveCaptureHandle: Send {
     fn is_healthy(&self) -> bool;
@@ -44,6 +51,59 @@ pub trait AudioCaptureBackend: Send + Sync {
         &self,
         config: &AudioConfig,
     ) -> Result<Box<dyn ActiveCaptureHandle>, AudioError>;
+
+    /// Attempts to recover audio capture after a device disconnection or audio route change.
+    fn recover_capture(
+        &self,
+        config: &AudioConfig,
+    ) -> Result<Box<dyn ActiveCaptureHandle>, AudioError> {
+        self.start_capture(config)
+    }
+}
+
+#[derive(Debug)]
+enum OpenCaptureAttemptError {
+    Recoverable(AudioError),
+    Fatal(AudioError),
+}
+
+impl OpenCaptureAttemptError {
+    fn from_cpal(err: cpal::Error) -> Self {
+        let recoverable = is_recoverable_cpal_error(&err);
+        let mapped = map_cpal_error(err);
+        if recoverable {
+            Self::Recoverable(mapped)
+        } else {
+            Self::Fatal(mapped)
+        }
+    }
+
+    fn into_audio_error(self) -> AudioError {
+        match self {
+            Self::Recoverable(err) | Self::Fatal(err) => err,
+        }
+    }
+}
+
+fn attempt_open_with_single_retry<T, F>(
+    initial_recovery_attempts: u64,
+    retry_delay: Duration,
+    mut open_fn: F,
+) -> Result<T, AudioError>
+where
+    F: FnMut(u64) -> Result<T, OpenCaptureAttemptError>,
+{
+    match open_fn(initial_recovery_attempts) {
+        Ok(handle) => Ok(handle),
+        Err(OpenCaptureAttemptError::Fatal(err)) => Err(err),
+        Err(OpenCaptureAttemptError::Recoverable(_)) => {
+            if !retry_delay.is_zero() {
+                std::thread::sleep(retry_delay);
+            }
+            open_fn(initial_recovery_attempts + 1)
+                .map_err(OpenCaptureAttemptError::into_audio_error)
+        }
+    }
 }
 
 /// Native CPAL / Windows WASAPI audio capture backend.
@@ -58,7 +118,7 @@ impl CpalAudioCapture {
     fn select_input_device(
         host: &cpal::Host,
         preferred: Option<&str>,
-    ) -> Result<Device, AudioError> {
+    ) -> Result<Device, OpenCaptureAttemptError> {
         let default_name = host
             .default_input_device()
             .and_then(|d| d.description().ok().map(|desc| desc.name().to_string()));
@@ -67,7 +127,7 @@ impl CpalAudioCapture {
             let pref_lower = pref.to_ascii_lowercase();
             let devices = host
                 .input_devices()
-                .map_err(|e| AudioError::Backend(e.to_string()))?;
+                .map_err(OpenCaptureAttemptError::from_cpal)?;
             for dev in devices {
                 if let Ok(desc) = dev.description()
                     && desc.name().to_ascii_lowercase().contains(&pref_lower)
@@ -75,7 +135,9 @@ impl CpalAudioCapture {
                     return Ok(dev);
                 }
             }
-            return Err(AudioError::DeviceNotFound(pref.to_string()));
+            return Err(OpenCaptureAttemptError::Fatal(AudioError::DeviceNotFound(
+                pref.to_string(),
+            )));
         }
 
         if let Some(dev) = host.default_input_device() {
@@ -85,28 +147,123 @@ impl CpalAudioCapture {
         // Fallback: pick first enumerating input device if default query returned None.
         let mut devices = host
             .input_devices()
-            .map_err(|e| AudioError::Backend(e.to_string()))?;
+            .map_err(OpenCaptureAttemptError::from_cpal)?;
         if let Some(first) = devices.next() {
             return Ok(first);
         }
 
         let _ = default_name;
-        Err(AudioError::NoInputDevice)
+        Err(OpenCaptureAttemptError::Fatal(AudioError::NoInputDevice))
     }
 
     fn negotiate_stream_config(
         device: &Device,
-    ) -> Result<(StreamConfig, SampleFormat), AudioError> {
+    ) -> Result<(StreamConfig, SampleFormat), OpenCaptureAttemptError> {
         if let Ok(def) = device.default_input_config() {
             return Ok((def.config(), def.sample_format()));
         }
 
         let mut ranges = device
             .supported_input_configs()
-            .map_err(|e| AudioError::UnsupportedFormat(e.to_string()))?;
-        let first = ranges.next().ok_or(AudioError::NoInputDevice)?;
+            .map_err(OpenCaptureAttemptError::from_cpal)?;
+        let first = ranges
+            .next()
+            .ok_or(OpenCaptureAttemptError::Fatal(AudioError::NoInputDevice))?;
         let chosen = first.with_max_sample_rate();
         Ok((chosen.config(), chosen.sample_format()))
+    }
+
+    fn open_cpal_capture_once(
+        config: &AudioConfig,
+        recovery_attempts: u64,
+    ) -> Result<ActiveAudioCapture, OpenCaptureAttemptError> {
+        let host = cpal::default_host();
+        let device = Self::select_input_device(&host, config.preferred_device.as_deref())?;
+        let (stream_cfg, sample_format) = Self::negotiate_stream_config(&device)?;
+        let format = AudioFormatSpec {
+            sample_rate: stream_cfg.sample_rate,
+            channels: stream_cfg.channels,
+        };
+
+        let ring_samples = ((u64::from(format.sample_rate)
+            * u64::from(format.channels)
+            * u64::from(config.ring_buffer_capacity_ms.max(500)))
+            / 1000) as usize;
+        let (prod, mut cons, metrics) = BoundedAudioRing::with_capacity(ring_samples);
+        metrics
+            .recovery_attempts
+            .store(recovery_attempts, Ordering::Relaxed);
+
+        let last_error = Arc::new(Mutex::new(None::<String>));
+        let err_slot = Arc::clone(&last_error);
+        let err_metrics = Arc::clone(&metrics);
+        let err_cb = move |err: cpal::Error| {
+            err_metrics
+                .device_error_count
+                .fetch_add(1, Ordering::Relaxed);
+            if !matches!(
+                err.kind(),
+                cpal::ErrorKind::Xrun | cpal::ErrorKind::RealtimeDenied
+            ) {
+                err_metrics
+                    .device_disconnected
+                    .store(true, Ordering::Release);
+            }
+            if let Ok(mut guard) = err_slot.try_lock() {
+                *guard = Some(err.to_string());
+            }
+        };
+
+        let stream = build_typed_input_stream(&device, stream_cfg, sample_format, prod, err_cb)?;
+        stream.play().map_err(OpenCaptureAttemptError::from_cpal)?;
+
+        let max_accum_samples = (u64::from(format.sample_rate)
+            * u64::from(format.channels)
+            * u64::from(config.max_recording_secs.max(1))) as usize;
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stop_clone = Arc::clone(&stop_flag);
+
+        let drain_join = std::thread::Builder::new()
+            .name("vca-audio-drain".to_string())
+            .spawn(move || {
+                let mut accumulated = Vec::with_capacity(
+                    (format.sample_rate as usize) * (format.channels as usize) * 2,
+                );
+                while !stop_clone.load(Ordering::Acquire) {
+                    if accumulated.len() < max_accum_samples {
+                        let _ = cons.drain_all(&mut accumulated);
+                        if accumulated.len() > max_accum_samples {
+                            accumulated.truncate(max_accum_samples);
+                        }
+                    } else {
+                        // Discard beyond max_recording_secs safely so memory stays bounded.
+                        let mut scratch = [0.0f32; 1024];
+                        let _ = cons.pop_into(&mut scratch);
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                if accumulated.len() < max_accum_samples {
+                    let _ = cons.drain_all(&mut accumulated);
+                    if accumulated.len() > max_accum_samples {
+                        accumulated.truncate(max_accum_samples);
+                    }
+                }
+                accumulated
+            })
+            .map_err(|e| {
+                OpenCaptureAttemptError::Fatal(AudioError::Backend(format!(
+                    "failed to spawn audio drain thread: {e}"
+                )))
+            })?;
+
+        Ok(ActiveAudioCapture {
+            _stream: Some(stream),
+            format,
+            metrics,
+            last_error,
+            stop_flag,
+            drain_join: Some(drain_join),
+        })
     }
 }
 
@@ -117,9 +274,7 @@ impl AudioCaptureBackend for CpalAudioCapture {
             .default_input_device()
             .and_then(|d| d.description().ok().map(|desc| desc.name().to_string()));
 
-        let devices = host
-            .input_devices()
-            .map_err(|e| AudioError::Backend(e.to_string()))?;
+        let devices = host.input_devices().map_err(map_cpal_error)?;
         let mut out = Vec::new();
         for dev in devices {
             let Ok(desc) = dev.description() else {
@@ -145,92 +300,20 @@ impl AudioCaptureBackend for CpalAudioCapture {
         &self,
         config: &AudioConfig,
     ) -> Result<Box<dyn ActiveCaptureHandle>, AudioError> {
-        let host = cpal::default_host();
-        let device = Self::select_input_device(&host, config.preferred_device.as_deref())?;
-        let (stream_cfg, sample_format) = Self::negotiate_stream_config(&device)?;
-        let format = AudioFormatSpec {
-            sample_rate: stream_cfg.sample_rate,
-            channels: stream_cfg.channels,
-        };
-
-        let ring_samples = ((u64::from(format.sample_rate)
-            * u64::from(format.channels)
-            * u64::from(config.ring_buffer_capacity_ms.max(500)))
-            / 1000) as usize;
-        let (prod, mut cons, metrics) = BoundedAudioRing::with_capacity(ring_samples);
-
-        let last_error = Arc::new(Mutex::new(None::<String>));
-        let err_slot = Arc::clone(&last_error);
-        let err_metrics = Arc::clone(&metrics);
-        let err_cb = move |err: cpal::Error| {
-            err_metrics
-                .device_error_count
-                .fetch_add(1, Ordering::Relaxed);
-            err_metrics
-                .device_disconnected
-                .store(true, Ordering::Release);
-            if let Ok(mut guard) = err_slot.try_lock() {
-                *guard = Some(err.to_string());
-            }
-        };
-
-        let stream = build_typed_input_stream(&device, stream_cfg, sample_format, prod, err_cb)?;
-        stream.play().map_err(|e| {
-            let msg = e.to_string();
-            if msg.contains("Access is denied") || msg.contains("-2147024891") {
-                AudioError::Backend(format!(
-                    "microphone access denied by Windows Privacy settings or restricted session ({msg})"
-                ))
-            } else {
-                AudioError::Backend(format!("failed to start audio stream: {msg}"))
-            }
+        let capture = attempt_open_with_single_retry(0, Duration::from_millis(25), |attempts| {
+            Self::open_cpal_capture_once(config, attempts)
         })?;
+        Ok(Box::new(capture))
+    }
 
-        let max_accum_samples = (u64::from(format.sample_rate)
-            * u64::from(format.channels)
-            * u64::from(config.max_recording_secs.max(1))) as usize;
-        let stop_flag = Arc::new(AtomicBool::new(false));
-        let stop_clone = Arc::clone(&stop_flag);
-
-        let drain_join = std::thread::Builder::new()
-            .name("vca-audio-drain".to_string())
-            .spawn(move || {
-                let mut accumulated = Vec::with_capacity(
-                    (format.sample_rate as usize) * (format.channels as usize) * 2,
-                );
-                while !stop_clone.load(Ordering::Acquire) {
-                    if accumulated.len() < max_accum_samples {
-                        let before = accumulated.len();
-                        let _ = cons.drain_all(&mut accumulated);
-                        if accumulated.len() > max_accum_samples {
-                            accumulated.truncate(max_accum_samples);
-                        }
-                        let _ = before;
-                    } else {
-                        // Discard beyond max_recording_secs safely so memory stays bounded.
-                        let mut scratch = [0.0f32; 1024];
-                        let _ = cons.pop_into(&mut scratch);
-                    }
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-                if accumulated.len() < max_accum_samples {
-                    let _ = cons.drain_all(&mut accumulated);
-                    if accumulated.len() > max_accum_samples {
-                        accumulated.truncate(max_accum_samples);
-                    }
-                }
-                accumulated
-            })
-            .map_err(|e| AudioError::Backend(format!("failed to spawn audio drain thread: {e}")))?;
-
-        Ok(Box::new(ActiveAudioCapture {
-            _stream: Some(stream),
-            format,
-            metrics,
-            last_error,
-            stop_flag,
-            drain_join: Some(drain_join),
-        }))
+    fn recover_capture(
+        &self,
+        config: &AudioConfig,
+    ) -> Result<Box<dyn ActiveCaptureHandle>, AudioError> {
+        let capture = attempt_open_with_single_retry(1, Duration::from_millis(25), |attempts| {
+            Self::open_cpal_capture_once(config, attempts)
+        })?;
+        Ok(Box::new(capture))
     }
 }
 
@@ -269,13 +352,18 @@ impl ActiveCaptureHandle for ActiveAudioCapture {
                 .map_err(|_| AudioError::Backend("audio drain thread panicked".to_string()))?,
             None => Vec::new(),
         };
-        let device_error = self.last_error();
+        let mut device_error = self.last_error();
         let metrics = self.metrics.snapshot();
 
-        if metrics.device_disconnected && samples_interleaved.is_empty() {
-            return Err(AudioError::DeviceDisconnected(
-                device_error.unwrap_or_else(|| "microphone disconnected".to_string()),
-            ));
+        if metrics.device_disconnected {
+            if samples_interleaved.is_empty() {
+                return Err(AudioError::DeviceDisconnected(
+                    device_error.unwrap_or_else(|| "microphone disconnected".to_string()),
+                ));
+            }
+            if device_error.is_none() {
+                device_error = Some("microphone disconnected".to_string());
+            }
         }
 
         Ok(CapturedAudio {
@@ -303,7 +391,7 @@ fn build_typed_input_stream<E>(
     format: SampleFormat,
     mut prod: RingProducer,
     err_cb: E,
-) -> Result<Stream, AudioError>
+) -> Result<Stream, OpenCaptureAttemptError>
 where
     E: FnMut(cpal::Error) + Send + 'static,
 {
@@ -320,7 +408,7 @@ where
                 err_cb,
                 None,
             )
-            .map_err(map_cpal_stream_error),
+            .map_err(OpenCaptureAttemptError::from_cpal),
 
         SampleFormat::I16 => {
             let mut scratch = Vec::with_capacity(2048);
@@ -337,7 +425,7 @@ where
                     err_cb,
                     None,
                 )
-                .map_err(map_cpal_stream_error)
+                .map_err(OpenCaptureAttemptError::from_cpal)
         }
 
         SampleFormat::I32 => {
@@ -355,7 +443,7 @@ where
                     err_cb,
                     None,
                 )
-                .map_err(map_cpal_stream_error)
+                .map_err(OpenCaptureAttemptError::from_cpal)
         }
 
         SampleFormat::U16 => {
@@ -373,22 +461,205 @@ where
                     err_cb,
                     None,
                 )
-                .map_err(map_cpal_stream_error)
+                .map_err(OpenCaptureAttemptError::from_cpal)
         }
 
-        other => Err(AudioError::UnsupportedFormat(format!(
-            "unsupported CPAL sample format: {other:?}"
-        ))),
+        other => Err(OpenCaptureAttemptError::Fatal(
+            AudioError::UnsupportedFormat(format!("unsupported CPAL sample format: {other:?}")),
+        )),
     }
 }
 
-fn map_cpal_stream_error(err: cpal::Error) -> AudioError {
+fn is_recoverable_cpal_error(err: &cpal::Error) -> bool {
+    matches!(
+        err.kind(),
+        cpal::ErrorKind::DeviceNotAvailable
+            | cpal::ErrorKind::DeviceChanged
+            | cpal::ErrorKind::StreamInvalidated
+    )
+}
+
+fn map_cpal_error(err: cpal::Error) -> AudioError {
+    let kind = err.kind();
     let msg = err.to_string();
-    if msg.contains("Access is denied") || msg.contains("-2147024891") {
-        AudioError::Backend(format!(
+    if is_recoverable_cpal_error(&err) {
+        return AudioError::DeviceDisconnected(msg);
+    }
+    if kind == cpal::ErrorKind::PermissionDenied
+        || msg.contains("Access is denied")
+        || msg.contains("-2147024891")
+    {
+        return AudioError::Backend(format!(
             "microphone access denied by Windows Privacy settings or restricted session ({msg})"
-        ))
-    } else {
-        AudioError::Backend(msg)
+        ));
+    }
+    if kind == cpal::ErrorKind::UnsupportedConfig {
+        return AudioError::UnsupportedFormat(msg);
+    }
+    AudioError::Backend(msg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_active_capture(
+        samples: Vec<f32>,
+        disconnected: bool,
+        err: Option<&str>,
+    ) -> Box<ActiveAudioCapture> {
+        let (_prod, _cons, metrics) = BoundedAudioRing::with_capacity(256);
+        if disconnected {
+            metrics.device_error_count.fetch_add(1, Ordering::Relaxed);
+            metrics.device_disconnected.store(true, Ordering::Release);
+        }
+        let last_error = Arc::new(Mutex::new(err.map(str::to_string)));
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let drain_join = std::thread::spawn(move || samples);
+        Box::new(ActiveAudioCapture {
+            _stream: None,
+            format: AudioFormatSpec {
+                sample_rate: 16_000,
+                channels: 1,
+            },
+            metrics,
+            last_error,
+            stop_flag,
+            drain_join: Some(drain_join),
+        })
+    }
+
+    #[test]
+    fn captured_audio_had_overflow_reflects_metrics() {
+        let clean = CapturedAudio {
+            samples_interleaved: vec![0.1, 0.2],
+            format: AudioFormatSpec {
+                sample_rate: 16_000,
+                channels: 1,
+            },
+            metrics: CaptureMetricsSnapshot::default(),
+            device_error: None,
+        };
+        assert!(!clean.had_overflow());
+
+        let overflowed = CapturedAudio {
+            metrics: CaptureMetricsSnapshot {
+                overflow_events: 1,
+                dropped_samples: 64,
+                ..Default::default()
+            },
+            ..clean
+        };
+        assert!(overflowed.had_overflow());
+    }
+
+    #[test]
+    fn active_capture_preserves_partial_audio_and_surfaces_error_on_disconnect() {
+        let handle = dummy_active_capture(vec![0.1, -0.2, 0.3], true, Some("device unplugged"));
+        let captured = handle
+            .stop_and_drain()
+            .expect("partial audio before disconnect should be returned");
+        assert_eq!(captured.samples_interleaved, vec![0.1, -0.2, 0.3]);
+        assert!(captured.metrics.device_disconnected);
+        assert_eq!(captured.metrics.device_error_count, 1);
+        assert_eq!(captured.device_error.as_deref(), Some("device unplugged"));
+
+        let handle_fallback = dummy_active_capture(vec![0.4], true, None);
+        let captured_fallback = handle_fallback
+            .stop_and_drain()
+            .expect("partial audio with missing error string should synthesize fallback error");
+        assert_eq!(captured_fallback.samples_interleaved, vec![0.4]);
+        assert_eq!(
+            captured_fallback.device_error.as_deref(),
+            Some("microphone disconnected")
+        );
+    }
+
+    #[test]
+    fn active_capture_errors_when_disconnected_without_samples() {
+        let handle = dummy_active_capture(Vec::new(), true, Some("USB mic removed"));
+        let err = handle.stop_and_drain().unwrap_err();
+        assert!(matches!(err, AudioError::DeviceDisconnected(msg) if msg == "USB mic removed"));
+    }
+
+    #[test]
+    fn recovery_retry_retries_once_on_recoverable_cpal_errors() {
+        let mut calls = Vec::new();
+        let result = attempt_open_with_single_retry(0, Duration::ZERO, |attempt| {
+            calls.push(attempt);
+            if attempt == 0 {
+                Err(OpenCaptureAttemptError::from_cpal(cpal::Error::new(
+                    cpal::ErrorKind::DeviceNotAvailable,
+                )))
+            } else {
+                Ok(attempt)
+            }
+        });
+
+        assert_eq!(result.unwrap(), 1);
+        assert_eq!(calls, vec![0, 1]);
+
+        let mut recover_calls = Vec::new();
+        let recover_res = attempt_open_with_single_retry(1, Duration::ZERO, |attempt| {
+            recover_calls.push(attempt);
+            if attempt == 1 {
+                Err(OpenCaptureAttemptError::from_cpal(cpal::Error::new(
+                    cpal::ErrorKind::DeviceChanged,
+                )))
+            } else {
+                Ok(attempt)
+            }
+        });
+        assert_eq!(recover_res.unwrap(), 2);
+        assert_eq!(recover_calls, vec![1, 2]);
+    }
+
+    #[test]
+    fn recovery_retry_stops_after_single_retry_and_skips_fatal_errors() {
+        let mut recoverable_calls = 0usize;
+        let err = attempt_open_with_single_retry::<(), _>(1, Duration::ZERO, |_| {
+            recoverable_calls += 1;
+            Err(OpenCaptureAttemptError::from_cpal(cpal::Error::new(
+                cpal::ErrorKind::DeviceNotAvailable,
+            )))
+        })
+        .unwrap_err();
+        assert_eq!(recoverable_calls, 2);
+        assert!(matches!(err, AudioError::DeviceDisconnected(_)));
+
+        let mut fatal_calls = 0usize;
+        let fatal_err = attempt_open_with_single_retry::<(), _>(0, Duration::ZERO, |_| {
+            fatal_calls += 1;
+            Err(OpenCaptureAttemptError::Fatal(AudioError::DeviceNotFound(
+                "missing".to_string(),
+            )))
+        })
+        .unwrap_err();
+        assert_eq!(fatal_calls, 1);
+        assert!(matches!(fatal_err, AudioError::DeviceNotFound(name) if name == "missing"));
+    }
+
+    struct DelegatingBackend;
+
+    impl AudioCaptureBackend for DelegatingBackend {
+        fn list_input_devices(&self) -> Result<Vec<AudioDeviceInfo>, AudioError> {
+            Ok(Vec::new())
+        }
+
+        fn start_capture(
+            &self,
+            _config: &AudioConfig,
+        ) -> Result<Box<dyn ActiveCaptureHandle>, AudioError> {
+            Ok(dummy_active_capture(vec![0.25], false, None))
+        }
+    }
+
+    #[test]
+    fn default_recover_capture_delegates_to_start_capture() {
+        let backend = DelegatingBackend;
+        let handle = backend.recover_capture(&AudioConfig::default()).unwrap();
+        let captured = handle.stop_and_drain().unwrap();
+        assert_eq!(captured.samples_interleaved, vec![0.25]);
+        assert!(!captured.had_overflow());
     }
 }
