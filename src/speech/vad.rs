@@ -142,44 +142,43 @@ pub enum VadTrimResult {
 }
 
 /// Evaluates `samples_16k` with `vad`, trims leading/trailing silence while preserving
-/// configurable `pre_pad_ms` / `post_pad_ms`, and handles short/silent clips cleanly.
+/// configurable `pre_pad_ms` / `post_pad_ms`, evaluates any trailing partial frame cleanly,
+/// and enforces `min_speech_ms` on both the input and trimmed output.
 pub fn trim_with_vad<V: SpeechVad + ?Sized>(
     vad: &mut V,
     samples_16k: &[f32],
     cfg: &VadTrimConfig,
 ) -> Result<VadTrimResult, SpeechError> {
     let t0 = Instant::now();
+    let frame_size = vad.frame_size();
+    if frame_size == 0 {
+        return Err(SpeechError::VadFailure(
+            "VAD frame_size must be non-zero".to_string(),
+        ));
+    }
+
     let min_samples = ((u64::from(cfg.sample_rate) * u64::from(cfg.min_speech_ms)) / 1000) as usize;
-    if samples_16k.len() < min_samples.max(vad.frame_size()) {
+    if samples_16k.len() < min_samples.max(frame_size) {
         return Ok(VadTrimResult::TooShort {
             vad_ms: t0.elapsed().as_secs_f64() * 1000.0,
         });
     }
 
     vad.reset();
-    let frame_size = vad.frame_size();
-    let total_frames = samples_16k.len() / frame_size;
-    if total_frames == 0 {
-        return Ok(VadTrimResult::TooShort {
-            vad_ms: t0.elapsed().as_secs_f64() * 1000.0,
-        });
-    }
-
-    let mut frame_flags = Vec::with_capacity(total_frames);
+    let onset_required = cfg.onset_frames.max(1);
     let mut consecutive_speech = 0usize;
     let mut active_hangover = 0usize;
     let mut speech_frames = 0usize;
     let mut first_active_frame: Option<usize> = None;
     let mut last_active_frame: Option<usize> = None;
 
-    for (idx, frame) in samples_16k.chunks_exact(frame_size).enumerate() {
-        let raw_speech = vad.is_speech(frame)?;
-        if raw_speech {
+    let mut update_frame = |idx: usize, frame: &[f32]| -> Result<(), SpeechError> {
+        if vad.is_speech(frame)? {
             speech_frames += 1;
             consecutive_speech += 1;
-            if consecutive_speech >= cfg.onset_frames.max(1) {
+            if consecutive_speech >= onset_required {
                 active_hangover = cfg.hangover_frames;
-                let onset_start = idx + 1 - cfg.onset_frames.max(1);
+                let onset_start = idx + 1 - onset_required;
                 if first_active_frame.is_none() {
                     first_active_frame = Some(onset_start);
                 }
@@ -192,7 +191,22 @@ pub fn trim_with_vad<V: SpeechVad + ?Sized>(
                 last_active_frame = Some(idx);
             }
         }
-        frame_flags.push(raw_speech);
+        Ok(())
+    };
+
+    let mut chunks = samples_16k.chunks_exact(frame_size);
+    let mut total_frames = 0usize;
+    for frame in &mut chunks {
+        update_frame(total_frames, frame)?;
+        total_frames += 1;
+    }
+
+    let remainder = chunks.remainder();
+    if !remainder.is_empty() {
+        let mut padded_tail = vec![0.0_f32; frame_size];
+        padded_tail[..remainder.len()].copy_from_slice(remainder);
+        update_frame(total_frames, &padded_tail)?;
+        total_frames += 1;
     }
 
     let vad_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -208,7 +222,9 @@ pub fn trim_with_vad<V: SpeechVad + ?Sized>(
     let post_samples = ((u64::from(cfg.sample_rate) * u64::from(cfg.post_pad_ms)) / 1000) as usize;
 
     let start_sample = (first_f * frame_size).saturating_sub(pre_samples);
-    let end_sample = (((last_f + 1) * frame_size) + post_samples).min(samples_16k.len());
+    let end_sample = ((last_f + 1) * frame_size)
+        .saturating_add(post_samples)
+        .min(samples_16k.len());
 
     let trimmed = samples_16k[start_sample..end_sample].to_vec();
     if trimmed.len() < min_samples {
@@ -221,4 +237,87 @@ pub fn trim_with_vad<V: SpeechVad + ?Sized>(
         total_frames,
         vad_ms,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tone_samples(len: usize, amp: f32) -> Vec<f32> {
+        (0..len).map(|i| amp * ((i as f32) * 0.25).sin()).collect()
+    }
+
+    #[test]
+    fn trim_with_vad_trims_trailing_silence_and_preserves_post_pad() {
+        let mut vad = EnergyVad::new(SILERO_FRAME_SAMPLES, 0.05);
+        let cfg = VadTrimConfig {
+            sample_rate: TARGET_SAMPLE_RATE_HZ,
+            pre_pad_ms: 60,  // 2 frames (960 samples)
+            post_pad_ms: 90, // 3 frames (1440 samples)
+            onset_frames: 2,
+            hangover_frames: 1,
+            min_speech_ms: 120,
+        };
+
+        // 10 silent frames + 6 speech frames + 20 silent frames + 200 trailing silent samples
+        let mut clip = vec![0.0_f32; 10 * SILERO_FRAME_SAMPLES];
+        clip.extend(tone_samples(6 * SILERO_FRAME_SAMPLES, 0.3));
+        clip.extend(vec![0.0_f32; 20 * SILERO_FRAME_SAMPLES + 200]);
+
+        match trim_with_vad(&mut vad, &clip, &cfg).unwrap() {
+            VadTrimResult::Speech {
+                samples,
+                speech_frames,
+                total_frames,
+                ..
+            } => {
+                assert_eq!(speech_frames, 6);
+                assert_eq!(total_frames, 37);
+                // Active range: frames 10..16, plus 1 hangover frame (frame 16) -> 7 frames.
+                // Pre-pad: 2 frames (960), Post-pad: 3 frames (1440) -> 12 frames = 5760 samples.
+                assert_eq!(samples.len(), 12 * SILERO_FRAME_SAMPLES);
+            }
+            other => panic!("expected Speech, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn trim_with_vad_handles_trailing_partial_speech_and_respects_min_speech_ms() {
+        let mut vad = EnergyVad::new(SILERO_FRAME_SAMPLES, 0.05);
+        let cfg = VadTrimConfig {
+            sample_rate: TARGET_SAMPLE_RATE_HZ,
+            pre_pad_ms: 0,
+            post_pad_ms: 0,
+            onset_frames: 2,
+            hangover_frames: 0,
+            min_speech_ms: 120, // 1920 samples = 4 frames
+        };
+
+        // 4 silent frames + 1 full speech frame + 300 trailing speech samples -> 780 samples (< 1920)
+        // Must detect the trailing partial frame yet reject via min_speech_ms -> TooShort.
+        let mut short_tail_speech = vec![0.0_f32; 4 * SILERO_FRAME_SAMPLES];
+        short_tail_speech.extend(tone_samples(SILERO_FRAME_SAMPLES + 300, 0.35));
+        assert!(matches!(
+            trim_with_vad(&mut vad, &short_tail_speech, &cfg).unwrap(),
+            VadTrimResult::TooShort { .. }
+        ));
+
+        // 4 silent frames + 4 full speech frames + 300 trailing speech samples -> 2220 samples (>= 1920)
+        // Must include the trailing 300 speech samples cleanly without truncation.
+        let mut long_tail_speech = vec![0.0_f32; 4 * SILERO_FRAME_SAMPLES];
+        long_tail_speech.extend(tone_samples(4 * SILERO_FRAME_SAMPLES + 300, 0.35));
+        match trim_with_vad(&mut vad, &long_tail_speech, &cfg).unwrap() {
+            VadTrimResult::Speech {
+                samples,
+                speech_frames,
+                total_frames,
+                ..
+            } => {
+                assert_eq!(speech_frames, 5);
+                assert_eq!(total_frames, 9);
+                assert_eq!(samples.len(), 4 * SILERO_FRAME_SAMPLES + 300);
+            }
+            other => panic!("expected Speech, got {other:?}"),
+        }
+    }
 }
