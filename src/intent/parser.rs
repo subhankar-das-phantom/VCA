@@ -239,6 +239,8 @@ fn parse_single_clause(
         norm.as_str(),
         "type the prompt"
             | "type this prompt"
+            | "type a prompt"
+            | "type prompt"
             | "start dictation"
             | "begin dictation"
             | "dictate"
@@ -353,9 +355,23 @@ fn parse_single_clause(
         }
     }
 
-    // Direct literal type command ("type hello world", "insert ...").
-    if let Some(literal) = strip_any_prefix(clean_raw.trim(), &["type ", "insert "]) {
-        let text = literal.trim().to_string();
+    // Direct literal type command ("type hello world", "type prompt ...", "insert ...").
+    if let Some(literal) = strip_any_prefix(
+        clean_raw.trim(),
+        &[
+            "type the prompt ",
+            "type this prompt ",
+            "type a prompt ",
+            "type prompt ",
+            "type ",
+            "insert ",
+        ],
+    ) {
+        let text = literal
+            .trim()
+            .trim_start_matches([':', '-'])
+            .trim()
+            .to_string();
         if !text.is_empty() {
             return Some(vec![ActionKind::TypeText {
                 text,
@@ -1675,6 +1691,39 @@ mod tests {
                 actions: vec![ActionKind::NavigateBrowser {
                     url: "https://gemini.google.com/app".to_string(),
                     browser_id: "edge".to_string(),
+                }],
+                supersedes_active: false,
+            }
+        );
+    }
+
+    #[test]
+    fn type_a_prompt_enters_dictation_and_type_prompt_text_strips_leadin() {
+        let reg = test_registry();
+        let ctx = TaskContext::default();
+
+        assert_eq!(
+            DeterministicParser::parse("Type a prompt", false, &ctx, &reg, "chrome"),
+            ParsedIntent::Actions {
+                actions: vec![ActionKind::EnterDictation {
+                    target_app_id: None,
+                }],
+                supersedes_active: false,
+            }
+        );
+
+        assert_eq!(
+            DeterministicParser::parse(
+                "type prompt create a new file named test",
+                false,
+                &ctx,
+                &reg,
+                "chrome",
+            ),
+            ParsedIntent::Actions {
+                actions: vec![ActionKind::TypeText {
+                    text: "create a new file named test".to_string(),
+                    expected_app_id: None,
                 }],
                 supersedes_active: false,
             }
