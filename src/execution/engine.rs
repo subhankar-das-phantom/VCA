@@ -26,11 +26,21 @@ use std::time::Instant;
 pub struct PinnedWindowTarget {
     pub app_id: Option<String>,
     pub window: WindowInfo,
+    pub strict_hwnd: bool,
 }
 
 impl PinnedWindowTarget {
     pub fn new(app_id: Option<String>, window: WindowInfo) -> Self {
-        Self { app_id, window }
+        Self {
+            app_id,
+            window,
+            strict_hwnd: false,
+        }
+    }
+
+    pub fn with_strict_hwnd(mut self, strict_hwnd: bool) -> Self {
+        self.strict_hwnd = strict_hwnd;
+        self
     }
 
     pub fn matches_expected_app(&self, expected_app_id: Option<&str>) -> bool {
@@ -468,7 +478,7 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
             } => {
                 let expected = self.resolve_expected_query_with_pinned(
                     expected_app_id.as_deref(),
-                    pinned_target.as_deref().and_then(|s| s.as_ref()),
+                    pinned_target.and_then(|s| s.as_mut()),
                     registry,
                 )?;
                 let control_label = self.focus_editable_control_with_uia(
@@ -763,10 +773,10 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                     ));
                 }
 
-                let pinned_ref = pinned_target.as_deref().and_then(|s| s.as_ref());
+                let mut pinned_ref = pinned_target.and_then(|s| s.as_mut());
                 let expected = self.resolve_expected_query_with_pinned(
                     expected_app_id.as_deref(),
-                    pinned_ref,
+                    pinned_ref.as_deref_mut(),
                     registry,
                 )?;
                 self.verify_editable_target_with_uia(
@@ -809,10 +819,9 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                     ));
                 }
 
-                let pinned_ref = pinned_target.as_deref().and_then(|s| s.as_ref());
                 let expected = self.resolve_expected_query_with_pinned(
                     expected_app_id.as_deref(),
-                    pinned_ref,
+                    pinned_target.and_then(|s| s.as_mut()),
                     registry,
                 )?;
                 self.platform.press_key(chord, expected.as_ref())?;
@@ -842,10 +851,10 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                     ));
                 }
 
-                let pinned_ref = pinned_target.as_deref().and_then(|s| s.as_ref());
+                let mut pinned_ref = pinned_target.and_then(|s| s.as_mut());
                 let expected = self.resolve_expected_query_with_pinned(
                     expected_app_id.as_deref(),
-                    pinned_ref,
+                    pinned_ref.as_deref_mut(),
                     registry,
                 )?;
                 self.verify_editable_target_with_uia(
@@ -1017,10 +1026,10 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
     fn resolve_expected_query_with_pinned(
         &self,
         expected_app_id: Option<&str>,
-        pinned: Option<&PinnedWindowTarget>,
+        mut pinned: Option<&mut PinnedWindowTarget>,
         registry: &ApplicationRegistry,
     ) -> Result<Option<WindowQuery>, ExecutionError> {
-        self.reverify_pinned_foreground(pinned, expected_app_id)?;
+        self.reverify_pinned_foreground(pinned.as_deref_mut(), expected_app_id)?;
         let mut expected = self.resolve_expected_query(expected_app_id, registry);
         if let (Some(query), Some(pin)) = (expected.as_mut(), pinned)
             && pin.matches_expected_app(expected_app_id)
@@ -1032,7 +1041,7 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
 
     fn reverify_pinned_foreground(
         &self,
-        pinned: Option<&PinnedWindowTarget>,
+        pinned: Option<&mut PinnedWindowTarget>,
         expected_app_id: Option<&str>,
     ) -> Result<(), ExecutionError> {
         let Some(pin) = pinned else {
@@ -1048,7 +1057,7 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
         let still_open = windows.iter().any(|w| {
             w.is_visible
                 && !w.is_minimized
-                && w.hwnd == pin.window.hwnd
+                && (w.hwnd == pin.window.hwnd || !pin.strict_hwnd)
                 && w.pid == pin.window.pid
                 && w.process_name
                     .eq_ignore_ascii_case(&pin.window.process_name)
@@ -1070,8 +1079,32 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                 actual: "<no foreground window>".to_string(),
             }
         })?;
-        if fg.hwnd != pin.window.hwnd
-            || fg.pid != pin.window.pid
+        if fg.hwnd != pin.window.hwnd {
+            let allow_same_pid_handoff = !pin.strict_hwnd
+                && fg.pid == pin.window.pid
+                && fg
+                    .process_name
+                    .eq_ignore_ascii_case(&pin.window.process_name)
+                && fg.is_visible
+                && !fg.is_minimized
+                && !fg.is_elevated;
+            if allow_same_pid_handoff {
+                pin.window = fg;
+                return Ok(());
+            }
+            return Err(AutomationError::WrongForegroundWindow {
+                expected: format!(
+                    "{} (hwnd {}, pid {})",
+                    pin.window.title, pin.window.hwnd, pin.window.pid
+                ),
+                actual: format!(
+                    "{} ({}, hwnd {}, pid {})",
+                    fg.process_name, fg.title, fg.hwnd, fg.pid
+                ),
+            }
+            .into());
+        }
+        if fg.pid != pin.window.pid
             || !fg
                 .process_name
                 .eq_ignore_ascii_case(&pin.window.process_name)

@@ -662,6 +662,7 @@ impl<P: PlatformAutomation> VcaSession<P> {
             .last_failed_pinned_target()
             .cloned()
             .filter(|pin| pin.matches_expected_app(expected_app_id.as_deref()))
+            .map(|pin| pin.with_strict_hwnd(true))
             .or_else(|| {
                 let fg = self.engine.platform().foreground_window().ok().flatten()?;
                 if let Some(ref app_id) = expected_app_id {
@@ -670,7 +671,7 @@ impl<P: PlatformAutomation> VcaSession<P> {
                         return None;
                     }
                 }
-                Some(PinnedWindowTarget::new(expected_app_id.clone(), fg))
+                Some(PinnedWindowTarget::new(expected_app_id.clone(), fg).with_strict_hwnd(true))
             });
 
         self.pending_target_clarification = Some(PendingTargetClarification {
