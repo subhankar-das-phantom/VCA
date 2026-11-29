@@ -6,7 +6,7 @@ use std::sync::Arc;
 use vca::automation::application::ApplicationRegistry;
 use vca::automation::platform::PlatformAutomation;
 use vca::config::{load_applications_config, load_vca_config};
-use vca::diagnostics::{compute_stats_ms, init_tracing, sample_process_memory};
+use vca::diagnostics::{compute_stats_ms, init_tracing, sample_process_cpu, sample_process_memory};
 use vca::execution::action::{ActionKind, TaskId};
 use vca::planner::VcaSession;
 
@@ -397,7 +397,10 @@ async fn main() -> Result<()> {
             {
                 use vca::audio::capture::CpalAudioCapture;
                 use vca::automation::windows::hotkey::{HotkeySignal, WindowsHotkeyListener};
-                use vca::planner::{VoiceCycleResult, VoicePipelineCoordinator};
+                use vca::planner::{
+                    PreparedSpeechRelease, VoiceCycleResult, VoicePipelineCoordinator,
+                };
+                use vca::speech::{SpeechError, SpeechJobOutcome};
 
                 let worker = vca::speech::SpeechPipelineWorker::spawn_default(
                     config.audio.clone(),
@@ -426,50 +429,84 @@ async fn main() -> Result<()> {
                     config.hotkeys.finish_dictation
                 );
 
+                type SttJoinHandle = tokio::task::JoinHandle<Result<SpeechJobOutcome, SpeechError>>;
+                let mut pending_stt: Option<(PreparedSpeechRelease, SttJoinHandle)> = None;
+
                 loop {
                     tokio::select! {
                         _ = tokio::signal::ctrl_c() => {
+                            if let Some((_, handle)) = pending_stt.take() {
+                                handle.abort();
+                            }
+                            let _ = coord.on_cancel("ctrl-c shutdown");
                             println!("Shutting down VCA...");
                             break;
+                        }
+                        join_res = async {
+                            match pending_stt.as_mut() {
+                                Some((_, handle)) => handle.await,
+                                None => std::future::pending().await,
+                            }
+                        }, if pending_stt.is_some() => {
+                            let transcription_done_at = std::time::Instant::now();
+                            if let Some((release, _)) = pending_stt.take() {
+                                let job_res = match join_res {
+                                    Ok(res) => res,
+                                    Err(err) => Err(SpeechError::InferenceFailure(format!(
+                                        "speech worker task failed: {err}"
+                                    ))),
+                                };
+                                let res = coord
+                                    .finish_ptt_release(release, job_res, transcription_done_at)
+                                    .await;
+                                listener.set_dictation_active(
+                                    coord.session.state_machine.is_dictating(),
+                                );
+                                print_voice_cycle_result(res);
+                            }
                         }
                         Some(sig) = rx.recv() => {
                             match sig {
                                 HotkeySignal::PushToTalkPressed => {
+                                    if let Some((_, old_handle)) = pending_stt.take() {
+                                        old_handle.abort();
+                                    }
                                     if let VoiceCycleResult::RecoveredError { message } = coord.on_ptt_pressed() {
                                         eprintln!("[AUDIO ERROR] {message}");
                                     }
                                 }
                                 HotkeySignal::PushToTalkReleased => {
-                                    let res = coord.on_ptt_released().await;
-                                    listener.set_dictation_active(coord.session.state_machine.is_dictating());
-                                    match res {
-                                        VoiceCycleResult::Executed { transcript, inference_ms, release_to_transcript_ms, report, .. } => {
-                                            println!("[TRANSCRIPT] \"{transcript}\" (stt={inference_ms:.1} ms, release_to_transcript={release_to_transcript_ms:.1} ms)");
-                                            print_report(Ok(report));
+                                    match coord.begin_ptt_release() {
+                                        Ok(mut prepared) => {
+                                            let (samples, format) = prepared.take_audio();
+                                            let token = prepared.clone_token();
+                                            let worker = Arc::clone(&coord.worker);
+                                            let handle = tokio::spawn(async move {
+                                                worker.process_audio(samples, format, token).await
+                                            });
+                                            pending_stt = Some((prepared, handle));
                                         }
-                                        VoiceCycleResult::UnresolvedTranscript { transcript, reason, .. } => {
-                                            println!("[TRANSCRIPT] \"{transcript}\" -> {reason}");
+                                        Err(res) => {
+                                            listener.set_dictation_active(
+                                                coord.session.state_machine.is_dictating(),
+                                            );
+                                            print_voice_cycle_result(res);
                                         }
-                                        VoiceCycleResult::NoSpeech { reason } => {
-                                            println!("[NO SPEECH] {reason}");
-                                        }
-                                        VoiceCycleResult::Cancelled { reason } => {
-                                            println!("[CANCELLED] {reason}");
-                                        }
-                                        VoiceCycleResult::RecoveredError { message } => {
-                                            eprintln!("[ERROR] {message}");
-                                        }
-                                        VoiceCycleResult::CaptureStarted { .. } => {}
                                     }
                                 }
                                 HotkeySignal::CancelPressed => {
+                                    if let Some((_, handle)) = pending_stt.take() {
+                                        handle.abort();
+                                    }
                                     let _ = coord.on_cancel("global cancel hotkey");
                                     listener.set_dictation_active(false);
                                     println!("[CANCELLED] active operation aborted");
                                 }
                                 HotkeySignal::FinishDictationPressed => {
                                     coord.on_finish_dictation_hotkey();
-                                    listener.set_dictation_active(false);
+                                    listener.set_dictation_active(
+                                        coord.session.state_machine.is_dictating(),
+                                    );
                                     println!("[DICTATION] exited cleanly (not submitted)");
                                 }
                             }
@@ -753,6 +790,7 @@ async fn run_speech_benchmark(
     }
 
     let mem_before = sample_process_memory();
+    let cpu_before = sample_process_cpu();
     let t_vad_load = std::time::Instant::now();
     let mut vad = SileroVadBackend::load_with_threads(
         &status.paths.vad_path,
@@ -844,6 +882,10 @@ async fn run_speech_benchmark(
     }
 
     let mem_after = sample_process_memory();
+    let cpu_after = sample_process_cpu();
+    let kernel_ms = (cpu_after.kernel_ms - cpu_before.kernel_ms).max(0.0);
+    let user_ms = (cpu_after.user_ms - cpu_before.user_ms).max(0.0);
+    let total_cpu_ms = (cpu_after.total_cpu_ms - cpu_before.total_cpu_ms).max(0.0);
     println!(
         "Process Memory: before(ws={:.2} MB, priv={:.2} MB) -> loaded(ws={:.2} MB, priv={:.2} MB)",
         mem_before.working_set_mb,
@@ -851,5 +893,42 @@ async fn run_speech_benchmark(
         mem_after.working_set_mb,
         mem_after.private_bytes_mb
     );
+    println!(
+        "Process CPU delta: kernel={kernel_ms:.2} ms, user={user_ms:.2} ms, total={total_cpu_ms:.2} ms"
+    );
     Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn print_voice_cycle_result(res: vca::planner::VoiceCycleResult) {
+    use vca::planner::VoiceCycleResult;
+    match res {
+        VoiceCycleResult::Executed {
+            transcript,
+            inference_ms,
+            release_to_transcript_ms,
+            report,
+            ..
+        } => {
+            println!(
+                "[TRANSCRIPT] \"{transcript}\" (stt={inference_ms:.1} ms, release_to_transcript={release_to_transcript_ms:.1} ms)"
+            );
+            print_report(Ok(report));
+        }
+        VoiceCycleResult::UnresolvedTranscript {
+            transcript, reason, ..
+        } => {
+            println!("[TRANSCRIPT] \"{transcript}\" -> {reason}");
+        }
+        VoiceCycleResult::NoSpeech { reason } => {
+            println!("[NO SPEECH] {reason}");
+        }
+        VoiceCycleResult::Cancelled { reason } => {
+            println!("[CANCELLED] {reason}");
+        }
+        VoiceCycleResult::RecoveredError { message } => {
+            eprintln!("[ERROR] {message}");
+        }
+        VoiceCycleResult::CaptureStarted { .. } => {}
+    }
 }
