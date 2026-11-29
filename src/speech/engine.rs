@@ -1,8 +1,10 @@
 use crate::config::SpeechConfig;
 use crate::speech::SpeechError;
-use crate::speech::model_manager::resolve_ort_dll_path;
+use crate::speech::model_manager::{
+    resolve_ort_dll_path, validate_onnx_file, validate_tokenizer_json,
+};
 use crate::speech::vad::TARGET_SAMPLE_RATE_HZ;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Instant;
 use transcribe_rs::onnx::Quantization;
@@ -77,28 +79,33 @@ impl MoonshineOnnxEngine {
         let decoder_expected = expected_onnx_name("decoder_model_merged", &quant);
         let tokenizer_path = model_dir.join("tokenizer.json");
 
-        if !model_dir.join(&encoder_expected).is_file()
-            && !model_dir.join("encoder_model.onnx").is_file()
-        {
-            return Err(SpeechError::ModelsMissing(format!(
-                "missing Moonshine encoder ({encoder_expected}) in {}",
-                model_dir.display()
-            )));
-        }
-        if !model_dir.join(&decoder_expected).is_file()
-            && !model_dir.join("decoder_model_merged.onnx").is_file()
-        {
-            return Err(SpeechError::ModelsMissing(format!(
-                "missing Moonshine decoder ({decoder_expected}) in {}",
-                model_dir.display()
-            )));
-        }
+        let encoder_path =
+            resolve_onnx_candidate(model_dir, &encoder_expected, "encoder_model.onnx").ok_or_else(
+                || {
+                    SpeechError::ModelsMissing(format!(
+                        "missing Moonshine encoder ({encoder_expected}) in {}",
+                        model_dir.display()
+                    ))
+                },
+            )?;
+        let decoder_path =
+            resolve_onnx_candidate(model_dir, &decoder_expected, "decoder_model_merged.onnx")
+                .ok_or_else(|| {
+                    SpeechError::ModelsMissing(format!(
+                        "missing Moonshine decoder ({decoder_expected}) in {}",
+                        model_dir.display()
+                    ))
+                })?;
         if !tokenizer_path.is_file() {
             return Err(SpeechError::ModelsMissing(format!(
                 "missing tokenizer.json in {}",
                 model_dir.display()
             )));
         }
+
+        validate_onnx_file(&encoder_path, "Moonshine encoder")?;
+        validate_onnx_file(&decoder_path, "Moonshine decoder")?;
+        validate_tokenizer_json(&tokenizer_path)?;
 
         let ort_dll = resolve_ort_dll_path(&cfg.models_dir).ok_or_else(|| {
             SpeechError::ModelsMissing(format!(
@@ -213,5 +220,76 @@ fn expected_onnx_name(stem: &str, q: &Quantization) -> String {
         Quantization::FP16 => format!("{stem}.fp16.onnx"),
         Quantization::Int4 => format!("{stem}.int4.onnx"),
         Quantization::FP32 => format!("{stem}.onnx"),
+    }
+}
+
+fn resolve_onnx_candidate(model_dir: &Path, primary: &str, fallback: &str) -> Option<PathBuf> {
+    let first = model_dir.join(primary);
+    if first.is_file() {
+        return Some(first);
+    }
+    let second = model_dir.join(fallback);
+    if second.is_file() {
+        return Some(second);
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_valid_moonshine_dir(dir: &Path) {
+        std::fs::write(
+            dir.join("encoder_model.int8.onnx"),
+            [0x08, 0x07, 0x12, 0x02, 0x08, 0x01],
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("decoder_model_merged.int8.onnx"),
+            [0x08, 0x09, 0x12, 0x02, 0x08, 0x01],
+        )
+        .unwrap();
+        std::fs::write(dir.join("tokenizer.json"), br#"{"version":"1.0"}"#).unwrap();
+    }
+
+    #[test]
+    fn load_rejects_corrupt_tokenizer_and_empty_or_corrupt_onnx() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = SpeechConfig {
+            models_dir: tmp.path().to_path_buf(),
+            ..Default::default()
+        };
+
+        // 1. Corrupt tokenizer.json
+        write_valid_moonshine_dir(tmp.path());
+        std::fs::write(tmp.path().join("tokenizer.json"), b"{corrupt json").unwrap();
+        let err_tok = MoonshineOnnxEngine::load(tmp.path(), &cfg);
+        assert!(
+            matches!(err_tok, Err(SpeechError::ModelInit(ref msg)) if msg.contains("corrupt tokenizer.json")),
+            "expected ModelInit for corrupt tokenizer.json"
+        );
+
+        // 2. Empty encoder .onnx
+        write_valid_moonshine_dir(tmp.path());
+        std::fs::write(tmp.path().join("encoder_model.int8.onnx"), []).unwrap();
+        let err_empty = MoonshineOnnxEngine::load(tmp.path(), &cfg);
+        assert!(
+            matches!(err_empty, Err(SpeechError::ModelInit(ref msg)) if msg.contains("empty")),
+            "expected ModelInit for empty encoder .onnx"
+        );
+
+        // 3. Corrupt decoder .onnx
+        write_valid_moonshine_dir(tmp.path());
+        std::fs::write(
+            tmp.path().join("decoder_model_merged.int8.onnx"),
+            b"not an onnx protobuf",
+        )
+        .unwrap();
+        let err_corrupt = MoonshineOnnxEngine::load(tmp.path(), &cfg);
+        assert!(
+            matches!(err_corrupt, Err(SpeechError::ModelInit(ref msg)) if msg.contains("corrupt")),
+            "expected ModelInit for corrupt decoder .onnx"
+        );
     }
 }
