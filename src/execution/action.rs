@@ -180,6 +180,31 @@ pub enum ActionKind {
         url: String,
         browser_id: String,
     },
+    BrowserNewTab {
+        browser_id: String,
+        url: Option<String>,
+    },
+    BrowserSwitchTab {
+        browser_id: String,
+        query: String,
+    },
+    BrowserCloseTab {
+        browser_id: String,
+        target: Option<String>,
+    },
+    BrowserNavigateBack {
+        browser_id: String,
+    },
+    BrowserNavigateForward {
+        browser_id: String,
+    },
+    BrowserReload {
+        browser_id: String,
+    },
+    BrowserFocusElement {
+        hint: String,
+        browser_id: Option<String>,
+    },
     ClickElement {
         target: String,
     },

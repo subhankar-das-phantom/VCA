@@ -1,4 +1,5 @@
 use crate::automation::platform::AutomationError;
+use crate::browser::BrowserError;
 use crate::diagnostics::ActionLatencyBreakdown;
 use crate::execution::action::{ActionRecord, ExecutionLifecycle, TaskId, VerificationStatus};
 use thiserror::Error;
@@ -20,6 +21,9 @@ pub enum ExecutionError {
 
     #[error(transparent)]
     Automation(#[from] AutomationError),
+
+    #[error(transparent)]
+    Browser(#[from] BrowserError),
 }
 
 /// Result summary for one executed action.

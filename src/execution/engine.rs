@@ -5,6 +5,7 @@ use crate::automation::controls::{
 use crate::automation::ide::{IdeKind, IdePromptResolution, IdePromptRole, IdeTargetResolver};
 use crate::automation::platform::{AutomationError, PlatformAutomation, WindowInfo, WindowQuery};
 use crate::automation::readiness::WindowReadinessTracker;
+use crate::browser::{BrowserController, BrowserError, BrowserKind, validate_navigation_url};
 use crate::config::{GeneralConfig, SafetyConfig};
 use crate::conversation::AiDestination;
 use crate::execution::action::{
@@ -47,6 +48,7 @@ pub struct ExecutionEngine<P: PlatformAutomation> {
     platform: Arc<P>,
     general: GeneralConfig,
     safety: SafetyConfig,
+    browser: Option<Arc<BrowserController>>,
     next_action_id: AtomicU64,
 }
 
@@ -56,12 +58,32 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
             platform,
             general,
             safety,
+            browser: None,
+            next_action_id: AtomicU64::new(1),
+        }
+    }
+
+    pub fn with_browser_controller(
+        platform: Arc<P>,
+        general: GeneralConfig,
+        safety: SafetyConfig,
+        browser: Arc<BrowserController>,
+    ) -> Self {
+        Self {
+            platform,
+            general,
+            safety,
+            browser: Some(browser),
             next_action_id: AtomicU64::new(1),
         }
     }
 
     pub fn platform(&self) -> &P {
         &self.platform
+    }
+
+    pub fn browser(&self) -> Option<&Arc<BrowserController>> {
+        self.browser.as_ref()
     }
 
     /// Executes a planned sequence of actions for one task.
@@ -289,7 +311,7 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                 let app = registry
                     .resolve_app(browser_id)
                     .ok_or_else(|| AutomationError::ApplicationNotFound(browser_id.clone()))?;
-                if app.executable.is_none() {
+                if app.executable.is_none() && self.browser.is_none() {
                     return Err(AutomationError::ApplicationNotFound(format!(
                         "{} (browser executable not found)",
                         app.display_name
@@ -298,6 +320,12 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                 }
                 Ok(())
             }
+            ActionKind::BrowserSwitchTab { query, .. } if query.trim().is_empty() => Err(
+                ExecutionError::Validation("cannot switch tab with empty query".to_string()),
+            ),
+            ActionKind::BrowserFocusElement { hint, .. } if hint.trim().is_empty() => Err(
+                ExecutionError::Validation("cannot focus element with empty hint".to_string()),
+            ),
             ActionKind::OpenFolder { target } => {
                 let path = resolve_folder_path(target, registry, &self.safety)?;
                 if !path.is_dir() {
@@ -333,6 +361,41 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
     ) -> Result<(String, VerificationStatus), ExecutionError> {
         match &record.kind {
             ActionKind::OpenApplication { app_id, args } => {
+                if let Some(ref bc) = self.browser
+                    && args.is_empty()
+                    && let Some(kind) = BrowserKind::from_app_id(app_id)
+                {
+                    match bc.ensure_connected(kind, registry, token).await {
+                        Ok(tab) => {
+                            let now = Instant::now();
+                            record.timestamps.native_api_returned_at = Some(now);
+                            record.timestamps.app_ready_at = Some(now);
+                            if let Some(slot) = pinned_target.as_deref_mut() {
+                                *slot = None;
+                            }
+                            let pid = bc.session_snapshot().await.and_then(|s| s.pid);
+                            let pid_note = pid.map(|p| format!(" (pid {p})")).unwrap_or_default();
+                            return Ok((
+                                format!("Connected managed {} CDP{pid_note}", kind.display_name()),
+                                VerificationStatus::Verified {
+                                    detail: format!(
+                                        "CDP attached to tab '{}' ({})",
+                                        tab.title, tab.url
+                                    ),
+                                },
+                            ));
+                        }
+                        Err(err) if is_cdp_fallback_eligible(&err) => {
+                            tracing::warn!(
+                                app_id = %app_id,
+                                error = %err,
+                                "managed CDP startup unavailable; falling back to native launch"
+                            );
+                        }
+                        Err(err) => return Err(map_browser_err(err)),
+                    }
+                }
+
                 let app = registry
                     .resolve_app(app_id)
                     .ok_or_else(|| AutomationError::ApplicationNotFound(app_id.clone()))?;
@@ -468,6 +531,25 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
             }
 
             ActionKind::SearchWeb { query, browser_id } => {
+                if let Some(ref bc) = self.browser
+                    && let Some(kind) = BrowserKind::from_app_id(browser_id)
+                {
+                    match bc.search(kind, query, registry, token).await {
+                        Ok(res) => {
+                            let now = Instant::now();
+                            record.timestamps.native_api_returned_at = Some(now);
+                            record.timestamps.app_ready_at = Some(now);
+                            return Ok((
+                                format!("Searched '{query}' in {} via CDP", kind.display_name()),
+                                VerificationStatus::Verified { detail: res.detail },
+                            ));
+                        }
+                        Err(err) if is_cdp_fallback_eligible(&err) => {
+                            tracing::warn!(error = %err, "CDP search fallback to native URL launch");
+                        }
+                        Err(err) => return Err(map_browser_err(err)),
+                    }
+                }
                 let url = AiDestination::SearchEngine.url_for_query(Some(query));
                 let app_name = self.launch_browser_url(browser_id, &url, registry)?;
                 record.timestamps.native_api_returned_at = Some(Instant::now());
@@ -480,13 +562,136 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
             }
 
             ActionKind::NavigateBrowser { url, browser_id } => {
-                let app_name = self.launch_browser_url(browser_id, url, registry)?;
+                let validated_url = validate_navigation_url(url).map_err(map_browser_err)?;
+                if let Some(ref bc) = self.browser
+                    && let Some(kind) = BrowserKind::from_app_id(browser_id)
+                {
+                    match bc.navigate_url(kind, &validated_url, registry, token).await {
+                        Ok(res) => {
+                            let now = Instant::now();
+                            record.timestamps.native_api_returned_at = Some(now);
+                            record.timestamps.app_ready_at = Some(now);
+                            return Ok((
+                                format!(
+                                    "Navigated {} to {validated_url} via CDP",
+                                    kind.display_name()
+                                ),
+                                VerificationStatus::Verified { detail: res.detail },
+                            ));
+                        }
+                        Err(err) if is_cdp_fallback_eligible(&err) => {
+                            tracing::warn!(error = %err, "CDP navigation fallback to native URL launch");
+                        }
+                        Err(err) => return Err(map_browser_err(err)),
+                    }
+                }
+                let app_name = self.launch_browser_url(browser_id, &validated_url, registry)?;
                 record.timestamps.native_api_returned_at = Some(Instant::now());
                 Ok((
-                    format!("Opened {url} in {app_name}"),
+                    format!("Opened {validated_url} in {app_name}"),
                     VerificationStatus::DispatchedOnly {
-                        detail: format!("navigated {app_name} to {url}"),
+                        detail: format!("navigated {app_name} to {validated_url}"),
                     },
+                ))
+            }
+
+            ActionKind::BrowserNewTab { browser_id, url } => {
+                let bc = self.require_browser_controller()?;
+                let kind = BrowserKind::from_app_id(browser_id)
+                    .ok_or_else(|| AutomationError::ApplicationNotFound(browser_id.clone()))?;
+                let res = bc
+                    .new_tab(kind, url.as_deref(), registry, token)
+                    .await
+                    .map_err(map_browser_err)?;
+                record.timestamps.native_api_returned_at = Some(Instant::now());
+                Ok((
+                    res.detail.clone(),
+                    VerificationStatus::Verified { detail: res.detail },
+                ))
+            }
+
+            ActionKind::BrowserSwitchTab { browser_id, query } => {
+                let bc = self.require_browser_controller()?;
+                let kind = BrowserKind::from_app_id(browser_id)
+                    .ok_or_else(|| AutomationError::ApplicationNotFound(browser_id.clone()))?;
+                let res = bc
+                    .switch_tab(kind, query, registry, token)
+                    .await
+                    .map_err(map_browser_err)?;
+                record.timestamps.native_api_returned_at = Some(Instant::now());
+                Ok((
+                    res.detail.clone(),
+                    VerificationStatus::Verified { detail: res.detail },
+                ))
+            }
+
+            ActionKind::BrowserCloseTab { target, .. } => {
+                let bc = self.require_browser_controller()?;
+                let res = bc
+                    .close_tab(target.as_deref(), token)
+                    .await
+                    .map_err(map_browser_err)?;
+                record.timestamps.native_api_returned_at = Some(Instant::now());
+                Ok((
+                    res.detail.clone(),
+                    VerificationStatus::Verified { detail: res.detail },
+                ))
+            }
+
+            ActionKind::BrowserNavigateBack { browser_id } => {
+                let bc = self.require_browser_controller()?;
+                let kind = BrowserKind::from_app_id(browser_id);
+                let res = bc
+                    .go_back(kind, registry, token)
+                    .await
+                    .map_err(map_browser_err)?;
+                record.timestamps.native_api_returned_at = Some(Instant::now());
+                Ok((
+                    res.detail.clone(),
+                    VerificationStatus::Verified { detail: res.detail },
+                ))
+            }
+
+            ActionKind::BrowserNavigateForward { browser_id } => {
+                let bc = self.require_browser_controller()?;
+                let kind = BrowserKind::from_app_id(browser_id);
+                let res = bc
+                    .go_forward(kind, registry, token)
+                    .await
+                    .map_err(map_browser_err)?;
+                record.timestamps.native_api_returned_at = Some(Instant::now());
+                Ok((
+                    res.detail.clone(),
+                    VerificationStatus::Verified { detail: res.detail },
+                ))
+            }
+
+            ActionKind::BrowserReload { browser_id } => {
+                let bc = self.require_browser_controller()?;
+                let kind = BrowserKind::from_app_id(browser_id);
+                let res = bc
+                    .reload(kind, registry, token)
+                    .await
+                    .map_err(map_browser_err)?;
+                record.timestamps.native_api_returned_at = Some(Instant::now());
+                Ok((
+                    res.detail.clone(),
+                    VerificationStatus::Verified { detail: res.detail },
+                ))
+            }
+
+            ActionKind::BrowserFocusElement { hint, browser_id } => {
+                let bc = self.require_browser_controller()?;
+                self.verify_browser_foreground_guard(bc, browser_id.as_deref(), registry)
+                    .await?;
+                let res = bc
+                    .focus_element(hint, token)
+                    .await
+                    .map_err(map_browser_err)?;
+                record.timestamps.native_api_returned_at = Some(Instant::now());
+                Ok((
+                    res.detail.clone(),
+                    VerificationStatus::Verified { detail: res.detail },
                 ))
             }
 
@@ -539,6 +744,25 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                 text,
                 expected_app_id,
             } => {
+                if let Some(ref bc) = self.browser
+                    && bc.is_active_session_for(expected_app_id.as_deref()).await
+                {
+                    self.verify_browser_foreground_guard(bc, expected_app_id.as_deref(), registry)
+                        .await?;
+                    let res = bc
+                        .type_text(None, text, token)
+                        .await
+                        .map_err(map_browser_err)?;
+                    record.timestamps.native_api_returned_at = Some(Instant::now());
+                    return Ok((
+                        format!(
+                            "Typed {} characters in browser (not submitted)",
+                            text.chars().count()
+                        ),
+                        VerificationStatus::Verified { detail: res.detail },
+                    ));
+                }
+
                 let pinned_ref = pinned_target.as_deref().and_then(|s| s.as_ref());
                 let expected = self.resolve_expected_query_with_pinned(
                     expected_app_id.as_deref(),
@@ -567,6 +791,24 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                 chord,
                 expected_app_id,
             } => {
+                if let Some(ref bc) = self.browser
+                    && chord.modifiers.is_empty()
+                    && bc.is_active_session_for(expected_app_id.as_deref()).await
+                {
+                    self.verify_browser_foreground_guard(bc, expected_app_id.as_deref(), registry)
+                        .await?;
+                    let key_name = format!("{:?}", chord.key);
+                    let res = bc
+                        .press_key(&key_name, token)
+                        .await
+                        .map_err(map_browser_err)?;
+                    record.timestamps.native_api_returned_at = Some(Instant::now());
+                    return Ok((
+                        format!("Pressed shortcut {chord} in browser"),
+                        VerificationStatus::Verified { detail: res.detail },
+                    ));
+                }
+
                 let pinned_ref = pinned_target.as_deref().and_then(|s| s.as_ref());
                 let expected = self.resolve_expected_query_with_pinned(
                     expected_app_id.as_deref(),
@@ -584,6 +826,22 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
             }
 
             ActionKind::SubmitPrompt { expected_app_id } => {
+                if let Some(ref bc) = self.browser
+                    && bc.is_active_session_for(expected_app_id.as_deref()).await
+                {
+                    self.verify_browser_foreground_guard(bc, expected_app_id.as_deref(), registry)
+                        .await?;
+                    let res = bc
+                        .press_key("Enter", token)
+                        .await
+                        .map_err(map_browser_err)?;
+                    record.timestamps.native_api_returned_at = Some(Instant::now());
+                    return Ok((
+                        "Submitted browser prompt via Enter".to_string(),
+                        VerificationStatus::Verified { detail: res.detail },
+                    ));
+                }
+
                 let pinned_ref = pinned_target.as_deref().and_then(|s| s.as_ref());
                 let expected = self.resolve_expected_query_with_pinned(
                     expected_app_id.as_deref(),
@@ -613,12 +871,19 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
             }
 
             ActionKind::EnterDictation { target_app_id } => {
-                let expected = self.resolve_expected_query(target_app_id.as_deref(), registry);
-                if self.general.verify_foreground_before_typing && expected.is_some() {
-                    let _ = EditableControlValidator::verify_foreground_window(
-                        self.platform.as_ref(),
-                        expected.as_ref(),
-                    )?;
+                if let Some(ref bc) = self.browser
+                    && bc.is_active_session_for(target_app_id.as_deref()).await
+                {
+                    self.verify_browser_foreground_guard(bc, target_app_id.as_deref(), registry)
+                        .await?;
+                } else {
+                    let expected = self.resolve_expected_query(target_app_id.as_deref(), registry);
+                    if self.general.verify_foreground_before_typing && expected.is_some() {
+                        let _ = EditableControlValidator::verify_foreground_window(
+                            self.platform.as_ref(),
+                            expected.as_ref(),
+                        )?;
+                    }
                 }
                 record.timestamps.native_api_returned_at = Some(Instant::now());
                 Ok((
@@ -650,14 +915,63 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                 ))
             }
 
-            ActionKind::ClickElement { .. }
-            | ActionKind::Scroll { .. }
-            | ActionKind::WaitForElement { .. }
-            | ActionKind::ReadPage { .. } => Err(AutomationError::NativeFailure {
-                op: "ActionDispatch",
-                detail: "UIA/CDP element operations are scheduled for Phases 4–5".to_string(),
+            ActionKind::ClickElement { target } => {
+                let bc = self.require_browser_controller()?;
+                self.verify_browser_foreground_guard(bc, None, registry)
+                    .await?;
+                let res = bc
+                    .click_element(target, token)
+                    .await
+                    .map_err(map_browser_err)?;
+                record.timestamps.native_api_returned_at = Some(Instant::now());
+                Ok((
+                    res.detail.clone(),
+                    VerificationStatus::Verified { detail: res.detail },
+                ))
             }
-            .into()),
+
+            ActionKind::Scroll { direction, amount } => {
+                let bc = self.require_browser_controller()?;
+                let res = bc
+                    .scroll(*direction, *amount, token)
+                    .await
+                    .map_err(map_browser_err)?;
+                record.timestamps.native_api_returned_at = Some(Instant::now());
+                Ok((
+                    res.detail.clone(),
+                    VerificationStatus::Verified { detail: res.detail },
+                ))
+            }
+
+            ActionKind::WaitForElement {
+                selector,
+                timeout_ms,
+            } => {
+                let bc = self.require_browser_controller()?;
+                let res = bc
+                    .wait_for_element(selector, *timeout_ms, token)
+                    .await
+                    .map_err(map_browser_err)?;
+                record.timestamps.native_api_returned_at = Some(Instant::now());
+                Ok((
+                    res.detail.clone(),
+                    VerificationStatus::Verified { detail: res.detail },
+                ))
+            }
+
+            ActionKind::ReadPage { max_chars } => {
+                let bc = self.require_browser_controller()?;
+                let (res, _quarantined) = bc
+                    .read_page(*max_chars, token)
+                    .await
+                    .map_err(map_browser_err)?;
+                let count = res.page_text.as_deref().map_or(0, str::len);
+                record.timestamps.native_api_returned_at = Some(Instant::now());
+                Ok((
+                    format!("Read {count} characters from page (quarantined untrusted data)"),
+                    VerificationStatus::Verified { detail: res.detail },
+                ))
+            }
 
             ActionKind::DeletePath { .. }
             | ActionKind::OverwriteFile { .. }
@@ -900,6 +1214,76 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
             .into()),
         }
     }
+
+    fn require_browser_controller(&self) -> Result<&Arc<BrowserController>, ExecutionError> {
+        self.browser.as_ref().ok_or_else(|| {
+            ExecutionError::Browser(BrowserError::Disconnected(
+                "CDP browser controller is not configured on this execution engine".to_string(),
+            ))
+        })
+    }
+
+    async fn verify_browser_foreground_guard(
+        &self,
+        bc: &BrowserController,
+        expected_app_id: Option<&str>,
+        registry: &ApplicationRegistry,
+    ) -> Result<(), ExecutionError> {
+        if !self.general.verify_foreground_before_typing {
+            return Ok(());
+        }
+        let active_kind = bc.active_browser().await;
+        let resolved_id = expected_app_id.or_else(|| active_kind.map(BrowserKind::app_id));
+        let expected = resolved_id
+            .and_then(|id| registry.resolve_app(id))
+            .map(|app| app.to_window_query(None));
+
+        let managed = bc
+            .session_snapshot()
+            .await
+            .is_some_and(|s| s.managed_by_vca);
+
+        match self.platform.foreground_window()? {
+            Some(fg) => {
+                if let Some(ref query) = expected
+                    && !query.matches(&fg)
+                {
+                    return Err(AutomationError::WrongForegroundWindow {
+                        expected: query.app_id.clone(),
+                        actual: format!("{} ({})", fg.process_name, fg.title),
+                    }
+                    .into());
+                }
+                Ok(())
+            }
+            None if managed => EditableControlValidator::verify_foreground_window(
+                self.platform.as_ref(),
+                expected.as_ref(),
+            )
+            .map(|_| ())
+            .map_err(ExecutionError::Automation),
+            None => Ok(()),
+        }
+    }
+}
+
+fn map_browser_err(err: BrowserError) -> ExecutionError {
+    match err {
+        BrowserError::Cancelled(msg) => ExecutionError::Cancelled(msg),
+        BrowserError::AmbiguousElement { hint, summary, .. } => {
+            ExecutionError::Browser(BrowserError::ConnectionFailed(format!(
+                "multiple plausible browser controls match '{hint}': {summary}; please name which field you mean."
+            )))
+        }
+        other => ExecutionError::Browser(other),
+    }
+}
+
+fn is_cdp_fallback_eligible(err: &BrowserError) -> bool {
+    matches!(
+        err,
+        BrowserError::NonManagedBrowserRunning { .. } | BrowserError::ConnectionFailed(_)
+    )
 }
 
 fn resolve_folder_path(

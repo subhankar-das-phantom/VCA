@@ -177,6 +177,50 @@ impl SafetyPolicy {
 
             ActionKind::NavigateBrowser { url, .. } => evaluate_navigate_browser(url),
 
+            ActionKind::BrowserNewTab { url, .. } => {
+                if let Some(target_url) = url {
+                    evaluate_navigate_browser(target_url)
+                } else {
+                    SafetyVerdict::Allowed
+                }
+            }
+
+            ActionKind::BrowserSwitchTab { query, .. } => {
+                if let Err(verdict) = UntrustedDataGuard::reject_if_untrusted(query) {
+                    return verdict;
+                }
+                SafetyVerdict::Allowed
+            }
+
+            ActionKind::BrowserFocusElement { hint, .. } => {
+                if let Err(verdict) = UntrustedDataGuard::reject_if_untrusted(hint) {
+                    return verdict;
+                }
+                SafetyVerdict::Allowed
+            }
+
+            ActionKind::BrowserCloseTab { target, .. } => {
+                if let Some(q) = target
+                    && let Err(verdict) = UntrustedDataGuard::reject_if_untrusted(q)
+                {
+                    return verdict;
+                }
+                if config.require_confirm_for_close {
+                    SafetyVerdict::RequiresConfirmation {
+                        reason: "closing a browser tab may discard unsaved form data".to_string(),
+                        summary: format!(
+                            "Close browser tab{}",
+                            target
+                                .as_deref()
+                                .map(|t| format!(" '{t}'"))
+                                .unwrap_or_default()
+                        ),
+                    }
+                } else {
+                    SafetyVerdict::Allowed
+                }
+            }
+
             ActionKind::OpenFolder { target } => {
                 if let Err(verdict) = UntrustedDataGuard::reject_if_untrusted(target) {
                     return verdict;
@@ -203,6 +247,9 @@ impl SafetyPolicy {
             | ActionKind::WaitForWindow { .. }
             | ActionKind::WaitForElement { .. }
             | ActionKind::ReadPage { .. }
+            | ActionKind::BrowserNavigateBack { .. }
+            | ActionKind::BrowserNavigateForward { .. }
+            | ActionKind::BrowserReload { .. }
             | ActionKind::EnterDictation { .. }
             | ActionKind::ExitDictation
             | ActionKind::CancelTask { .. } => SafetyVerdict::Allowed,
@@ -327,6 +374,13 @@ fn action_tag(action: &ActionKind) -> &'static str {
         ActionKind::OpenFile { .. } => "OPEN_FILE",
         ActionKind::SearchWeb { .. } => "SEARCH_WEB",
         ActionKind::NavigateBrowser { .. } => "NAVIGATE_BROWSER",
+        ActionKind::BrowserNewTab { .. } => "BROWSER_NEW_TAB",
+        ActionKind::BrowserSwitchTab { .. } => "BROWSER_SWITCH_TAB",
+        ActionKind::BrowserCloseTab { .. } => "BROWSER_CLOSE_TAB",
+        ActionKind::BrowserNavigateBack { .. } => "BROWSER_NAVIGATE_BACK",
+        ActionKind::BrowserNavigateForward { .. } => "BROWSER_NAVIGATE_FORWARD",
+        ActionKind::BrowserReload { .. } => "BROWSER_RELOAD",
+        ActionKind::BrowserFocusElement { .. } => "BROWSER_FOCUS_ELEMENT",
         ActionKind::ClickElement { .. } => "CLICK_ELEMENT",
         ActionKind::TypeText { .. } => "TYPE_TEXT",
         ActionKind::PressKey { .. } => "PRESS_KEY",

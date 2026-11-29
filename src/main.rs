@@ -5,6 +5,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use vca::automation::application::ApplicationRegistry;
 use vca::automation::platform::PlatformAutomation;
+use vca::browser::client::CdpClient;
+use vca::browser::discovery::BrowserElementDiscovery;
+use vca::browser::interaction::BrowserInteractor;
+use vca::browser::{
+    BrowserController, BrowserElementHint, BrowserKind, BrowserTargetIdentity, MockCdpTransport,
+};
 use vca::config::{load_applications_config, load_vca_config};
 use vca::diagnostics::{compute_stats_ms, init_tracing, sample_process_cpu, sample_process_memory};
 use vca::execution::action::{ActionKind, TaskId};
@@ -81,6 +87,13 @@ enum Commands {
         #[arg(long, default_value_t = 5)]
         iterations: usize,
     },
+    /// Benchmark Phase 5 CDP connection, navigation, AX/DOM element discovery, typing, clicking & memory.
+    CdpBench {
+        #[arg(long, default_value_t = 100)]
+        iterations: usize,
+        #[arg(long)]
+        live_chrome: bool,
+    },
     /// Start the live global push-to-talk voice agent loop.
     Listen,
 }
@@ -156,7 +169,12 @@ async fn main() -> Result<()> {
         }
 
         Commands::Run { utterance } => {
-            let mut session = VcaSession::new(Arc::clone(&platform), config, registry);
+            let browser = Arc::new(BrowserController::new(
+                5_000,
+                config.general.window_wait_timeout_ms.max(4_000),
+            ));
+            let mut session =
+                VcaSession::new_with_browser(Arc::clone(&platform), config, registry, browser);
             let res = session.handle_utterance(&utterance).await;
             if cli.json {
                 match res {
@@ -200,8 +218,13 @@ async fn main() -> Result<()> {
         }
 
         Commands::Interactive => {
-            let mut session = VcaSession::new(Arc::clone(&platform), config, registry);
-            println!("VCA Phase 1 Interactive Shell (type 'quit' to exit)");
+            let browser = Arc::new(BrowserController::new(
+                5_000,
+                config.general.window_wait_timeout_ms.max(4_000),
+            ));
+            let mut session =
+                VcaSession::new_with_browser(Arc::clone(&platform), config, registry, browser);
+            println!("VCA Phase 5 Interactive Shell (type 'quit' to exit)");
             let stdin = io::stdin();
             loop {
                 print!("[{}] > ", session.state_machine.state());
@@ -331,7 +354,12 @@ async fn main() -> Result<()> {
                 init.model_load_ms, init.warmup_ms
             );
 
-            let session = VcaSession::new(Arc::clone(&platform), config, registry);
+            let browser = Arc::new(BrowserController::new(
+                5_000,
+                config.general.window_wait_timeout_ms.max(4_000),
+            ));
+            let session =
+                VcaSession::new_with_browser(Arc::clone(&platform), config, registry, browser);
             let token = session.cancellation.begin_task(None);
             let outcome = worker.process_audio(samples, spec, token).await?;
             match outcome {
@@ -392,6 +420,13 @@ async fn main() -> Result<()> {
             .await?;
         }
 
+        Commands::CdpBench {
+            iterations,
+            live_chrome,
+        } => {
+            run_cdp_benchmark(iterations, live_chrome, &registry).await?;
+        }
+
         Commands::Listen => {
             #[cfg(target_os = "windows")]
             {
@@ -418,7 +453,16 @@ async fn main() -> Result<()> {
 
                 let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
                 let listener = WindowsHotkeyListener::start(&config.hotkeys, tx)?;
-                let session = VcaSession::new(Arc::clone(&platform), config.clone(), registry);
+                let browser = Arc::new(BrowserController::new(
+                    5_000,
+                    config.general.window_wait_timeout_ms.max(4_000),
+                ));
+                let session = VcaSession::new_with_browser(
+                    Arc::clone(&platform),
+                    config.clone(),
+                    registry,
+                    browser,
+                );
                 let audio = Arc::new(CpalAudioCapture::new());
                 let mut coord = VoicePipelineCoordinator::new(session, audio, worker);
 
@@ -1035,4 +1079,289 @@ fn print_voice_cycle_result(res: vca::planner::VoiceCycleResult) {
         }
         VoiceCycleResult::CaptureStarted { .. } => {}
     }
+}
+
+async fn run_cdp_benchmark(
+    iterations: usize,
+    live_chrome: bool,
+    registry: &ApplicationRegistry,
+) -> Result<()> {
+    use futures_util::{SinkExt, StreamExt};
+    use std::time::{Duration, Instant};
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::accept_async;
+    use tokio_tungstenite::tungstenite::Message;
+    use vca::browser::CdpTransport;
+    use vca::browser::targets::BrowserTargetManager;
+    use vca::execution::cancellation::CancellationController;
+
+    let n = iterations.max(5);
+    let mem_before = sample_process_memory();
+    println!("=== VCA Phase 5 CDP Benchmark (iterations={n}, live_chrome={live_chrome}) ===");
+
+    // 1. Real loopback WebSocket + tokio actor round-trip (cold + warm n iterations).
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let server_task = tokio::spawn(async move {
+        if let Ok((stream, _)) = listener.accept().await
+            && let Ok(mut ws) = accept_async(stream).await
+        {
+            while let Some(Ok(msg)) = ws.next().await {
+                if let Message::Text(txt) = msg
+                    && let Ok(val) = serde_json::from_str::<serde_json::Value>(&txt)
+                    && let Some(id) = val.get("id").and_then(|v| v.as_u64())
+                {
+                    let reply = serde_json::json!({
+                        "id": id,
+                        "result": {
+                            "targetInfos": [{
+                                "targetId": "TAB-1",
+                                "type": "page",
+                                "title": "GitHub",
+                                "url": "https://github.com",
+                                "attached": true
+                            }]
+                        }
+                    });
+                    if ws
+                        .send(Message::Text(reply.to_string().into()))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    let ws_url = format!("ws://127.0.0.1:{port}/devtools/browser/bench");
+    let t_conn = Instant::now();
+    let client: Arc<dyn CdpTransport> = Arc::new(
+        CdpClient::connect(&ws_url, Duration::from_secs(2), Duration::from_secs(2)).await?,
+    );
+    let connect_ms = t_conn.elapsed().as_secs_f64() * 1000.0;
+    println!("Loopback WebSocket CDP connect (cold): {connect_ms:.3} ms");
+
+    let cancel = CancellationController::new();
+    let tok = cancel.begin_task(None);
+    let mut ws_rt_samples = Vec::with_capacity(n);
+    for _ in 0..n {
+        let t = Instant::now();
+        let _ = client
+            .send_command(
+                None,
+                "Target.getTargets",
+                serde_json::json!({}),
+                Some(&tok),
+                Duration::from_secs(2),
+            )
+            .await?;
+        ws_rt_samples.push(t.elapsed().as_secs_f64() * 1000.0);
+    }
+    let cold_ws = ws_rt_samples[0];
+    if let Some(stats) = compute_stats_ms(&ws_rt_samples[1..]) {
+        println!(
+            "Loopback WebSocket CDP round-trip: cold={cold_ws:.3} ms | warm(p50={:.3} ms, p95={:.3} ms, max={:.3} ms, n={})",
+            stats.p50_ms, stats.p95_ms, stats.max_ms, stats.count
+        );
+    }
+    let _ = client.close().await;
+    server_task.abort();
+
+    // 2. Semantic AX+DOM discovery, revalidation, navigation, type, click, cancel via MockCdpTransport.
+    let mock = Arc::new(MockCdpTransport::new());
+    let ax_fixture = serde_json::json!({
+        "nodes": [
+            {
+                "nodeId": "1",
+                "backendDOMNodeId": 101,
+                "role": { "value": "searchbox" },
+                "name": { "value": "Search" },
+                "properties": [
+                    { "name": "editable", "value": { "value": "plaintext" } },
+                    { "name": "focusable", "value": { "value": true } }
+                ]
+            },
+            {
+                "nodeId": "2",
+                "backendDOMNodeId": 102,
+                "role": { "value": "button" },
+                "name": { "value": "Search button" },
+                "properties": [{ "name": "focusable", "value": { "value": true } }]
+            }
+        ]
+    });
+    let ax_clone = ax_fixture.clone();
+    mock.set_handler(move |_sid, method, params| {
+        Ok(match method {
+            "Target.getTargets" => serde_json::json!({
+                "targetInfos": [{
+                    "targetId": "TAB-1",
+                    "type": "page",
+                    "title": "GitHub",
+                    "url": "https://github.com",
+                    "attached": true
+                }]
+            }),
+            "Accessibility.getFullAXTree" => ax_clone.clone(),
+            "DOM.describeNode" => {
+                let bid = params.get("backendNodeId").and_then(|v| v.as_i64()).unwrap_or(0);
+                if bid == 101 {
+                    serde_json::json!({ "node": { "nodeName": "INPUT", "attributes": ["type", "search", "placeholder", "Search GitHub"] } })
+                } else {
+                    serde_json::json!({ "node": { "nodeName": "BUTTON", "attributes": ["type", "submit"] } })
+                }
+            }
+            "DOM.getBoxModel" => serde_json::json!({
+                "model": { "content": [10, 10, 110, 10, 110, 40, 10, 40], "width": 100, "height": 30 }
+            }),
+            _ => serde_json::json!({}),
+        })
+    });
+
+    let target_mgr = BrowserTargetManager::new(Arc::clone(&mock) as Arc<dyn CdpTransport>);
+    let t_enum = Instant::now();
+    let _ = target_mgr
+        .list_targets(Some(&tok), Duration::from_secs(1))
+        .await?;
+    println!(
+        "Target enumeration pipeline (cold): {:.3} ms",
+        t_enum.elapsed().as_secs_f64() * 1000.0
+    );
+
+    let target_id = BrowserTargetIdentity {
+        target_id: "TAB-1".to_string(),
+        session_id: Some("SID-1".to_string()),
+        origin: "https://github.com".to_string(),
+        url: "https://github.com".to_string(),
+        title: "GitHub".to_string(),
+    };
+
+    let discovery = BrowserElementDiscovery::new(Arc::clone(&mock) as Arc<dyn CdpTransport>);
+    let mut disc_samples = Vec::with_capacity(n);
+    let mut reval_samples = Vec::with_capacity(n);
+    for _ in 0..n {
+        let t_d = Instant::now();
+        let elems = discovery
+            .discover_elements(
+                Some("SID-1"),
+                &target_id,
+                Some(&tok),
+                Duration::from_secs(1),
+            )
+            .await?;
+        disc_samples.push(t_d.elapsed().as_secs_f64() * 1000.0);
+
+        let t_r = Instant::now();
+        let _ = discovery
+            .revalidate_element(
+                Some("SID-1"),
+                &elems[0],
+                &target_id,
+                Some(&tok),
+                Duration::from_secs(1),
+            )
+            .await?;
+        reval_samples.push(t_r.elapsed().as_secs_f64() * 1000.0);
+    }
+
+    if let Some(stats) = compute_stats_ms(&disc_samples[1..]) {
+        println!(
+            "Semantic AX+DOM element discovery: cold={:.3} ms | warm(p50={:.3} ms, p95={:.3} ms, max={:.3} ms, n={})",
+            disc_samples[0], stats.p50_ms, stats.p95_ms, stats.max_ms, stats.count
+        );
+    }
+    if let Some(stats) = compute_stats_ms(&reval_samples[1..]) {
+        println!(
+            "Element target revalidation: cold={:.3} ms | warm(p50={:.3} ms, p95={:.3} ms, max={:.3} ms, n={})",
+            reval_samples[0], stats.p50_ms, stats.p95_ms, stats.max_ms, stats.count
+        );
+    }
+
+    // 3. Typing + Clicking + Cancellation pipeline.
+    let interactor = BrowserInteractor::new(
+        Arc::clone(&mock) as Arc<dyn CdpTransport>,
+        Duration::from_secs(1),
+    );
+    let mut type_samples = Vec::with_capacity(n);
+    let mut click_samples = Vec::with_capacity(n);
+    let search_hint = BrowserElementHint::for_query("search box");
+    let btn_hint = BrowserElementHint::for_query("search button");
+    for _ in 0..n {
+        let t_t = Instant::now();
+        let _ = interactor
+            .type_into_element(Some("SID-1"), &target_id, &search_hint, "hello world", &tok)
+            .await?;
+        type_samples.push(t_t.elapsed().as_secs_f64() * 1000.0);
+
+        let t_c = Instant::now();
+        let _ = interactor
+            .click_element(Some("SID-1"), &target_id, &btn_hint, &tok)
+            .await?;
+        click_samples.push(t_c.elapsed().as_secs_f64() * 1000.0);
+    }
+
+    if let Some(stats) = compute_stats_ms(&type_samples[1..]) {
+        println!(
+            "Verified browser TypeText pipeline: cold={:.3} ms | warm(p50={:.3} ms, p95={:.3} ms, max={:.3} ms, n={})",
+            type_samples[0], stats.p50_ms, stats.p95_ms, stats.max_ms, stats.count
+        );
+    }
+    if let Some(stats) = compute_stats_ms(&click_samples[1..]) {
+        println!(
+            "Verified browser ClickElement pipeline: cold={:.3} ms | warm(p50={:.3} ms, p95={:.3} ms, max={:.3} ms, n={})",
+            click_samples[0], stats.p50_ms, stats.p95_ms, stats.max_ms, stats.count
+        );
+    }
+
+    // Cancellation reaction check
+    let mut cancel_samples = Vec::with_capacity(n);
+    for _ in 0..n {
+        let stale = cancel.begin_task(None);
+        let _ = cancel.cancel_active("bench cancel");
+        let tc = Instant::now();
+        let _ = interactor
+            .click_element(Some("SID-1"), &target_id, &btn_hint, &stale)
+            .await;
+        cancel_samples.push(tc.elapsed().as_secs_f64() * 1000.0);
+    }
+    if let Some(stats) = compute_stats_ms(&cancel_samples) {
+        println!(
+            "Browser operation cancellation gate: p50={:.4} ms, p95={:.4} ms, max={:.4} ms, n={}",
+            stats.p50_ms, stats.p95_ms, stats.max_ms, stats.count
+        );
+    }
+
+    if live_chrome {
+        let ctrl = BrowserController::new(10_000, 10_000);
+        let tok_live = cancel.begin_task(None);
+        let t_cold = Instant::now();
+        match ctrl
+            .ensure_connected(BrowserKind::Chrome, registry, &tok_live)
+            .await
+        {
+            Ok(tab) => {
+                let startup_ms = t_cold.elapsed().as_secs_f64() * 1000.0;
+                println!(
+                    "Live local Chrome CDP cold launch+attach: {startup_ms:.2} ms (tab={}, url={})",
+                    tab.tab_id, tab.url
+                );
+                ctrl.shutdown().await;
+            }
+            Err(err) => {
+                println!("Live local Chrome CDP probe skipped/failed: {err}");
+            }
+        }
+    }
+
+    let mem_after = sample_process_memory();
+    println!(
+        "Process Memory: before(ws={:.2} MB, priv={:.2} MB) -> after(ws={:.2} MB, priv={:.2} MB)",
+        mem_before.working_set_mb,
+        mem_before.private_bytes_mb,
+        mem_after.working_set_mb,
+        mem_after.private_bytes_mb
+    );
+    Ok(())
 }

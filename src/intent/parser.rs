@@ -1,7 +1,7 @@
 use crate::automation::application::{ApplicationRegistry, RegisteredApp, RegisteredFolder};
 use crate::config::DictationConfig;
 use crate::conversation::{AiDestination, TaskContext};
-use crate::execution::action::{ActionKind, KeyChord};
+use crate::execution::action::{ActionKind, KeyChord, ScrollDirection};
 
 /// Contextual reference or correction shape detected by the deterministic parser.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -176,6 +176,13 @@ impl DeterministicParser {
                                     active_browser_in_chain = app_id.clone();
                                 }
                             }
+                            ActionKind::NavigateBrowser { browser_id, .. }
+                            | ActionKind::SearchWeb { browser_id, .. }
+                            | ActionKind::BrowserNewTab { browser_id, .. }
+                            | ActionKind::BrowserSwitchTab { browser_id, .. } => {
+                                active_browser_in_chain = browser_id.clone();
+                                active_app_in_chain = Some(browser_id.clone());
+                            }
                             _ => {}
                         }
                     }
@@ -324,6 +331,166 @@ fn parse_single_clause(
             url: dest.url_for_query(None),
             browser_id: active_browser.to_string(),
         }]);
+    }
+
+    // Browser history & page lifecycle ("go back", "go forward", "reload", "refresh page", "read the page").
+    if matches!(
+        norm.as_str(),
+        "go back" | "back" | "navigate back" | "previous page"
+    ) {
+        return Some(vec![ActionKind::BrowserNavigateBack {
+            browser_id: active_browser.to_string(),
+        }]);
+    }
+    if matches!(
+        norm.as_str(),
+        "go forward" | "forward" | "navigate forward" | "next page"
+    ) {
+        return Some(vec![ActionKind::BrowserNavigateForward {
+            browser_id: active_browser.to_string(),
+        }]);
+    }
+    if matches!(
+        norm.as_str(),
+        "reload"
+            | "reload page"
+            | "reload the page"
+            | "refresh"
+            | "refresh page"
+            | "refresh the page"
+    ) {
+        return Some(vec![ActionKind::BrowserReload {
+            browser_id: active_browser.to_string(),
+        }]);
+    }
+    if matches!(
+        norm.as_str(),
+        "read page" | "read the page" | "read this page" | "summarize page" | "read current page"
+    ) {
+        return Some(vec![ActionKind::ReadPage { max_chars: 4000 }]);
+    }
+
+    // Browser scrolling ("scroll down", "scroll up", "scroll left", "scroll right").
+    if let Some(rest) = strip_any_prefix(&norm, &["scroll "]) {
+        let dir = if rest.starts_with("down") {
+            Some(ScrollDirection::Down)
+        } else if rest.starts_with("up") {
+            Some(ScrollDirection::Up)
+        } else if rest.starts_with("left") {
+            Some(ScrollDirection::Left)
+        } else if rest.starts_with("right") {
+            Some(ScrollDirection::Right)
+        } else {
+            None
+        };
+        if let Some(direction) = dir {
+            return Some(vec![ActionKind::Scroll {
+                direction,
+                amount: 400,
+            }]);
+        }
+    }
+
+    // Browser tab operations ("open a new tab", "open new tab to X", "switch to the X tab", "close tab").
+    if matches!(norm.as_str(), "open a new tab" | "open new tab" | "new tab") {
+        return Some(vec![ActionKind::BrowserNewTab {
+            browser_id: active_browser.to_string(),
+            url: None,
+        }]);
+    }
+    if let Some(rest) = strip_any_prefix(
+        clean_raw.trim(),
+        &[
+            "open a new tab to ",
+            "open new tab to ",
+            "open a new tab for ",
+            "open new tab for ",
+        ],
+    ) && let Some(url) = parse_web_url_candidate(rest)
+    {
+        return Some(vec![ActionKind::BrowserNewTab {
+            browser_id: active_browser.to_string(),
+            url: Some(url),
+        }]);
+    }
+    if matches!(
+        norm.as_str(),
+        "close tab" | "close the tab" | "close this tab" | "close current tab"
+    ) {
+        return Some(vec![ActionKind::BrowserCloseTab {
+            browser_id: active_browser.to_string(),
+            target: None,
+        }]);
+    }
+    if let Some(inner) = strip_any_prefix(&norm, &["close the ", "close "])
+        && let Some(tab_query) = inner.strip_suffix(" tab")
+        && !tab_query.trim().is_empty()
+    {
+        return Some(vec![ActionKind::BrowserCloseTab {
+            browser_id: active_browser.to_string(),
+            target: Some(tab_query.trim().to_string()),
+        }]);
+    }
+    if let Some(tab_query) = strip_any_prefix(
+        &norm,
+        &[
+            "switch to the ",
+            "switch to ",
+            "go to the ",
+            "switch tab to ",
+            "switch tab ",
+        ],
+    ) && let Some(stripped) = tab_query.strip_suffix(" tab")
+        && !stripped.trim().is_empty()
+    {
+        return Some(vec![ActionKind::BrowserSwitchTab {
+            browser_id: active_browser.to_string(),
+            query: stripped.trim().to_string(),
+        }]);
+    }
+
+    // Explicit URL navigation ("go to github.com", "navigate to https://example.com", "open github.com").
+    if let Some(url_raw) = strip_any_prefix(
+        clean_raw.trim(),
+        &["go to ", "navigate to ", "browse to ", "open ", "visit "],
+    ) && let Some(url) = parse_web_url_candidate(url_raw)
+    {
+        return Some(vec![ActionKind::NavigateBrowser {
+            url,
+            browser_id: active_browser.to_string(),
+        }]);
+    }
+
+    // Semantic click & ordinal result link actions ("click the search button", "open the first result").
+    if let Some(click_target) = strip_any_prefix(
+        clean_raw.trim(),
+        &["click on ", "click ", "press button ", "tap "],
+    ) {
+        let target = trim_trailing_sentence_punct(click_target)
+            .trim()
+            .to_string();
+        if !target.is_empty() {
+            return Some(vec![ActionKind::ClickElement { target }]);
+        }
+    }
+    if let Some(open_target) =
+        strip_any_prefix(&norm, &["open the ", "open ", "click the ", "click "])
+        && is_ordinal_browser_result_phrase(open_target)
+    {
+        return Some(vec![ActionKind::ClickElement {
+            target: open_target.trim().to_string(),
+        }]);
+    }
+
+    // Browser semantic element locate/focus before SearchWeb's "find " ("find the search box").
+    if let Some(elem_raw) = strip_any_prefix(clean_raw.trim(), &["find ", "locate "]) {
+        let elem_trimmed = trim_trailing_sentence_punct(elem_raw).trim();
+        if is_browser_ui_element_phrase(elem_trimmed) {
+            return Some(vec![ActionKind::BrowserFocusElement {
+                hint: elem_trimmed.to_string(),
+                browser_id: Some(active_browser.to_string()),
+            }]);
+        }
     }
 
     // Web & AI-site search ("search for React documentation?", "search X on chatgpt", "look up X", "find X", "browse for X").
@@ -568,6 +735,17 @@ fn try_parse_context_or_reference(
         if let Some(dest) = parse_ai_destination_name(&candidate_norm) {
             return Some(ParsedIntent::SwitchDestination {
                 new_destination: dest,
+            });
+        }
+
+        if let Some(url) = parse_web_url_candidate(&candidate_display) {
+            let browser = context.preferred_browser(default_browser).to_string();
+            return Some(ParsedIntent::Actions {
+                actions: vec![ActionKind::NavigateBrowser {
+                    url,
+                    browser_id: browser,
+                }],
+                supersedes_active: true,
             });
         }
 
@@ -1353,6 +1531,148 @@ fn extract_original_suffix(raw: &str, keyword: &str) -> Option<String> {
         .trim_end_matches(['.', '!', '?'])
         .trim();
     (!rest.is_empty()).then(|| rest.to_string())
+}
+
+fn parse_web_url_candidate(raw: &str) -> Option<String> {
+    let trimmed = trim_trailing_sentence_punct(raw)
+        .trim_matches(['"', '\''])
+        .trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+
+    // Preserve explicit dangerous schemes so SafetyPolicy explicitly blocks them.
+    if lower.starts_with("javascript:")
+        || lower.starts_with("vbscript:")
+        || lower.starts_with("file:")
+        || lower.starts_with("data:")
+        || lower.starts_with("about:")
+    {
+        return Some(trimmed.to_string());
+    }
+
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        if url::Url::parse(trimmed).is_ok() {
+            return Some(trimmed.to_string());
+        }
+        return None;
+    }
+
+    let host_port = trimmed.split('/').next().unwrap_or("");
+    let host = host_port.split(':').next().unwrap_or("");
+    if host.eq_ignore_ascii_case("localhost") {
+        let candidate = format!("http://{trimmed}");
+        if url::Url::parse(&candidate).is_ok() {
+            return Some(candidate);
+        }
+    }
+
+    if let Some((_, tld)) = host.rsplit_once('.') {
+        let is_file_ext = matches!(
+            tld.to_ascii_lowercase().as_str(),
+            "exe"
+                | "bat"
+                | "cmd"
+                | "ps1"
+                | "txt"
+                | "md"
+                | "rs"
+                | "toml"
+                | "json"
+                | "yaml"
+                | "yml"
+                | "log"
+                | "lnk"
+                | "msi"
+                | "dll"
+        );
+        if !is_file_ext
+            && tld.len() >= 2
+            && tld.chars().all(|c| c.is_ascii_alphabetic())
+            && !host.starts_with('.')
+            && !host.ends_with('.')
+            && host
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+        {
+            let candidate = format!("https://{trimmed}");
+            if url::Url::parse(&candidate).is_ok() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn is_ordinal_browser_result_phrase(norm_tail: &str) -> bool {
+    let tail = norm_tail
+        .trim()
+        .strip_prefix("the ")
+        .unwrap_or(norm_tail.trim())
+        .trim();
+    matches!(
+        tail,
+        "first result"
+            | "1st result"
+            | "second result"
+            | "2nd result"
+            | "third result"
+            | "3rd result"
+            | "fourth result"
+            | "4th result"
+            | "fifth result"
+            | "5th result"
+            | "first link"
+            | "1st link"
+            | "second link"
+            | "2nd link"
+            | "third link"
+            | "3rd link"
+    )
+}
+
+fn is_browser_ui_element_phrase(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    let tail = lower.strip_prefix("the ").unwrap_or(&lower).trim();
+    if tail.is_empty() {
+        return false;
+    }
+    [
+        "search box",
+        "search bar",
+        "search field",
+        "search input",
+        "address bar",
+        "email field",
+        "message field",
+        "password field",
+        "username field",
+        "login field",
+        "submit button",
+        "continue button",
+        "sign in button",
+        "search button",
+        "input box",
+        "text box",
+        "text field",
+        "prompt box",
+        "prompt input",
+        "textarea",
+    ]
+    .iter()
+    .any(|kw| tail == *kw || tail.ends_with(kw))
+        || [
+            " box",
+            " field",
+            " button",
+            " input",
+            " textarea",
+            " checkbox",
+            " dropdown",
+        ]
+        .iter()
+        .any(|sfx| tail.ends_with(sfx))
 }
 
 #[cfg(test)]

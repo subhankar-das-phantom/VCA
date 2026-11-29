@@ -1,6 +1,7 @@
 pub mod browser_manager;
 pub mod client;
 pub mod connection;
+pub mod controller;
 pub mod discovery;
 pub mod errors;
 pub mod interaction;
@@ -9,6 +10,7 @@ pub mod navigation;
 pub mod readiness;
 pub mod targets;
 
+pub use controller::{BrowserController, parse_browser_element_hint};
 pub use errors::BrowserError;
 pub use models::{
     BoxFuture, BrowserConnectionState, BrowserElement, BrowserElementHint, BrowserElementRole,

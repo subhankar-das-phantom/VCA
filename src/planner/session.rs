@@ -1,6 +1,7 @@
 use crate::automation::application::ApplicationRegistry;
 use crate::automation::controls::EditableControlValidator;
 use crate::automation::platform::PlatformAutomation;
+use crate::browser::BrowserController;
 use crate::config::VcaConfig;
 use crate::conversation::{
     AiDestination, ConversationState, ConversationStateMachine, InputTargetHint, TaskContext,
@@ -25,6 +26,7 @@ struct PendingTargetClarification {
     expected_app_id: Option<String>,
     pinned_target: Option<PinnedWindowTarget>,
     remaining_actions: Vec<ActionKind>,
+    is_browser_clarification: bool,
 }
 
 enum ClarificationWindowStatus {
@@ -50,6 +52,31 @@ pub struct VcaSession<P: PlatformAutomation> {
 impl<P: PlatformAutomation> VcaSession<P> {
     pub fn new(platform: Arc<P>, config: VcaConfig, registry: ApplicationRegistry) -> Self {
         let engine = ExecutionEngine::new(platform, config.general.clone(), config.safety.clone());
+        Self {
+            config,
+            registry,
+            state_machine: ConversationStateMachine::new(),
+            context: TaskContext::default(),
+            cancellation: CancellationController::new(),
+            engine,
+            workflows: WorkflowCoordinator::new(),
+            pending_target_clarification: None,
+            next_task_id: AtomicU64::new(1),
+        }
+    }
+
+    pub fn new_with_browser(
+        platform: Arc<P>,
+        config: VcaConfig,
+        registry: ApplicationRegistry,
+        browser: Arc<BrowserController>,
+    ) -> Self {
+        let engine = ExecutionEngine::with_browser_controller(
+            platform,
+            config.general.clone(),
+            config.safety.clone(),
+            browser,
+        );
         Self {
             config,
             registry,
@@ -328,12 +355,13 @@ impl<P: PlatformAutomation> VcaSession<P> {
             self.pending_target_clarification = None;
             self.state_machine.transition(ConversationState::Idle);
         } else if let Some(last) = report.outcomes.last() {
-            if last
+            let is_uia_ambiguity = last
                 .message
-                .contains("multiple plausible editable controls")
-            {
+                .contains("multiple plausible editable controls");
+            let is_browser_ambiguity = last.message.contains("multiple plausible browser controls");
+            if is_uia_ambiguity || is_browser_ambiguity {
                 if let Some(tok) = token {
-                    self.capture_pending_target_clarification(tok);
+                    self.capture_pending_target_clarification(tok, is_browser_ambiguity);
                 }
                 self.state_machine
                     .transition(ConversationState::WaitingForUser);
@@ -407,7 +435,7 @@ impl<P: PlatformAutomation> VcaSession<P> {
             return Err("pending target clarification workflow is stale or cancelled".to_string());
         }
 
-        match self.validate_clarification_window(&pending) {
+        match self.validate_clarification_window(&pending).await {
             ClarificationWindowStatus::Ready => {}
             ClarificationWindowStatus::Closed(reason) => {
                 self.state_machine.fail(reason.clone());
@@ -433,11 +461,25 @@ impl<P: PlatformAutomation> VcaSession<P> {
         }
 
         let mut resumed_actions = Vec::with_capacity(pending.remaining_actions.len() + 1);
-        resumed_actions.push(ActionKind::FocusControl {
-            label_hint: hint,
-            expected_app_id: pending.expected_app_id,
-        });
-        resumed_actions.extend(pending.remaining_actions);
+        if pending.is_browser_clarification {
+            let mut rem = pending.remaining_actions;
+            if let Some(ActionKind::ClickElement { target }) = rem.first_mut() {
+                *target = hint;
+                resumed_actions.extend(rem);
+            } else {
+                resumed_actions.push(ActionKind::BrowserFocusElement {
+                    hint,
+                    browser_id: pending.expected_app_id,
+                });
+                resumed_actions.extend(rem);
+            }
+        } else {
+            resumed_actions.push(ActionKind::FocusControl {
+                label_hint: hint,
+                expected_app_id: pending.expected_app_id,
+            });
+            resumed_actions.extend(pending.remaining_actions);
+        }
 
         Ok(self
             .execute_planned_workflow_with_pinned(
@@ -450,7 +492,7 @@ impl<P: PlatformAutomation> VcaSession<P> {
             .await)
     }
 
-    fn validate_clarification_window(
+    async fn validate_clarification_window(
         &self,
         pending: &PendingTargetClarification,
     ) -> ClarificationWindowStatus {
@@ -513,6 +555,34 @@ impl<P: PlatformAutomation> VcaSession<P> {
                     "failed to inspect foreground window before clarification: {e}"
                 )),
             }
+        } else if pending.is_browser_clarification {
+            let Some(bc) = self.engine.browser() else {
+                return ClarificationWindowStatus::Closed(
+                    "browser CDP controller is not configured".to_string(),
+                );
+            };
+            if !bc
+                .is_active_session_for(pending.expected_app_id.as_deref())
+                .await
+            {
+                return ClarificationWindowStatus::Closed(
+                    "browser CDP session closed before clarification".to_string(),
+                );
+            }
+            if let Ok(Some(fg)) = platform.foreground_window()
+                && let Some(ref app_id) = pending.expected_app_id
+                && let Some(query) = self
+                    .registry
+                    .resolve_app(app_id)
+                    .map(|app| app.to_window_query(None))
+                && !query.matches(&fg)
+            {
+                return ClarificationWindowStatus::ForegroundSwitched(format!(
+                    "foreground switched away from '{}' to '{}' ({}, pid {}); switch back to resume or say 'cancel'",
+                    query.app_id, fg.title, fg.process_name, fg.pid
+                ));
+            }
+            ClarificationWindowStatus::Ready
         } else if let Some(ref app_id) = pending.expected_app_id {
             let expected = self
                 .registry
@@ -529,7 +599,11 @@ impl<P: PlatformAutomation> VcaSession<P> {
         }
     }
 
-    fn capture_pending_target_clarification(&mut self, origin_token: TaskToken) {
+    fn capture_pending_target_clarification(
+        &mut self,
+        origin_token: TaskToken,
+        is_browser_clarification: bool,
+    ) {
         let Some(failed_plan) = self.workflows.last_failed_plan().cloned() else {
             return;
         };
@@ -544,10 +618,13 @@ impl<P: PlatformAutomation> VcaSession<P> {
             .iter()
             .map(|s| s.action.clone())
             .collect();
-        if matches!(remaining.first(), Some(ActionKind::FocusControl { .. })) {
+        if matches!(
+            remaining.first(),
+            Some(ActionKind::FocusControl { .. } | ActionKind::BrowserFocusElement { .. })
+        ) {
             remaining.remove(0);
         }
-        if remaining.is_empty() {
+        if remaining.is_empty() && !is_browser_clarification {
             return;
         }
         let expected_app_id = remaining
@@ -563,8 +640,20 @@ impl<P: PlatformAutomation> VcaSession<P> {
                 | ActionKind::PressKey {
                     expected_app_id, ..
                 } => expected_app_id.clone(),
+                ActionKind::BrowserFocusElement { browser_id, .. } => browser_id.clone(),
+                ActionKind::NavigateBrowser { browser_id, .. }
+                | ActionKind::SearchWeb { browser_id, .. }
+                | ActionKind::BrowserNewTab { browser_id, .. }
+                | ActionKind::BrowserSwitchTab { browser_id, .. } => Some(browser_id.clone()),
                 ActionKind::EnterDictation { target_app_id } => target_app_id.clone(),
                 _ => None,
+            })
+            .or_else(|| {
+                if is_browser_clarification {
+                    self.context.active_browser.clone()
+                } else {
+                    None
+                }
             })
             .or_else(|| self.context.active_app.clone());
 
@@ -590,6 +679,7 @@ impl<P: PlatformAutomation> VcaSession<P> {
             expected_app_id,
             pinned_target,
             remaining_actions: remaining,
+            is_browser_clarification,
         });
     }
 
@@ -649,6 +739,29 @@ impl<P: PlatformAutomation> VcaSession<P> {
                         entry.destination = Some(d);
                     }
                     self.context.active_browser = Some(browser_id.clone());
+                    self.context.active_app = Some(browser_id.clone());
+                    entry.browser_id = Some(browser_id.clone());
+                }
+                ActionKind::BrowserNewTab { browser_id, .. }
+                | ActionKind::BrowserSwitchTab { browser_id, .. }
+                | ActionKind::BrowserNavigateBack { browser_id }
+                | ActionKind::BrowserNavigateForward { browser_id }
+                | ActionKind::BrowserReload { browser_id } => {
+                    self.context.active_browser = Some(browser_id.clone());
+                    self.context.active_app = Some(browser_id.clone());
+                    self.context.active_input_target = Some(InputTargetHint {
+                        app_id: browser_id.clone(),
+                        window_title_hint: None,
+                        hwnd_raw: None,
+                    });
+                    entry.browser_id = Some(browser_id.clone());
+                }
+                ActionKind::BrowserFocusElement {
+                    browser_id: Some(browser_id),
+                    ..
+                } => {
+                    self.context.active_browser = Some(browser_id.clone());
+                    self.context.active_app = Some(browser_id.clone());
                     entry.browser_id = Some(browser_id.clone());
                 }
                 _ => {}
