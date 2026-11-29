@@ -229,13 +229,12 @@ impl HookRuntimeState {
 
         // 3. Push-to-talk hold press & release.
         if is_down {
-            if self.ptt_down_since.is_none()
-                && vk_matches_binding(vk, self.ptt)
-                && self.mods.matches(self.ptt)
-            {
-                self.ptt_down_since = Some(Instant::now());
-                let _ = self.tx.send(HotkeySignal::PushToTalkPressed);
-                // Swallow primary non-modifier PTT key (e.g., Space in Ctrl+Space) so apps don't get stray spaces.
+            if vk_matches_binding(vk, self.ptt) && self.mods.matches(self.ptt) {
+                if self.ptt_down_since.is_none() {
+                    self.ptt_down_since = Some(Instant::now());
+                    let _ = self.tx.send(HotkeySignal::PushToTalkPressed);
+                }
+                // Swallow primary non-modifier PTT key (initial press and key-repeats) so apps don't get stray spaces.
                 return !self.ptt.is_standalone_modifier;
             }
         } else if self.ptt_down_since.is_some()
@@ -462,12 +461,18 @@ fn is_vk_physically_down(vk: i32) -> bool {
 }
 
 fn is_binding_physically_held(b: HookBinding) -> bool {
-    if !is_vk_physically_down(b.vk as i32) {
-        return false;
-    }
     if b.is_standalone_modifier {
+        return is_vk_physically_down(b.vk as i32);
+    }
+
+    // Primary key events for non-modifier PTT combos (e.g., Space in Ctrl+Space) are swallowed
+    // by `ll_keyboard_proc`, so Windows does not set `GetAsyncKeyState(b.vk)`. Track hold state
+    // via un-swallowed required modifiers (plus WM_KEYUP / MAX_PTT_HOLD).
+    let has_modifiers = b.ctrl || b.alt || b.shift || b.win;
+    if !has_modifiers {
         return true;
     }
+
     (!b.ctrl || is_vk_physically_down(i32::from(VK_CONTROL.0)))
         && (!b.alt || is_vk_physically_down(i32::from(VK_MENU.0)))
         && (!b.shift || is_vk_physically_down(i32::from(VK_SHIFT.0)))
@@ -557,8 +562,8 @@ mod tests {
         assert!(st.handle_key(u32::from(VK_SPACE.0), true));
         assert_eq!(rx.try_recv().unwrap(), HotkeySignal::PushToTalkPressed);
 
-        // Repeat Space down while held does NOT duplicate PTT Pressed.
-        assert!(!st.handle_key(u32::from(VK_SPACE.0), true));
+        // Repeat Space down while held stays suppressed and does NOT duplicate PTT Pressed.
+        assert!(st.handle_key(u32::from(VK_SPACE.0), true));
         assert!(rx.try_recv().is_err());
 
         // Release Ctrl (even before Space) -> triggers PTT Released cleanly!

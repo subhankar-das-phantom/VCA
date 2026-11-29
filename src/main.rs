@@ -471,8 +471,14 @@ async fn main() -> Result<()> {
                                     if let Some((_, old_handle)) = pending_stt.take() {
                                         old_handle.abort();
                                     }
-                                    if let VoiceCycleResult::RecoveredError { message } = coord.on_ptt_pressed() {
-                                        eprintln!("[AUDIO ERROR] {message}");
+                                    match coord.on_ptt_pressed() {
+                                        VoiceCycleResult::CaptureStarted { .. } => {
+                                            println!("[LISTENING] recording... (release to transcribe)");
+                                        }
+                                        VoiceCycleResult::RecoveredError { message } => {
+                                            eprintln!("[AUDIO ERROR] {message}");
+                                        }
+                                        _ => {}
                                     }
                                 }
                                 HotkeySignal::PushToTalkReleased => {
