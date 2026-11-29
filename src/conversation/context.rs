@@ -2,7 +2,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-const MAX_HISTORY_ENTRIES: usize = 8;
+pub const MAX_HISTORY_ENTRIES: usize = 8;
+pub const MAX_FIELD_CHARS: usize = 512;
 
 /// Monotonic identifier for a spoken or typed conversation turn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -80,6 +81,7 @@ pub struct TaskContext {
     pub active_query: Option<String>,
     pub active_destination: Option<AiDestination>,
     pub active_input_target: Option<InputTargetHint>,
+    pub active_workflow_id: Option<u64>,
     pub last_task_id: Option<u64>,
     pub interrupted_utterance: Option<String>,
     history: VecDeque<TaskHistoryEntry>,
@@ -103,6 +105,15 @@ impl TaskContext {
 
     pub fn recent_apps(&self) -> &VecDeque<String> {
         &self.recent_apps
+    }
+
+    pub fn with_ttl(mut self, ttl: Duration) -> Self {
+        self.ttl = Some(ttl);
+        self
+    }
+
+    pub fn ttl(&self) -> Option<Duration> {
+        self.ttl
     }
 
     pub fn set_ttl(&mut self, ttl: Option<Duration>) {
@@ -132,6 +143,7 @@ impl TaskContext {
         self.active_query = None;
         self.active_destination = None;
         self.active_input_target = None;
+        self.active_workflow_id = None;
         self.last_task_id = None;
         self.interrupted_utterance = None;
         self.history.clear();
@@ -142,6 +154,15 @@ impl TaskContext {
 
     pub fn touch(&mut self) {
         self.updated_at = Some(Instant::now());
+    }
+
+    pub fn set_active_workflow(&mut self, workflow_id: u64) {
+        self.active_workflow_id = Some(workflow_id);
+        self.touch();
+    }
+
+    pub fn clear_active_workflow(&mut self) {
+        self.active_workflow_id = None;
     }
 
     pub fn record_turn(
@@ -155,18 +176,36 @@ impl TaskContext {
     ) -> TurnId {
         self.next_turn_id = self.next_turn_id.saturating_add(1).max(1);
         let id = TurnId(self.next_turn_id);
-        for app in &resolved_apps {
-            self.push_recent_app(app);
+        let bounded_apps: Vec<String> = resolved_apps
+            .into_iter()
+            .filter_map(|app| {
+                let trimmed = app.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(clamp_text(trimmed))
+                }
+            })
+            .take(MAX_HISTORY_ENTRIES)
+            .collect();
+
+        if !was_cancelled {
+            for app in &bounded_apps {
+                self.push_recent_app(app);
+            }
+            if let Some(tid) = task_id {
+                self.last_task_id = Some(tid);
+            }
         }
         if self.turns.len() >= MAX_HISTORY_ENTRIES {
             self.turns.pop_front();
         }
         self.turns.push_back(ConversationTurn {
             id,
-            transcript: transcript.into(),
+            transcript: clamp_text(&transcript.into()),
             task_id,
-            resolved_apps,
-            resolved_query,
+            resolved_apps: bounded_apps,
+            resolved_query: resolved_query.map(|q| clamp_text(&q)),
             destination,
             was_cancelled,
         });
@@ -175,25 +214,117 @@ impl TaskContext {
     }
 
     pub fn push_recent_app(&mut self, app_id: &str) {
-        if let Some(pos) = self.recent_apps.iter().position(|a| a == app_id) {
+        let trimmed = app_id.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let bounded = clamp_text(trimmed);
+        if let Some(pos) = self.recent_apps.iter().position(|a| a == &bounded) {
             self.recent_apps.remove(pos);
         }
         if self.recent_apps.len() >= MAX_HISTORY_ENTRIES {
             self.recent_apps.pop_front();
         }
-        self.recent_apps.push_back(app_id.to_string());
+        self.recent_apps.push_back(bounded);
+    }
+
+    pub fn record_app_focus(&mut self, app_id: &str) {
+        let trimmed = app_id.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let bounded = clamp_text(trimmed);
+        self.active_app = Some(bounded.clone());
+        self.push_recent_app(&bounded);
+        self.touch();
     }
 
     pub fn last_non_cancelled_turn(&self) -> Option<&ConversationTurn> {
         self.turns.iter().rev().find(|t| !t.was_cancelled)
     }
 
-    pub fn push_history(&mut self, entry: TaskHistoryEntry) {
+    pub fn last_non_cancelled_history(&self) -> Option<&TaskHistoryEntry> {
+        self.history.iter().rev().find(|e| !e.was_cancelled)
+    }
+
+    /// Returns the active query or the most recent non-cancelled turn/history query.
+    pub fn last_query(&self) -> Option<&str> {
+        if let Some(ref q) = self.active_query
+            && !q.trim().is_empty()
+        {
+            return Some(q.as_str());
+        }
+        if let Some(q) = self.turns.iter().rev().find_map(|turn| {
+            (!turn.was_cancelled)
+                .then_some(turn.resolved_query.as_deref())
+                .flatten()
+                .filter(|q| !q.trim().is_empty())
+        }) {
+            return Some(q);
+        }
+        self.history.iter().rev().find_map(|entry| {
+            (!entry.was_cancelled)
+                .then_some(entry.query.as_deref())
+                .flatten()
+                .filter(|q| !q.trim().is_empty())
+        })
+    }
+
+    /// Returns the most recent non-cancelled application ID, falling back to `active_app`.
+    pub fn last_app(&self) -> Option<&str> {
+        if let Some(ref app) = self.active_app
+            && !app.trim().is_empty()
+        {
+            return Some(app.as_str());
+        }
+        if let Some(app) = self.recent_apps.back().filter(|a| !a.trim().is_empty()) {
+            return Some(app.as_str());
+        }
+        if let Some(app) = self.turns.iter().rev().find_map(|turn| {
+            (!turn.was_cancelled)
+                .then(|| turn.resolved_apps.last().map(String::as_str))
+                .flatten()
+        }) {
+            return Some(app);
+        }
+        self.history.iter().rev().find_map(|entry| {
+            (!entry.was_cancelled)
+                .then_some(entry.app_id.as_deref())
+                .flatten()
+        })
+    }
+
+    /// Returns up to `limit` distinct non-cancelled recent apps in most-recent-first order.
+    pub fn ambiguous_recent_apps(&self, limit: usize) -> Vec<&str> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let mut out: Vec<&str> = Vec::with_capacity(limit.min(MAX_HISTORY_ENTRIES));
+        for app in self.recent_apps.iter().rev() {
+            let s = app.as_str();
+            if !s.trim().is_empty() && !out.contains(&s) {
+                out.push(s);
+                if out.len() >= limit {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    pub fn push_history(&mut self, mut entry: TaskHistoryEntry) {
+        entry.utterance = clamp_text(&entry.utterance);
+        entry.app_id = entry.app_id.map(|a| clamp_text(&a));
+        entry.browser_id = entry.browser_id.map(|b| clamp_text(&b));
+        entry.query = entry.query.map(|q| clamp_text(&q));
+
         if self.history.len() >= MAX_HISTORY_ENTRIES {
             self.history.pop_front();
         }
         self.last_task_id = Some(entry.task_id);
-        if let Some(ref app) = entry.app_id {
+        if !entry.was_cancelled
+            && let Some(ref app) = entry.app_id
+        {
             self.push_recent_app(app);
         }
         self.history.push_back(entry);
@@ -201,10 +332,53 @@ impl TaskContext {
     }
 
     pub fn mark_task_cancelled(&mut self, task_id: u64) {
-        if let Some(item) = self.history.iter_mut().rev().find(|e| e.task_id == task_id) {
-            item.was_cancelled = true;
-            self.interrupted_utterance = Some(item.utterance.clone());
+        let mut cancelled_apps = Vec::new();
+        for item in self.history.iter_mut().rev() {
+            if item.task_id == task_id {
+                item.was_cancelled = true;
+                self.interrupted_utterance = Some(clamp_text(&item.utterance));
+                if let Some(ref app) = item.app_id {
+                    cancelled_apps.push(app.clone());
+                }
+            }
         }
+        for turn in self.turns.iter_mut().rev() {
+            if turn.task_id == Some(task_id) {
+                turn.was_cancelled = true;
+                if self.interrupted_utterance.is_none() {
+                    self.interrupted_utterance = Some(clamp_text(&turn.transcript));
+                }
+                cancelled_apps.extend(turn.resolved_apps.iter().cloned());
+            }
+        }
+        self.prune_cancelled_apps(&cancelled_apps);
+    }
+
+    pub fn mark_turn_cancelled(&mut self, turn_id: TurnId) -> bool {
+        let mut matched_task_id = None;
+        let mut cancelled_apps = Vec::new();
+        let mut found = false;
+        if let Some(turn) = self.turns.iter_mut().find(|t| t.id == turn_id) {
+            turn.was_cancelled = true;
+            found = true;
+            matched_task_id = turn.task_id;
+            self.interrupted_utterance = Some(clamp_text(&turn.transcript));
+            cancelled_apps.extend(turn.resolved_apps.iter().cloned());
+        }
+        if let Some(task_id) = matched_task_id {
+            for item in self.history.iter_mut().rev() {
+                if item.task_id == task_id {
+                    item.was_cancelled = true;
+                    if let Some(ref app) = item.app_id {
+                        cancelled_apps.push(app.clone());
+                    }
+                }
+            }
+        }
+        if found {
+            self.prune_cancelled_apps(&cancelled_apps);
+        }
+        found
     }
 
     /// Returns the most recent non-cancelled browser or default fallback.
@@ -219,6 +393,51 @@ impl TaskContext {
             "edge" => "chrome",
             _ => "edge",
         }
+    }
+
+    #[cfg(test)]
+    pub fn force_stale_for_test(&mut self, age: Duration) {
+        self.updated_at = Some(Instant::now().checked_sub(age).unwrap_or_else(Instant::now));
+    }
+
+    fn has_non_cancelled_app(&self, app_id: &str) -> bool {
+        self.turns
+            .iter()
+            .any(|t| !t.was_cancelled && t.resolved_apps.iter().any(|a| a == app_id))
+            || self
+                .history
+                .iter()
+                .any(|h| !h.was_cancelled && h.app_id.as_deref() == Some(app_id))
+    }
+
+    fn prune_cancelled_apps(&mut self, cancelled_apps: &[String]) {
+        if cancelled_apps.is_empty() {
+            return;
+        }
+        let still_active: Vec<String> = cancelled_apps
+            .iter()
+            .filter(|app| self.has_non_cancelled_app(app))
+            .cloned()
+            .collect();
+        self.recent_apps.retain(|app| {
+            !cancelled_apps.iter().any(|c| c == app) || still_active.iter().any(|s| s == app)
+        });
+        if let Some(ref current) = self.active_app
+            && cancelled_apps.iter().any(|c| c == current)
+            && !still_active.iter().any(|s| s == current)
+        {
+            self.active_app = self.recent_apps.back().cloned();
+        }
+    }
+}
+
+fn clamp_text(input: &str) -> String {
+    if input.len() <= MAX_FIELD_CHARS {
+        return input.to_string();
+    }
+    match input.char_indices().nth(MAX_FIELD_CHARS) {
+        Some((byte_idx, _)) => input[..byte_idx].to_string(),
+        None => input.to_string(),
     }
 }
 
@@ -245,5 +464,233 @@ fn hex_nibble(n: u8) -> char {
         0..=9 => (b'0' + n) as char,
         10..=15 => (b'A' + (n - 10)) as char,
         _ => '0',
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounded_window_eviction_and_field_truncation() {
+        let mut ctx = TaskContext::default();
+        let long_transcript = "a".repeat(MAX_FIELD_CHARS + 120);
+        let long_utf8_query = "₹".repeat(MAX_FIELD_CHARS + 25);
+
+        for i in 1..=12u64 {
+            let app = format!("app_{i}");
+            ctx.record_turn(
+                long_transcript.clone(),
+                Some(i),
+                vec![app.clone()],
+                Some(long_utf8_query.clone()),
+                Some(AiDestination::SearchEngine),
+                false,
+            );
+            ctx.push_history(TaskHistoryEntry {
+                task_id: i,
+                utterance: long_transcript.clone(),
+                app_id: Some(app),
+                browser_id: None,
+                query: Some(long_utf8_query.clone()),
+                destination: Some(AiDestination::SearchEngine),
+                was_cancelled: false,
+            });
+        }
+
+        assert_eq!(ctx.turns().len(), MAX_HISTORY_ENTRIES);
+        assert_eq!(ctx.history().len(), MAX_HISTORY_ENTRIES);
+        assert_eq!(ctx.recent_apps().len(), MAX_HISTORY_ENTRIES);
+
+        let first_turn = ctx.turns().front().unwrap();
+        assert_eq!(first_turn.task_id, Some(5));
+        assert_eq!(first_turn.transcript.chars().count(), MAX_FIELD_CHARS);
+        assert_eq!(
+            first_turn.resolved_query.as_ref().unwrap().chars().count(),
+            MAX_FIELD_CHARS
+        );
+
+        let first_hist = ctx.history().front().unwrap();
+        assert_eq!(first_hist.task_id, 5);
+        assert_eq!(first_hist.utterance.chars().count(), MAX_FIELD_CHARS);
+        assert_eq!(
+            first_hist.query.as_ref().unwrap().chars().count(),
+            MAX_FIELD_CHARS
+        );
+    }
+
+    #[test]
+    fn turn_id_monotonicity_and_mark_task_cancelled_synchronizes_turns_and_history() {
+        let mut ctx = TaskContext::default();
+        let t1 = ctx.record_turn(
+            "Open Chrome",
+            Some(10),
+            vec!["chrome".to_string()],
+            None,
+            None,
+            false,
+        );
+        ctx.push_history(TaskHistoryEntry {
+            task_id: 10,
+            utterance: "Open Chrome".to_string(),
+            app_id: Some("chrome".to_string()),
+            browser_id: Some("chrome".to_string()),
+            query: None,
+            destination: None,
+            was_cancelled: false,
+        });
+
+        let t2 = ctx.record_turn(
+            "Open Edge",
+            Some(11),
+            vec!["edge".to_string()],
+            None,
+            None,
+            false,
+        );
+        ctx.push_history(TaskHistoryEntry {
+            task_id: 11,
+            utterance: "Open Edge".to_string(),
+            app_id: Some("edge".to_string()),
+            browser_id: Some("edge".to_string()),
+            query: None,
+            destination: None,
+            was_cancelled: false,
+        });
+        ctx.active_app = Some("edge".to_string());
+
+        assert!(t1.0 < t2.0);
+        assert_eq!(ctx.ambiguous_recent_apps(8), vec!["edge", "chrome"]);
+
+        ctx.mark_task_cancelled(11);
+        assert!(ctx.history().back().unwrap().was_cancelled);
+        assert!(ctx.turns().back().unwrap().was_cancelled);
+        assert_eq!(ctx.interrupted_utterance.as_deref(), Some("Open Edge"));
+        assert_eq!(ctx.last_non_cancelled_turn().unwrap().id, t1);
+        assert_eq!(ctx.last_non_cancelled_history().unwrap().task_id, 10);
+        assert_eq!(ctx.ambiguous_recent_apps(8), vec!["chrome"]);
+        assert_eq!(ctx.last_app(), Some("chrome"));
+
+        // Cancelling by TurnId also synchronizes the matching history entry.
+        assert!(ctx.mark_turn_cancelled(t1));
+        assert!(ctx.turns().front().unwrap().was_cancelled);
+        assert!(ctx.history().front().unwrap().was_cancelled);
+        assert!(ctx.ambiguous_recent_apps(8).is_empty());
+        assert!(!ctx.mark_turn_cancelled(TurnId(999)));
+
+        // TurnId remains monotonic across reset().
+        ctx.reset();
+        let t3 = ctx.record_turn("Open Notepad", Some(12), vec![], None, None, false);
+        assert!(t3.0 > t2.0);
+    }
+
+    #[test]
+    fn active_query_and_ai_destination_retained_for_reuse_scenarios() {
+        let mut ctx = TaskContext {
+            active_query: Some("gold rate today".to_string()),
+            active_destination: Some(AiDestination::SearchEngine),
+            active_browser: Some("chrome".to_string()),
+            ..Default::default()
+        };
+
+        assert_eq!(ctx.last_query(), Some("gold rate today"));
+        assert_eq!(ctx.active_destination, Some(AiDestination::SearchEngine));
+        assert_eq!(ctx.preferred_browser("edge"), "chrome");
+        assert_eq!(ctx.alternative_browser("edge"), "edge");
+
+        // Switching to ChatGPT retains the query in context.
+        ctx.active_destination = Some(AiDestination::ChatGpt);
+        assert_eq!(ctx.last_query(), Some("gold rate today"));
+        assert_eq!(
+            ctx.active_destination
+                .unwrap()
+                .url_for_query(ctx.last_query()),
+            "https://chatgpt.com/"
+        );
+
+        // Falls back to most recent non-cancelled turn/history query when active_query is cleared.
+        ctx.active_query = None;
+        ctx.record_turn(
+            "Ask Gemini silver price",
+            Some(1),
+            vec!["chrome".to_string()],
+            Some("silver price".to_string()),
+            Some(AiDestination::Gemini),
+            false,
+        );
+        ctx.record_turn(
+            "Cancelled query",
+            Some(2),
+            vec![],
+            Some("secret ignored".to_string()),
+            None,
+            true,
+        );
+        assert_eq!(ctx.last_query(), Some("silver price"));
+    }
+
+    #[test]
+    fn ambiguous_multi_app_history_vs_unambiguous_single_app() {
+        let mut single = TaskContext::default();
+        single.record_app_focus("notepad");
+        assert_eq!(single.last_app(), Some("notepad"));
+        assert_eq!(single.ambiguous_recent_apps(5), vec!["notepad"]);
+
+        let mut multi = TaskContext::default();
+        multi.record_app_focus("chrome");
+        multi.record_app_focus("edge");
+        assert_eq!(multi.last_app(), Some("edge"));
+        assert_eq!(multi.ambiguous_recent_apps(8), vec!["edge", "chrome"]);
+        assert_eq!(multi.ambiguous_recent_apps(1), vec!["edge"]);
+        assert!(multi.ambiguous_recent_apps(0).is_empty());
+
+        // Re-focusing an earlier app moves it to most recent without duplicating.
+        multi.record_app_focus("chrome");
+        assert_eq!(multi.last_app(), Some("chrome"));
+        assert_eq!(multi.ambiguous_recent_apps(8), vec!["chrome", "edge"]);
+    }
+
+    #[test]
+    fn workflow_tracking_ttl_expiration_and_full_reset() {
+        let mut ctx = TaskContext::default().with_ttl(Duration::ZERO);
+        ctx.set_active_workflow(42);
+        ctx.record_app_focus("vscode");
+        ctx.active_query = Some("rust async".to_string());
+        ctx.active_destination = Some(AiDestination::Gemini);
+        ctx.active_folder = Some("projects".to_string());
+        ctx.active_browser = Some("edge".to_string());
+        assert_eq!(ctx.active_workflow_id, Some(42));
+        assert_eq!(ctx.ttl(), Some(Duration::ZERO));
+
+        // Duration::ZERO expires immediately once touched.
+        assert!(ctx.is_expired());
+        assert!(ctx.expire_if_needed());
+        assert_eq!(ctx.active_workflow_id, None);
+        assert_eq!(ctx.active_app, None);
+        assert_eq!(ctx.active_browser, None);
+        assert_eq!(ctx.active_folder, None);
+        assert_eq!(ctx.active_query, None);
+        assert_eq!(ctx.active_destination, None);
+        assert!(ctx.recent_apps().is_empty());
+        assert!(!ctx.is_expired());
+
+        // Non-zero TTL does not expire while fresh, expires when forced stale.
+        ctx.set_ttl(Some(Duration::from_secs(60)));
+        ctx.set_active_workflow(99);
+        ctx.record_app_focus("chrome");
+        assert!(!ctx.is_expired());
+        assert!(!ctx.expire_if_needed());
+
+        ctx.force_stale_for_test(Duration::from_secs(120));
+        assert!(ctx.is_expired());
+        assert!(ctx.expire_if_needed());
+        assert_eq!(ctx.active_workflow_id, None);
+
+        // clear_active_workflow only clears workflow id.
+        ctx.set_active_workflow(7);
+        ctx.record_app_focus("edge");
+        ctx.clear_active_workflow();
+        assert_eq!(ctx.active_workflow_id, None);
+        assert_eq!(ctx.last_app(), Some("edge"));
     }
 }
