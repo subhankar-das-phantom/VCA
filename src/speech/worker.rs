@@ -1,4 +1,4 @@
-use crate::audio::resampler::{AudioFormatSpec, MonoResampler};
+use crate::audio::resampler::{AudioFormatSpec, MonoResampler, normalize_speech_f32};
 use crate::config::{AudioConfig, SpeechConfig};
 use crate::execution::cancellation::TaskToken;
 use crate::speech::SpeechError;
@@ -353,7 +353,8 @@ fn process_job<V: SpeechVad + ?Sized, E: TranscriptionEngine + ?Sized>(
     }
 
     let t_resamp = Instant::now();
-    let mono_16k = resample_cached(resamplers, job.format, &job.samples_interleaved)?;
+    let mut mono_16k = resample_cached(resamplers, job.format, &job.samples_interleaved)?;
+    normalize_speech_f32(&mut mono_16k);
     let resample_ms = t_resamp.elapsed().as_secs_f64() * 1000.0;
 
     if job.token.is_stale() {

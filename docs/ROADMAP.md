@@ -32,12 +32,12 @@
 
 ---
 
-## Phase 2 — Local Speech Input & VAD (Implemented; Hardware Mic & Physical PTT Pending Manual Verification)
-- [x] `cpal` WASAPI capture (`f32`/`i16`/`i32`/`u16` format negotiation, zero-alloc non-blocking callback) + lock-free `BoundedAudioRing` (`ringbuf`) + `rubato::Fft` 16 kHz mono resampler.
-- [x] `transcribe-rs` (`onnx`, `vad-silero`) + dynamic `ort` (`load-dynamic` loading official MIT `onnxruntime.dll` 1.28.0) preloaded once on dedicated `vca-speech-worker` (`ort_intra_threads = 4`) with Silero VAD v4 (`1.81 MB`, MIT) and Moonshine Tiny INT8 (`~31.9 MB`, MIT).
-- [x] `VoicePipelineCoordinator` wiring `WH_KEYBOARD_LL` press/release + `CancellationController` + `TaskToken` + `VcaSession` finalized-transcript handoff & dictation isolation.
-- [x] Measured Ryzen 5 4600G `--release` WAV benchmarks (cold load, short/medium/long warm STT, VAD, resampling, ring buffer, working-set & private memory).
-- [ ] Manual verification with a connected physical microphone in an interactive desktop session (`vca listen` and `cargo test --test windows_integration live_real_microphone_capture_and_disconnect_recovery live_physical_ptt_to_transcript_workflow -- --ignored --nocapture`). Note: only a virtual `WO Mic Device` endpoint was present during automated testing, and WASAPI capture returned `Access is denied (0x80070005)` in the non-interactive sandbox session.
+## Phase 2 — Local Speech Input & VAD (Implemented & Hardened; Hardware Mic & Physical PTT Pending Manual Verification)
+- [x] `cpal` WASAPI capture (`f32`/`i16`/`i32`/`u16` format negotiation, zero-alloc non-blocking callback, single-retry device recovery, partial-audio disconnect retention, and ring-buffer overflow telemetry) + lock-free `BoundedAudioRing` (`ringbuf`) + `rubato::Fft` 16 kHz mono resampler + DC-offset/conservative gain normalization (`normalize_speech_f32`).
+- [x] `transcribe-rs` (`onnx`, `vad-silero`) + dynamic `ort` (`load-dynamic` loading official MIT `onnxruntime.dll` 1.28.0) on dedicated `vca-speech-worker` (`ort_intra_threads = 4`, lazy initialization + per-format `MonoResampler` cache) with Silero VAD v4 (`1.81 MB`, MIT, pinned SHA-256) and Moonshine Tiny INT8 (`~31.9 MB`, MIT), pre-validated before inference.
+- [x] `VoicePipelineCoordinator` split PTT release lifecycle (`begin_ptt_release` / `finish_ptt_release`) wired into a non-blocking `vca listen` `tokio::select!` loop so `CancelPressed` and `FinishDictationPressed` abort active STT immediately without leaking trailing audio into commands, plus `StageTimestamps` and Win32 `GetProcessTimes` CPU delta telemetry in `vca speech-bench`.
+- [x] Verified on `AMD Ryzen 5 4600G` (`Windows 11`, `--release`): `cargo test` (`50` passed, `0` failed, `6` ignored), live ONNX WAV test (`1` passed), ring buffer push `p50=0.0010 ms`, 3s 48kHz->16kHz resample `p50=1.431 ms`, warm STT `p50=70.57 ms` (~1s, `rtf=0.051`) / `223.56 ms` (~3s, `rtf=0.071`) / `723.59 ms` (~10s, `rtf=0.071`), working set `122.61 MB` / private `102.61 MB`.
+- [ ] Manual verification with a connected physical microphone in an interactive desktop session (`vca listen` and `cargo test --test windows_integration live_real_microphone_capture_and_disconnect_recovery live_physical_ptt_to_transcript_workflow -- --ignored --nocapture`). Note: during automated testing only `Headset (boAt Rockerz 518)` and virtual `Microphone (WO Mic Device)` enumerated, and physical mic / live keyboard PTT remain unverified here.
 
 ---
 

@@ -503,6 +503,10 @@ async fn main() -> Result<()> {
                                     println!("[CANCELLED] active operation aborted");
                                 }
                                 HotkeySignal::FinishDictationPressed => {
+                                    if let Some((_, handle)) = pending_stt.take() {
+                                        handle.abort();
+                                        let _ = coord.on_cancel("dictation exit aborted pending speech");
+                                    }
                                     coord.on_finish_dictation_hotkey();
                                     listener.set_dictation_active(
                                         coord.session.state_machine.is_dictating(),
