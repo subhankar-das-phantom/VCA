@@ -9,11 +9,17 @@ use crate::execution::action::{ActionKind, TaskId};
 use crate::execution::cancellation::CancellationController;
 use crate::execution::engine::ExecutionEngine;
 use crate::execution::result::TaskReport;
-use crate::execution::workflow::{WorkflowCoordinator, WorkflowReport};
+use crate::execution::workflow::{WorkflowCoordinator, WorkflowReport, WorkflowStepState};
 use crate::intent::{DeterministicParser, ParsedIntent};
 use crate::resolver::{ReferenceResolver, ResolutionResult};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+#[derive(Debug, Clone)]
+struct PendingTargetClarification {
+    expected_app_id: Option<String>,
+    remaining_actions: Vec<ActionKind>,
+}
 
 /// Top-level coordinator binding conversation state, bounded context, cancellation,
 /// deterministic command routing, contextual resolution, and workflow execution.
@@ -25,6 +31,7 @@ pub struct VcaSession<P: PlatformAutomation> {
     pub cancellation: CancellationController,
     pub engine: ExecutionEngine<P>,
     pub workflows: WorkflowCoordinator,
+    pending_target_clarification: Option<PendingTargetClarification>,
     next_task_id: AtomicU64,
 }
 
@@ -39,6 +46,7 @@ impl<P: PlatformAutomation> VcaSession<P> {
             cancellation: CancellationController::new(),
             engine,
             workflows: WorkflowCoordinator::new(),
+            pending_target_clarification: None,
             next_task_id: AtomicU64::new(1),
         }
     }
@@ -46,6 +54,19 @@ impl<P: PlatformAutomation> VcaSession<P> {
     /// Processes a resolved text utterance (from Phase 1 CLI/tests or Phase 2 STT).
     pub async fn handle_utterance(&mut self, utterance: &str) -> Result<TaskReport, String> {
         let is_dictating = self.state_machine.is_dictating();
+        let pending_clarification = if !is_dictating
+            && matches!(
+                self.state_machine.state(),
+                ConversationState::WaitingForUser
+            ) {
+            self.pending_target_clarification.take()
+        } else {
+            if !is_dictating {
+                self.pending_target_clarification = None;
+            }
+            None
+        };
+
         if !is_dictating {
             self.context.expire_if_needed();
             self.state_machine
@@ -62,6 +83,59 @@ impl<P: PlatformAutomation> VcaSession<P> {
         );
 
         let task_id = TaskId(self.next_task_id.fetch_add(1, Ordering::Relaxed));
+
+        if let Some(pending) = pending_clarification {
+            if let ParsedIntent::Actions { ref actions, .. } = parsed
+                && actions
+                    .iter()
+                    .any(|a| matches!(a, ActionKind::CancelTask { .. }))
+            {
+                let new_gen = self
+                    .workflows
+                    .cancel_active(&self.cancellation, "user cancelled target clarification");
+                self.context.clear_active_workflow();
+                self.state_machine.cancel();
+                return Ok(TaskReport {
+                    task_id,
+                    generation: new_gen,
+                    outcomes: Vec::new(),
+                    cancelled: true,
+                    blocked_reason: None,
+                    confirmation_prompt: None,
+                });
+            }
+
+            if !is_superseding_command_during_clarification(&parsed, utterance) {
+                let hint = clean_target_clarification_hint(utterance);
+                if hint.is_empty() {
+                    self.pending_target_clarification = Some(pending);
+                    self.state_machine
+                        .transition(ConversationState::WaitingForUser);
+                    return Err(
+                        "Please name the target field (for example, 'address bar') or say 'cancel'."
+                            .to_string(),
+                    );
+                }
+
+                let mut resumed_actions = Vec::with_capacity(pending.remaining_actions.len() + 2);
+                if let Some(ref app_id) = pending.expected_app_id
+                    && self.registry.resolve_app(app_id).is_some()
+                {
+                    resumed_actions.push(ActionKind::FocusApplication {
+                        app_id: app_id.clone(),
+                    });
+                }
+                resumed_actions.push(ActionKind::FocusControl {
+                    label_hint: hint,
+                    expected_app_id: pending.expected_app_id,
+                });
+                resumed_actions.extend(pending.remaining_actions);
+
+                return Ok(self
+                    .execute_planned_workflow(task_id, utterance, resumed_actions, false)
+                    .await);
+            }
+        }
 
         match parsed {
             ParsedIntent::DictationText(text) => {
@@ -153,46 +227,14 @@ impl<P: PlatformAutomation> VcaSession<P> {
                             self.context.active_destination = Some(dest);
                         }
 
-                        let (plan, token) = self.workflows.begin_workflow(
-                            utterance,
-                            cmd.actions.clone(),
-                            cmd.supersedes_active,
-                            &self.cancellation,
-                        );
-                        self.context.set_active_workflow(plan.id.0);
-                        self.record_context_from_actions(task_id, utterance, &cmd.actions);
-
-                        let wants_dictation = cmd
-                            .actions
-                            .iter()
-                            .any(|a| matches!(a, ActionKind::EnterDictation { .. }));
-                        let exits_dictation = cmd
-                            .actions
-                            .iter()
-                            .any(|a| matches!(a, ActionKind::ExitDictation));
-
-                        self.state_machine.transition(ConversationState::Executing);
-                        let wf_report = self
-                            .workflows
-                            .execute_plan(
-                                &self.engine,
+                        Ok(self
+                            .execute_planned_workflow(
                                 task_id,
-                                plan,
-                                &self.registry,
-                                &self.cancellation,
-                                &token,
+                                utterance,
+                                cmd.actions,
+                                cmd.supersedes_active,
                             )
-                            .await;
-                        self.context.clear_active_workflow();
-
-                        if wf_report.task_report.cancelled {
-                            self.context.mark_task_cancelled(task_id.0);
-                        }
-                        Ok(self.finalize_workflow_report(
-                            wf_report,
-                            wants_dictation,
-                            exits_dictation,
-                        ))
+                            .await)
                     }
                     ResolutionResult::NeedsClarification(msg) => {
                         self.state_machine
@@ -246,13 +288,103 @@ impl<P: PlatformAutomation> VcaSession<P> {
                 .message
                 .contains("multiple plausible editable controls")
             {
+                self.capture_pending_target_clarification();
                 self.state_machine
                     .transition(ConversationState::WaitingForUser);
             } else {
+                self.pending_target_clarification = None;
                 self.state_machine.fail(last.message.clone());
             }
         }
         report
+    }
+
+    async fn execute_planned_workflow(
+        &mut self,
+        task_id: TaskId,
+        utterance: &str,
+        actions: Vec<ActionKind>,
+        supersedes_active: bool,
+    ) -> TaskReport {
+        let (plan, token) = self.workflows.begin_workflow(
+            utterance,
+            actions.clone(),
+            supersedes_active,
+            &self.cancellation,
+        );
+        self.context.set_active_workflow(plan.id.0);
+        self.record_context_from_actions(task_id, utterance, &actions);
+
+        let wants_dictation = actions
+            .iter()
+            .any(|a| matches!(a, ActionKind::EnterDictation { .. }));
+        let exits_dictation = actions
+            .iter()
+            .any(|a| matches!(a, ActionKind::ExitDictation));
+
+        self.state_machine.transition(ConversationState::Executing);
+        let wf_report = self
+            .workflows
+            .execute_plan(
+                &self.engine,
+                task_id,
+                plan,
+                &self.registry,
+                &self.cancellation,
+                &token,
+            )
+            .await;
+        self.context.clear_active_workflow();
+
+        if wf_report.task_report.cancelled {
+            self.context.mark_task_cancelled(task_id.0);
+        }
+        self.finalize_workflow_report(wf_report, wants_dictation, exits_dictation)
+    }
+
+    fn capture_pending_target_clarification(&mut self) {
+        let Some(failed_plan) = self.workflows.last_failed_plan() else {
+            return;
+        };
+        let Some(failed_idx) = failed_plan
+            .steps
+            .iter()
+            .position(|s| s.state == WorkflowStepState::Failed)
+        else {
+            return;
+        };
+        let mut remaining: Vec<ActionKind> = failed_plan.steps[failed_idx..]
+            .iter()
+            .map(|s| s.action.clone())
+            .collect();
+        if matches!(remaining.first(), Some(ActionKind::FocusControl { .. })) {
+            remaining.remove(0);
+        }
+        if remaining.is_empty() {
+            return;
+        }
+        let expected_app_id = remaining
+            .iter()
+            .find_map(|a| match a {
+                ActionKind::TypeText {
+                    expected_app_id, ..
+                }
+                | ActionKind::SubmitPrompt { expected_app_id }
+                | ActionKind::FocusControl {
+                    expected_app_id, ..
+                }
+                | ActionKind::PressKey {
+                    expected_app_id, ..
+                } => expected_app_id.clone(),
+                ActionKind::EnterDictation { target_app_id } => target_app_id.clone(),
+                _ => None,
+            })
+            .or_else(|| self.context.active_app.clone());
+
+        self.pending_target_clarification = Some(PendingTargetClarification {
+            expected_app_id,
+            remaining_actions: remaining,
+        });
     }
 
     fn record_context_from_actions(
@@ -372,4 +504,75 @@ fn extract_ai_query_if_present(utterance: &str) -> Option<String> {
         }
     }
     None
+}
+
+fn is_superseding_command_during_clarification(parsed: &ParsedIntent, utterance: &str) -> bool {
+    if matches!(parsed, ParsedIntent::ContinueLastTask) {
+        return true;
+    }
+    let lower = utterance.trim().to_ascii_lowercase();
+    let command_prefixes = [
+        "open ",
+        "launch ",
+        "start ",
+        "close ",
+        "quit ",
+        "exit ",
+        "shut down ",
+        "switch to ",
+        "navigate ",
+        "go to ",
+        "type ",
+        "insert ",
+        "press ",
+        "hit ",
+        "search for ",
+        "google ",
+        "delete ",
+        "enter dictation",
+        "start dictation",
+        "dictate",
+    ];
+    command_prefixes.iter().any(|p| lower.starts_with(p))
+}
+
+fn clean_target_clarification_hint(utterance: &str) -> String {
+    let trimmed = utterance
+        .trim()
+        .trim_end_matches(['.', '!', '?', ',', ';'])
+        .trim();
+    let mut words: Vec<&str> = trimmed.split_whitespace().collect();
+    while let Some(first) = words.first() {
+        let lower = first.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "please"
+                | "use"
+                | "target"
+                | "select"
+                | "pick"
+                | "choose"
+                | "focus"
+                | "on"
+                | "in"
+                | "into"
+                | "at"
+                | "to"
+                | "the"
+                | "a"
+                | "an"
+        ) {
+            words.remove(0);
+        } else {
+            break;
+        }
+    }
+    while let Some(last) = words.last() {
+        if matches!(last.to_ascii_lowercase().as_str(), "please" | "field") && words.len() > 1 {
+            words.pop();
+        } else {
+            break;
+        }
+    }
+    words.join(" ")
 }

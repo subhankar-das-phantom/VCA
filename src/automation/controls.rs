@@ -158,9 +158,28 @@ impl EditableControlValidator {
                 });
             }
 
+            let token_matches: Vec<EditableControlInfo> = valid
+                .iter()
+                .filter(|c| matches_hint_tokens(c, hint))
+                .cloned()
+                .collect();
+            if token_matches.len() == 1 {
+                return Ok(EditableResolution::Selected(token_matches[0].clone()));
+            }
+            if token_matches.len() > 1 {
+                return Ok(EditableResolution::Ambiguous {
+                    prompt: format_ambiguous_prompt(&selector.app_id, Some(hint), &token_matches),
+                    candidates: token_matches,
+                });
+            }
+
             let rejected_matching: Vec<String> = controls
                 .iter()
-                .filter(|c| matches_hint_exact(c, hint) || matches_hint_partial(c, hint))
+                .filter(|c| {
+                    matches_hint_exact(c, hint)
+                        || matches_hint_partial(c, hint)
+                        || matches_hint_tokens(c, hint)
+                })
                 .filter_map(|c| {
                     Self::rejection_reason(c, selector.allow_password_fields)
                         .map(|reason| format!("{}: {reason}", Self::describe_control(c)))
@@ -481,6 +500,24 @@ fn matches_hint_partial(control: &EditableControlInfo, hint: &str) -> bool {
             .automation_id
             .to_ascii_lowercase()
             .contains(&hint_lower)
+}
+
+fn normalized_words(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect()
+}
+
+fn matches_hint_tokens(control: &EditableControlInfo, hint: &str) -> bool {
+    let hint_tokens = normalized_words(hint);
+    if hint_tokens.is_empty() {
+        return false;
+    }
+    let name_tokens = normalized_words(&control.name);
+    let aid_tokens = normalized_words(&control.automation_id);
+    hint_tokens.iter().all(|ht| name_tokens.contains(ht))
+        || hint_tokens.iter().all(|ht| aid_tokens.contains(ht))
 }
 
 fn find_single_rejected_candidate<'a>(
@@ -896,6 +933,45 @@ mod tests {
             EditableControlValidator::resolve_candidates(&[c1, c2_focused], &selector).unwrap();
         assert!(matches!(
             res_double_focused,
+            EditableResolution::Ambiguous { .. }
+        ));
+    }
+
+    #[test]
+    fn token_hint_matches_natural_field_phrases_without_guessing() {
+        let doc = EditableControlInfo {
+            control_type: "Document".to_string(),
+            ..base_control("Search icon")
+        };
+        let omnibox = base_control("Address and search bar");
+        let mut combo = EditableControlInfo {
+            control_type: "ComboBox".to_string(),
+            ..base_control("Ask Google")
+        };
+        combo.is_keyboard_focusable = true;
+        let controls = vec![doc, omnibox.clone(), combo];
+
+        // Spoken phrase "address bar" matches "Address and search bar" by tokens cleanly.
+        let address_hint = EditableTargetSelector {
+            app_id: "chrome".to_string(),
+            label_hint: Some("address bar".to_string()),
+            prefer_focused: false,
+            allow_password_fields: false,
+        };
+        assert_eq!(
+            EditableControlValidator::resolve_candidates(&controls, &address_hint).unwrap(),
+            EditableResolution::Selected(omnibox)
+        );
+
+        // Broad hint "search" matches two candidates and stays Ambiguous.
+        let broad_hint = EditableTargetSelector {
+            app_id: "chrome".to_string(),
+            label_hint: Some("search".to_string()),
+            prefer_focused: false,
+            allow_password_fields: false,
+        };
+        assert!(matches!(
+            EditableControlValidator::resolve_candidates(&controls, &broad_hint).unwrap(),
             EditableResolution::Ambiguous { .. }
         ));
     }

@@ -194,6 +194,7 @@ impl SafetyPolicy {
             }
 
             ActionKind::FocusApplication { .. }
+            | ActionKind::FocusControl { .. }
             | ActionKind::SearchWeb { .. }
             | ActionKind::ClickElement { .. }
             | ActionKind::TypeText { .. }
@@ -321,6 +322,7 @@ fn action_tag(action: &ActionKind) -> &'static str {
         ActionKind::OpenApplication { .. } => "OPEN_APPLICATION",
         ActionKind::CloseApplication { .. } => "CLOSE_APPLICATION",
         ActionKind::FocusApplication { .. } => "FOCUS_APPLICATION",
+        ActionKind::FocusControl { .. } => "FOCUS_CONTROL",
         ActionKind::OpenFolder { .. } => "OPEN_FOLDER",
         ActionKind::OpenFile { .. } => "OPEN_FILE",
         ActionKind::SearchWeb { .. } => "SEARCH_WEB",

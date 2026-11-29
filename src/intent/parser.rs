@@ -395,6 +395,17 @@ fn parse_single_clause(
                 app_id: app.id.clone(),
             }]);
         }
+        let clean_control =
+            clean_target_phrase_preserve_case(&strip_leading_articles_norm(target.trim()));
+        if !clean_control.is_empty()
+            && !is_target_pronoun(&clean_control.to_ascii_lowercase())
+            && ((in_chain && active_app.is_some()) || is_explicit_control_phrase(&clean_control))
+        {
+            return Some(vec![ActionKind::FocusControl {
+                label_hint: clean_control,
+                expected_app_id: active_app.map(str::to_string),
+            }]);
+        }
     }
 
     // Close application ("close chrome", "quit notepad", "exit edge", "shut down chrome").
@@ -1192,6 +1203,9 @@ fn ensure_readiness_before_input_actions(actions: Vec<ActionKind>) -> Vec<Action
             ActionKind::TypeText {
                 expected_app_id, ..
             }
+            | ActionKind::FocusControl {
+                expected_app_id, ..
+            }
             | ActionKind::PressKey {
                 expected_app_id, ..
             }
@@ -1248,6 +1262,16 @@ fn starts_with_payload_verb(lower: &str) -> bool {
 
 fn is_browser_id(id: &str) -> bool {
     matches!(id, "chrome" | "edge" | "firefox")
+}
+
+fn is_explicit_control_phrase(phrase: &str) -> bool {
+    let lower = phrase.to_ascii_lowercase();
+    lower.split_whitespace().any(|w| {
+        matches!(
+            w,
+            "bar" | "box" | "field" | "input" | "prompt" | "editor" | "omnibox" | "textarea"
+        )
+    })
 }
 
 fn is_finish_dictation_phrase(norm: &str) -> bool {

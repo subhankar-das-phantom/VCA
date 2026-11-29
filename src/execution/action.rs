@@ -162,6 +162,10 @@ pub enum ActionKind {
     FocusApplication {
         app_id: String,
     },
+    FocusControl {
+        label_hint: String,
+        expected_app_id: Option<String>,
+    },
     OpenFolder {
         target: String,
     },

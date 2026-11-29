@@ -267,6 +267,11 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                 }
                 Ok(())
             }
+            ActionKind::FocusControl { label_hint, .. } if label_hint.trim().is_empty() => {
+                Err(ExecutionError::Validation(
+                    "cannot focus control with empty target hint".to_string(),
+                ))
+            }
             ActionKind::TypeText { text, .. } if text.is_empty() => Err(
                 ExecutionError::Validation("cannot type empty text".to_string()),
             ),
@@ -338,6 +343,28 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                     }
                 };
                 Ok((format!("Focused {}", app.display_name), status))
+            }
+
+            ActionKind::FocusControl {
+                label_hint,
+                expected_app_id,
+            } => {
+                let expected = self.resolve_expected_query(expected_app_id.as_deref(), registry);
+                let control_label = self.focus_editable_control_with_uia(
+                    expected.as_ref(),
+                    expected_app_id.as_deref(),
+                    label_hint,
+                    token,
+                )?;
+                record.timestamps.native_api_returned_at = Some(Instant::now());
+                Ok((
+                    format!("Focused target field '{control_label}'"),
+                    VerificationStatus::Verified {
+                        detail: format!(
+                            "foreground window, editability & focus verified for '{control_label}'"
+                        ),
+                    },
+                ))
             }
 
             ActionKind::CloseApplication { app_id } => {
@@ -453,6 +480,7 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                     expected.as_ref(),
                     expected_app_id.as_deref(),
                     None,
+                    None,
                     token,
                 )?;
                 self.platform.type_text(text, expected.as_ref())?;
@@ -486,6 +514,7 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                     expected.as_ref(),
                     expected_app_id.as_deref(),
                     Some(IdePromptRole::ChatPromptInput),
+                    None,
                     token,
                 )?;
                 let enter = KeyChord {
@@ -590,18 +619,49 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
             .map(|app| app.to_window_query(None))
     }
 
+    fn focus_editable_control_with_uia(
+        &self,
+        expected: Option<&WindowQuery>,
+        expected_app_id: Option<&str>,
+        label_hint: &str,
+        token: &TaskToken,
+    ) -> Result<String, ExecutionError> {
+        if self.platform.uia_backend().is_none() {
+            return Err(AutomationError::NativeFailure {
+                op: "FocusControl",
+                detail: "UI Automation backend is unavailable on this platform".to_string(),
+            }
+            .into());
+        }
+        self.verify_editable_target_with_uia(
+            expected,
+            expected_app_id,
+            None,
+            Some(label_hint),
+            token,
+        )?
+        .ok_or_else(|| {
+            AutomationError::NativeFailure {
+                op: "FocusControl",
+                detail: "target field focus requires foreground verification".to_string(),
+            }
+            .into()
+        })
+    }
+
     fn verify_editable_target_with_uia(
         &self,
         expected: Option<&WindowQuery>,
         expected_app_id: Option<&str>,
         requested_ide_role: Option<IdePromptRole>,
+        label_hint: Option<&str>,
         token: &TaskToken,
-    ) -> Result<(), ExecutionError> {
-        if !self.general.verify_foreground_before_typing {
-            return Ok(());
+    ) -> Result<Option<String>, ExecutionError> {
+        if !self.general.verify_foreground_before_typing && label_hint.is_none() {
+            return Ok(None);
         }
         let Some(uia) = self.platform.uia_backend() else {
-            return Ok(());
+            return Ok(None);
         };
 
         let win =
@@ -617,14 +677,14 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                 ide_kind,
                 &controls,
                 requested_ide_role,
-                None,
+                label_hint,
             ) {
                 IdePromptResolution::Selected(ctrl) => {
                     EditableControlValidator::validate_control(&ctrl, false)?;
                     if !ctrl.has_keyboard_focus {
                         uia.focus_control(&ctrl, &options, Some(token))?;
                     }
-                    Ok(())
+                    Ok(Some(EditableControlValidator::control_label(&ctrl)))
                 }
                 IdePromptResolution::Ambiguous { prompt, .. } => {
                     Err(AutomationError::AmbiguousTarget {
@@ -640,10 +700,14 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
             };
         }
 
+        let clean_hint = label_hint
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         let selector = EditableTargetSelector {
             app_id: app_label.clone(),
-            label_hint: None,
-            prefer_focused: true,
+            prefer_focused: clean_hint.is_none(),
+            label_hint: clean_hint,
             allow_password_fields: false,
         };
         let (_win, resolution, _all) = EditableControlValidator::discover_and_resolve(
@@ -659,7 +723,7 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                 if !ctrl.has_keyboard_focus {
                     uia.focus_control(&ctrl, &options, Some(token))?;
                 }
-                Ok(())
+                Ok(Some(EditableControlValidator::control_label(&ctrl)))
             }
             EditableResolution::Ambiguous { prompt, .. } => Err(AutomationError::AmbiguousTarget {
                 app: app_label,

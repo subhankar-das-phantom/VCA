@@ -948,3 +948,247 @@ fn test6_validator_and_ide_resolver_bounded_latency_smoke() {
         stats.p95_ms
     );
 }
+
+// ---------------------------------------------------------------------------
+// Test 7: Interactive ambiguity clarification & explicit FocusControl recovery
+// ---------------------------------------------------------------------------
+
+struct AmbiguousUiaBackend {
+    controls: std::sync::Mutex<Vec<EditableControlInfo>>,
+}
+
+impl UiAutomationBackend for AmbiguousUiaBackend {
+    fn discover_editable_controls(
+        &self,
+        _hwnd: isize,
+        _options: &UiaSearchOptions,
+        _token: Option<&vca::execution::cancellation::TaskToken>,
+    ) -> Result<Vec<EditableControlInfo>, AutomationError> {
+        Ok(self.controls.lock().unwrap().clone())
+    }
+
+    fn focused_control(
+        &self,
+        _hwnd: isize,
+        _options: &UiaSearchOptions,
+        _token: Option<&vca::execution::cancellation::TaskToken>,
+    ) -> Result<Option<EditableControlInfo>, AutomationError> {
+        Ok(self
+            .controls
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|c| c.has_keyboard_focus)
+            .cloned())
+    }
+
+    fn focus_control(
+        &self,
+        target: &EditableControlInfo,
+        _options: &UiaSearchOptions,
+        _token: Option<&vca::execution::cancellation::TaskToken>,
+    ) -> Result<EditableControlInfo, AutomationError> {
+        let mut guard = self.controls.lock().unwrap();
+        let mut updated = None;
+        for ctrl in guard.iter_mut() {
+            let matched = ctrl.name == target.name && ctrl.control_type == target.control_type;
+            ctrl.has_keyboard_focus = matched;
+            if matched {
+                updated = Some(ctrl.clone());
+            }
+        }
+        updated.ok_or_else(|| AutomationError::FocusVerificationFailed {
+            title: target.name.clone(),
+        })
+    }
+}
+
+struct MultiControlMockPlatform {
+    inner: Arc<MockPlatform>,
+    uia: AmbiguousUiaBackend,
+}
+
+impl MultiControlMockPlatform {
+    fn new_chrome_new_tab() -> Arc<Self> {
+        let inner = MockPlatform::new();
+        let search_icon = EditableControlInfo {
+            control_type: "Document".to_string(),
+            ..make_edit_control("Search icon", "ntp-doc", false)
+        };
+        let omnibox = make_edit_control("Address and search bar", "omnibox", false);
+        let ask_google = EditableControlInfo {
+            control_type: "ComboBox".to_string(),
+            ..make_edit_control("Ask Google", "ask-google", false)
+        };
+        Arc::new(Self {
+            inner,
+            uia: AmbiguousUiaBackend {
+                controls: std::sync::Mutex::new(vec![search_icon, omnibox, ask_google]),
+            },
+        })
+    }
+}
+
+impl PlatformAutomation for MultiControlMockPlatform {
+    fn capabilities(&self) -> PlatformCapabilities {
+        let mut caps = self.inner.capabilities();
+        caps.can_read_accessibility_tree = true;
+        caps
+    }
+
+    fn launch_application(
+        &self,
+        executable: &Path,
+        args: &[String],
+    ) -> Result<LaunchResult, AutomationError> {
+        self.inner.launch_application(executable, args)
+    }
+
+    fn open_folder(&self, path: &Path) -> Result<(), AutomationError> {
+        self.inner.open_folder(path)
+    }
+
+    fn open_file(&self, path: &Path) -> Result<(), AutomationError> {
+        self.inner.open_file(path)
+    }
+
+    fn enumerate_windows(&self) -> Result<Vec<WindowInfo>, AutomationError> {
+        self.inner.enumerate_windows()
+    }
+
+    fn foreground_window(&self) -> Result<Option<WindowInfo>, AutomationError> {
+        self.inner.foreground_window()
+    }
+
+    fn focus_window(&self, hwnd: isize) -> Result<WindowInfo, AutomationError> {
+        self.inner.focus_window(hwnd)
+    }
+
+    fn close_window(&self, hwnd: isize) -> Result<(), AutomationError> {
+        self.inner.close_window(hwnd)
+    }
+
+    fn type_text(
+        &self,
+        text: &str,
+        expected_target: Option<&WindowQuery>,
+    ) -> Result<(), AutomationError> {
+        self.inner.type_text(text, expected_target)
+    }
+
+    fn press_key(
+        &self,
+        chord: &KeyChord,
+        expected_target: Option<&WindowQuery>,
+    ) -> Result<(), AutomationError> {
+        self.inner.press_key(chord, expected_target)
+    }
+
+    fn uia_backend(&self) -> Option<&dyn UiAutomationBackend> {
+        Some(&self.uia)
+    }
+}
+
+#[tokio::test]
+async fn test7_ambiguous_controls_request_clarification_then_resume_typing_and_enter() {
+    let platform = MultiControlMockPlatform::new_chrome_new_tab();
+    let reg = build_test_registry(Some(&std::env::temp_dir()));
+    let mut session = VcaSession::new(platform.clone(), default_test_config(), reg);
+
+    // 1. Ambiguous Chrome New Tab refuses to guess and enters WaitingForUser.
+    let first = session
+        .handle_utterance("Open Chrome then type what's the gold rate today then press enter")
+        .await
+        .expect("workflow returns ambiguity report cleanly");
+    assert_eq!(
+        session.state_machine.state(),
+        ConversationState::WaitingForUser
+    );
+    let last_outcome = first.outcomes.last().expect("has TypeText failure");
+    assert!(
+        last_outcome
+            .message
+            .contains("multiple plausible editable controls")
+    );
+    let pre_calls = platform.inner.take_calls();
+    assert!(
+        !pre_calls
+            .iter()
+            .any(|c| matches!(c, RecordedCall::TypeText(_) | RecordedCall::PressKey(_))),
+        "must not type or press Enter before target field clarification"
+    );
+
+    // 2. Naming the field clarifies unambiguously, focuses it, types, and presses Enter.
+    let resumed = session
+        .handle_utterance("address bar")
+        .await
+        .expect("clarification resumes pending actions cleanly");
+    assert!(
+        resumed.outcomes.iter().all(|o| o.is_completed()),
+        "resumed clarification steps must all succeed: {:?}",
+        resumed.outcomes
+    );
+    assert_eq!(session.state_machine.state(), ConversationState::Idle);
+    let calls = platform.inner.take_calls();
+    assert!(
+        calls.contains(&RecordedCall::TypeText(
+            "what's the gold rate today".to_string()
+        )),
+        "expected clarified TypeText call, got {:?}",
+        calls
+    );
+    assert!(
+        calls.contains(&RecordedCall::PressKey("Enter".to_string())),
+        "expected trailing PressKey(Enter) call, got {:?}",
+        calls
+    );
+}
+
+#[tokio::test]
+async fn test7_explicit_focus_control_and_cancel_clarification() {
+    let platform = MultiControlMockPlatform::new_chrome_new_tab();
+    let reg = build_test_registry(Some(&std::env::temp_dir()));
+    let mut session = VcaSession::new(platform.clone(), default_test_config(), reg);
+
+    // Cancel during WaitingForUser clears pending typing cleanly.
+    let _ = session
+        .handle_utterance("Open Chrome then type hello world then press enter")
+        .await
+        .unwrap();
+    assert_eq!(
+        session.state_machine.state(),
+        ConversationState::WaitingForUser
+    );
+    let _ = platform.inner.take_calls();
+
+    let cancelled = session.handle_utterance("cancel").await.unwrap();
+    assert!(cancelled.cancelled);
+    let cancel_calls = platform.inner.take_calls();
+    assert!(
+        !cancel_calls
+            .iter()
+            .any(|c| matches!(c, RecordedCall::TypeText(_) | RecordedCall::PressKey(_)))
+    );
+
+    // Single-shot explicit focus target inside compound command works directly.
+    let platform2 = MultiControlMockPlatform::new_chrome_new_tab();
+    let mut session2 = VcaSession::new(
+        platform2.clone(),
+        default_test_config(),
+        build_test_registry(Some(&std::env::temp_dir())),
+    );
+    let direct = session2
+        .handle_utterance(
+            "Open Chrome then focus the address bar then type rust lang then press enter",
+        )
+        .await
+        .unwrap();
+    assert!(
+        direct.outcomes.iter().all(|o| o.is_completed()),
+        "explicit focus-control chain should succeed: {:?}",
+        direct.outcomes
+    );
+    let calls2 = platform2.inner.take_calls();
+    assert!(calls2.contains(&RecordedCall::TypeText("rust lang".to_string())));
+    assert!(calls2.contains(&RecordedCall::PressKey("Enter".to_string())));
+}
