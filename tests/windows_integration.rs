@@ -395,7 +395,12 @@ mod win_tests {
 
         if rep.outcomes[2].is_completed() {
             // Active unlocked desktop: verify TypeText and PressKey(Enter) completed.
-            assert_eq!(rep.outcomes.len(), 5);
+            assert_eq!(
+                rep.outcomes.len(),
+                5,
+                "expected 5 completed outcomes on active unlocked desktop; got {:?}",
+                rep.outcomes
+            );
             assert!(
                 rep.outcomes[3].is_completed(),
                 "TypeText: {:?}",

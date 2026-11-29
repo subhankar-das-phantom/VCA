@@ -1149,7 +1149,14 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                 }
                 _ => crate::automation::platform::UiaSearchOptions::default(),
             };
-            let controls = uia.discover_editable_controls(win.hwnd, &options, Some(token))?;
+            let controls = Self::discover_controls_with_mount_settle(
+                self.platform.as_ref(),
+                uia,
+                win.hwnd,
+                expected,
+                &options,
+                token,
+            )?;
             return match IdeTargetResolver::resolve_prompt_control_with_intent(
                 ide_kind,
                 &controls,
@@ -1221,6 +1228,42 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                 "CDP browser controller is not configured on this execution engine".to_string(),
             ))
         })
+    }
+
+    fn discover_controls_with_mount_settle(
+        platform: &P,
+        uia: &dyn crate::automation::platform::UiAutomationBackend,
+        hwnd: isize,
+        expected: Option<&WindowQuery>,
+        options: &crate::automation::platform::UiaSearchOptions,
+        token: &TaskToken,
+    ) -> Result<Vec<crate::automation::platform::EditableControlInfo>, ExecutionError> {
+        // Newly opened WinUI 3 / Electron windows often expose their top-level HWND briefly
+        // before child XAML/DOM editors populate in UIA; retry boundedly only when empty.
+        let max_attempts = 6usize;
+        for attempt in 0..max_attempts {
+            if token.is_stale() {
+                return Err(ExecutionError::Cancelled(
+                    "cancelled during UIA editable control settle".to_string(),
+                ));
+            }
+            let controls = uia.discover_editable_controls(hwnd, options, Some(token))?;
+            if !controls.is_empty() || attempt + 1 == max_attempts {
+                return Ok(controls);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            let win_now = EditableControlValidator::verify_foreground_window(platform, expected)?;
+            if win_now.hwnd != hwnd {
+                return Err(AutomationError::WrongForegroundWindow {
+                    expected: expected
+                        .map(|q| q.app_id.clone())
+                        .unwrap_or_else(|| format!("hwnd:{hwnd}")),
+                    actual: format!("{} ({})", win_now.process_name, win_now.title),
+                }
+                .into());
+            }
+        }
+        Ok(Vec::new())
     }
 
     async fn verify_browser_foreground_guard(
