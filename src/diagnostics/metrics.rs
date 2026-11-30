@@ -121,12 +121,35 @@ pub struct ProcessMemoryMetrics {
 /// Queries current process memory via Win32 `GetProcessMemoryInfo`.
 #[cfg(target_os = "windows")]
 pub fn sample_process_memory() -> ProcessMemoryMetrics {
-    use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
     use windows::Win32::System::Threading::GetCurrentProcess;
+    sample_handle_memory(unsafe { GetCurrentProcess() })
+}
+
+/// Queries an arbitrary process's memory (`WorkingSetSize` + `PrivateUsage`) by PID.
+#[cfg(target_os = "windows")]
+pub fn sample_pid_memory(pid: u32) -> ProcessMemoryMetrics {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ,
+    };
+
+    let Ok(handle) =
+        (unsafe { OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, false, pid) })
+    else {
+        return ProcessMemoryMetrics::default();
+    };
+    let metrics = sample_handle_memory(handle);
+    let _ = unsafe { CloseHandle(handle) };
+    metrics
+}
+
+#[cfg(target_os = "windows")]
+fn sample_handle_memory(handle: windows::Win32::Foundation::HANDLE) -> ProcessMemoryMetrics {
+    use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
 
     let mut counters = PROCESS_MEMORY_COUNTERS_EX::default();
     let cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
-    let ok = unsafe { GetProcessMemoryInfo(GetCurrentProcess(), (&raw mut counters).cast(), cb) };
+    let ok = unsafe { GetProcessMemoryInfo(handle, (&raw mut counters).cast(), cb) };
     if ok.is_ok() {
         const MB: f64 = 1024.0 * 1024.0;
         ProcessMemoryMetrics {
@@ -140,6 +163,11 @@ pub fn sample_process_memory() -> ProcessMemoryMetrics {
 
 #[cfg(not(target_os = "windows"))]
 pub fn sample_process_memory() -> ProcessMemoryMetrics {
+    ProcessMemoryMetrics::default()
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn sample_pid_memory(_pid: u32) -> ProcessMemoryMetrics {
     ProcessMemoryMetrics::default()
 }
 
@@ -160,8 +188,28 @@ fn filetime_to_ms(ft: windows::Win32::Foundation::FILETIME) -> f64 {
 /// Queries current process CPU times via Win32 `GetProcessTimes`.
 #[cfg(target_os = "windows")]
 pub fn sample_process_cpu() -> ProcessCpuMetrics {
+    use windows::Win32::System::Threading::GetCurrentProcess;
+    sample_handle_cpu(unsafe { GetCurrentProcess() })
+}
+
+/// Queries an arbitrary process's CPU times by PID via Win32 `GetProcessTimes`.
+#[cfg(target_os = "windows")]
+pub fn sample_pid_cpu(pid: u32) -> ProcessCpuMetrics {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_INFORMATION};
+
+    let Ok(handle) = (unsafe { OpenProcess(PROCESS_QUERY_INFORMATION, false, pid) }) else {
+        return ProcessCpuMetrics::default();
+    };
+    let metrics = sample_handle_cpu(handle);
+    let _ = unsafe { CloseHandle(handle) };
+    metrics
+}
+
+#[cfg(target_os = "windows")]
+fn sample_handle_cpu(handle: windows::Win32::Foundation::HANDLE) -> ProcessCpuMetrics {
     use windows::Win32::Foundation::FILETIME;
-    use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+    use windows::Win32::System::Threading::GetProcessTimes;
 
     let mut creation = FILETIME::default();
     let mut exit = FILETIME::default();
@@ -170,7 +218,7 @@ pub fn sample_process_cpu() -> ProcessCpuMetrics {
 
     let ok = unsafe {
         GetProcessTimes(
-            GetCurrentProcess(),
+            handle,
             &raw mut creation,
             &raw mut exit,
             &raw mut kernel,
@@ -193,5 +241,10 @@ pub fn sample_process_cpu() -> ProcessCpuMetrics {
 
 #[cfg(not(target_os = "windows"))]
 pub fn sample_process_cpu() -> ProcessCpuMetrics {
+    ProcessCpuMetrics::default()
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn sample_pid_cpu(_pid: u32) -> ProcessCpuMetrics {
     ProcessCpuMetrics::default()
 }

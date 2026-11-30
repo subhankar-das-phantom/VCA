@@ -16,8 +16,10 @@ use crate::browser::models::{
 use crate::browser::navigation::{BrowserNavigator, build_search_url};
 use crate::browser::readiness::BrowserReadinessWaiter;
 use crate::browser::targets::BrowserTargetManager;
+use crate::browser::transport::{BrowserTransportKind, NativeMessagingCdpTransport};
 use crate::execution::action::ScrollDirection;
 use crate::execution::cancellation::TaskToken;
+use crate::native_messaging::DEFAULT_PIPE_NAME;
 use crate::safety::{QuarantinedText, UntrustedDataGuard, UntrustedSource};
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -31,6 +33,7 @@ const MAX_TARGET_PROBES: usize = 4;
 struct ControllerState {
     manager: Option<BrowserManager>,
     transport: Option<Arc<dyn CdpTransport>>,
+    transport_kind: Option<BrowserTransportKind>,
     browser: Option<BrowserKind>,
     cdp_session_id: Option<String>,
     active_target: Option<BrowserTargetIdentity>,
@@ -44,6 +47,7 @@ pub struct BrowserController {
     op_timeout: Duration,
     search_url_template: String,
     allow_managed_launch: bool,
+    native_messaging_pipe: Option<String>,
 }
 
 impl std::fmt::Debug for BrowserController {
@@ -52,6 +56,7 @@ impl std::fmt::Debug for BrowserController {
             .field("connect_timeout", &self.connect_timeout)
             .field("op_timeout", &self.op_timeout)
             .field("allow_managed_launch", &self.allow_managed_launch)
+            .field("native_messaging_pipe", &self.native_messaging_pipe)
             .finish()
     }
 }
@@ -66,6 +71,7 @@ impl BrowserController {
             op_timeout: Duration::from_millis(op_timeout_ms.max(100)),
             search_url_template: "https://www.google.com/search?q={query}".to_string(),
             allow_managed_launch: true,
+            native_messaging_pipe: Some(DEFAULT_PIPE_NAME.to_string()),
         }
     }
 
@@ -81,6 +87,7 @@ impl BrowserController {
             state: Mutex::new(ControllerState {
                 manager: None,
                 transport: Some(transport),
+                transport_kind: Some(BrowserTransportKind::ExternalLoopbackCdp),
                 browser: Some(browser),
                 cdp_session_id,
                 active_target: Some(initial_target),
@@ -90,7 +97,24 @@ impl BrowserController {
             op_timeout,
             search_url_template: "https://www.google.com/search?q={query}".to_string(),
             allow_managed_launch: false,
+            native_messaging_pipe: None,
         }
+    }
+
+    /// Configures a custom Native Messaging pipe name (or disables it with `None`).
+    pub fn with_native_messaging_pipe(mut self, pipe_name: Option<String>) -> Self {
+        self.native_messaging_pipe = pipe_name;
+        self
+    }
+
+    /// Returns the active `BrowserTransportKind`, if connected.
+    pub async fn transport_kind(&self) -> Option<BrowserTransportKind> {
+        let guard = self.state.lock().await;
+        guard
+            .transport
+            .as_ref()
+            .filter(|t| t.connection_state() == BrowserConnectionState::Connected)
+            .and(guard.transport_kind)
     }
 
     /// Returns false when pinned strictly to an injected transport (e.g. `for_transport`).
@@ -174,9 +198,9 @@ impl BrowserController {
         Ok((transport, session_id, target, browser, self.op_timeout))
     }
 
-    /// Probes and attaches to an already-running loopback CDP session (either VCA's persistent
-    /// profile or the user's running Chrome/Edge if `chrome://inspect/#remote-debugging` / port
-    /// `9222` is enabled) WITHOUT spawning any new browser process.
+    /// Probes and attaches to an already-running browser session WITHOUT spawning any new browser process.
+    /// For Chrome, checks the VCA Extension Native Messaging bridge first (zero external CDP approval dialogs),
+    /// then falls back to existing loopback CDP (`DevToolsActivePort` / `127.0.0.1:9222`).
     pub async fn try_connect_existing(
         &self,
         browser: BrowserKind,
@@ -198,6 +222,53 @@ impl BrowserController {
 
         if !self.allow_managed_launch {
             return Ok(None);
+        }
+
+        if browser == BrowserKind::Chrome
+            && let Some(ref pipe_name) = self.native_messaging_pipe
+        {
+            let nm_transport = Arc::new(NativeMessagingCdpTransport::new(
+                pipe_name.clone(),
+                self.op_timeout,
+            ));
+            if nm_transport.probe_status(Some(token)).await.is_ok() {
+                let transport: Arc<dyn CdpTransport> = nm_transport;
+                let targets = BrowserTargetManager::new(Arc::clone(&transport));
+                let navigator = BrowserNavigator::new(Arc::clone(&transport), self.op_timeout);
+                match attach_verified_target(
+                    &transport,
+                    &targets,
+                    &navigator,
+                    self.op_timeout,
+                    token,
+                )
+                .await
+                {
+                    Ok((tab, cdp_session_id)) => {
+                        store_connected_session_with_kind(
+                            &mut guard,
+                            browser,
+                            None,
+                            transport,
+                            BrowserTransportKind::NativeMessagingExtension,
+                            &tab,
+                            cdp_session_id,
+                        );
+                        tracing::info!(
+                            tab_id = %tab.tab_id,
+                            "connected to normal Chrome profile via VCA Extension Native Messaging"
+                        );
+                        return Ok(Some(tab));
+                    }
+                    Err(err @ BrowserError::Cancelled(_)) => return Err(err),
+                    Err(err) => {
+                        tracing::debug!(
+                            error = %err,
+                            "Native Messaging bridge responded to GetStatus but tab attach failed; falling back to loopback CDP probe"
+                        );
+                    }
+                }
+            }
         }
 
         let mut probe_cfg = BrowserLaunchConfig::new(browser, None);
@@ -241,15 +312,53 @@ impl BrowserController {
         let (tab, cdp_session_id) =
             attach_verified_target(&transport, &targets, &navigator, self.op_timeout, token)
                 .await?;
-        store_connected_session(
+        store_connected_session_with_kind(
             &mut guard,
             browser,
             session.managed_by_vca.then_some(mgr),
             transport,
+            BrowserTransportKind::ExternalLoopbackCdp,
             &tab,
             cdp_session_id,
         );
 
+        Ok(Some(tab))
+    }
+
+    /// Explicitly probes and attaches via the Chrome Extension Native Messaging bridge.
+    pub async fn try_connect_native_messaging(
+        &self,
+        token: &TaskToken,
+    ) -> Result<Option<BrowserTab>, BrowserError> {
+        if token.is_stale() {
+            return Err(BrowserError::Cancelled(
+                "native messaging attach cancelled".to_string(),
+            ));
+        }
+        let Some(ref pipe_name) = self.native_messaging_pipe else {
+            return Ok(None);
+        };
+        let nm_transport = Arc::new(NativeMessagingCdpTransport::new(
+            pipe_name.clone(),
+            self.op_timeout,
+        ));
+        nm_transport.probe_status(Some(token)).await?;
+        let transport: Arc<dyn CdpTransport> = nm_transport;
+        let targets = BrowserTargetManager::new(Arc::clone(&transport));
+        let navigator = BrowserNavigator::new(Arc::clone(&transport), self.op_timeout);
+        let (tab, cdp_session_id) =
+            attach_verified_target(&transport, &targets, &navigator, self.op_timeout, token)
+                .await?;
+        let mut guard = self.state.lock().await;
+        store_connected_session_with_kind(
+            &mut guard,
+            BrowserKind::Chrome,
+            None,
+            transport,
+            BrowserTransportKind::NativeMessagingExtension,
+            &tab,
+            cdp_session_id,
+        );
         Ok(Some(tab))
     }
 
@@ -973,6 +1082,26 @@ fn store_connected_session(
     tab: &BrowserTab,
     cdp_session_id: String,
 ) {
+    store_connected_session_with_kind(
+        guard,
+        browser,
+        managed_mgr,
+        transport,
+        BrowserTransportKind::ExternalLoopbackCdp,
+        tab,
+        cdp_session_id,
+    );
+}
+
+fn store_connected_session_with_kind(
+    guard: &mut ControllerState,
+    browser: BrowserKind,
+    managed_mgr: Option<BrowserManager>,
+    transport: Arc<dyn CdpTransport>,
+    transport_kind: BrowserTransportKind,
+    tab: &BrowserTab,
+    cdp_session_id: String,
+) {
     let mut identity = identity_from_tab(tab, Some(cdp_session_id.clone()));
     if identity.origin.is_empty() && !identity.url.is_empty() {
         identity.origin = extract_origin(&identity.url);
@@ -981,6 +1110,7 @@ fn store_connected_session(
         guard.manager = Some(mgr);
     }
     guard.transport = Some(transport);
+    guard.transport_kind = Some(transport_kind);
     guard.browser = Some(browser);
     guard.cdp_session_id = Some(cdp_session_id);
     guard.active_target = Some(identity);

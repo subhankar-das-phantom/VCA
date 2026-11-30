@@ -5,11 +5,12 @@ pub mod llama_server;
 pub mod schema;
 pub mod validator;
 
+pub use crate::config::ReasoningConfig;
 pub use action_proposal::{
     ActionProposal, ProposalStatus, ProposedAction, ProposedActionKind, ProposedArguments,
     ValidatedProposal,
 };
-pub use crate::config::ReasoningConfig;
+pub use context::{MAX_SYSTEM_PROMPT_TOKENS_ESTIMATE, ReasoningContext};
 pub use contracts::{
     ReasoningCandidate, ReasoningContextSummary, ReasoningError, ReasoningFuture, ReasoningHealth,
     ReasoningProvider, ReasoningRequest, ReasoningResponse, ReasoningTelemetry,

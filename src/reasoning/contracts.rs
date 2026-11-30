@@ -57,7 +57,7 @@ pub enum ReasoningError {
 }
 
 /// Runtime health snapshot for the local reasoning provider.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ReasoningHealth {
     pub available: bool,
     pub ready: bool,
@@ -65,19 +65,6 @@ pub struct ReasoningHealth {
     pub model_path: Option<PathBuf>,
     pub pid: Option<u32>,
     pub last_error: Option<String>,
-}
-
-impl Default for ReasoningHealth {
-    fn default() -> Self {
-        Self {
-            available: false,
-            ready: false,
-            endpoint: None,
-            model_path: None,
-            pid: None,
-            last_error: None,
-        }
-    }
 }
 
 /// Bounded context snapshot extracted from `TaskContext`, `ApplicationRegistry`,
@@ -142,7 +129,10 @@ pub trait ReasoningProvider: Send + Sync {
 
     fn health(&self) -> ReasoningFuture<'_, ReasoningHealth>;
 
-    fn warm_up<'a>(&'a self, token: &'a TaskToken) -> ReasoningFuture<'a, Result<(), ReasoningError>>;
+    fn warm_up<'a>(
+        &'a self,
+        token: &'a TaskToken,
+    ) -> ReasoningFuture<'a, Result<(), ReasoningError>>;
 
     fn propose_actions(
         &self,

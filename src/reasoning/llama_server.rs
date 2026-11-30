@@ -1729,12 +1729,13 @@ mod tests {
         assert_eq!(raw.prompt_tokens, Some(42));
         assert_eq!(raw.completion_tokens, Some(9));
 
-        // 2. Verify propose_actions routes raw_output through validate_proposal_json (Wave 1 stub).
+        // 2. Verify propose_actions routes raw_output through real validate_proposal_json
+        // (empty actions for status=resolved violates schema invariant).
         let err = manager
             .propose_actions(test_request(token, Duration::from_secs(2)))
             .await
             .unwrap_err();
-        assert!(matches!(err, ReasoningError::InvalidJson(_)));
+        assert!(matches!(err, ReasoningError::SchemaViolation(_)));
 
         server_task.await.unwrap();
     }

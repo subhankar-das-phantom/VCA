@@ -16,10 +16,15 @@ use crate::execution::workflow::{
     WorkflowStepState,
 };
 use crate::intent::{DeterministicParser, ParsedIntent};
-use crate::reasoning::ReasoningProvider;
+use crate::reasoning::{
+    ReasoningContext, ReasoningError, ReasoningProvider, ReasoningRequest, ReasoningTelemetry,
+    ValidatedProposal, validate_proposal_with_registry,
+};
 use crate::resolver::{ReferenceResolver, ResolutionResult};
+use crate::safety::{SafetyPolicy, SafetyVerdict};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 #[derive(Debug, Clone)]
 pub struct PendingConfirmation {
@@ -62,6 +67,7 @@ pub struct VcaSession<P: PlatformAutomation> {
     pending_confirmation: Option<PendingConfirmation>,
     last_authorized_workflow: Option<(WorkflowId, u64, String)>,
     reasoning: Option<Arc<dyn ReasoningProvider>>,
+    last_reasoning_telemetry: Option<ReasoningTelemetry>,
     next_task_id: AtomicU64,
 }
 
@@ -80,6 +86,7 @@ impl<P: PlatformAutomation> VcaSession<P> {
             pending_confirmation: None,
             last_authorized_workflow: None,
             reasoning: None,
+            last_reasoning_telemetry: None,
             next_task_id: AtomicU64::new(1),
         }
     }
@@ -108,6 +115,7 @@ impl<P: PlatformAutomation> VcaSession<P> {
             pending_confirmation: None,
             last_authorized_workflow: None,
             reasoning: None,
+            last_reasoning_telemetry: None,
             next_task_id: AtomicU64::new(1),
         }
     }
@@ -126,6 +134,11 @@ impl<P: PlatformAutomation> VcaSession<P> {
     /// Returns the currently attached optional reasoning provider, if any.
     pub fn reasoning_provider(&self) -> Option<&Arc<dyn ReasoningProvider>> {
         self.reasoning.as_ref()
+    }
+
+    /// Returns telemetry from the most recent Phase 6 reasoning invocation, if any.
+    pub fn last_reasoning_telemetry(&self) -> Option<&ReasoningTelemetry> {
+        self.last_reasoning_telemetry.as_ref()
     }
 
     /// Returns true if a control-target clarification is currently pending user input.
@@ -501,18 +514,235 @@ impl<P: PlatformAutomation> VcaSession<P> {
     /// and reference resolution cannot resolve a non-dictation utterance.
     async fn try_reasoning_fallback(
         &mut self,
-        _task_id: TaskId,
-        _utterance: &str,
+        task_id: TaskId,
+        utterance: &str,
         is_dictating: bool,
     ) -> Option<Result<TaskReport, String>> {
         if is_dictating || self.state_machine.is_dictating() {
             return None;
         }
-        let provider = self.reasoning.as_ref()?;
+        let provider = self.reasoning.as_ref()?.clone();
         if !provider.is_enabled() {
             return None;
         }
-        None
+
+        let summary = ReasoningContext::from_session_context(
+            &self.context,
+            &self.registry,
+            &self.workflows,
+            None,
+            Some(utterance),
+            self.context.interrupted_utterance.as_deref(),
+        );
+        let reasoning_token = self
+            .cancellation
+            .begin_task(Some("phase6 reasoning fallback"));
+        let timeout = Duration::from_millis(provider.config().request_timeout_ms.max(250));
+        let request = ReasoningRequest {
+            utterance: utterance.to_string(),
+            context: summary,
+            token: reasoning_token.clone(),
+            timeout,
+        };
+
+        let response = match provider.propose_actions(request).await {
+            Ok(resp) => resp,
+            Err(ReasoningError::Cancelled(reason)) => {
+                let _ = reason;
+                self.state_machine.cancel();
+                return Some(Ok(TaskReport {
+                    task_id,
+                    generation: reasoning_token.generation,
+                    outcomes: Vec::new(),
+                    cancelled: true,
+                    blocked_reason: None,
+                    confirmation_prompt: None,
+                }));
+            }
+            Err(ReasoningError::Disabled(_)) => return None,
+            Err(err) => {
+                let msg = err.to_string();
+                self.state_machine.fail(msg.clone());
+                return Some(Err(msg));
+            }
+        };
+
+        self.last_reasoning_telemetry = Some(response.telemetry.clone());
+
+        if reasoning_token.is_stale() {
+            self.state_machine.cancel();
+            return Some(Ok(TaskReport {
+                task_id,
+                generation: reasoning_token.generation,
+                outcomes: Vec::new(),
+                cancelled: true,
+                blocked_reason: None,
+                confirmation_prompt: None,
+            }));
+        }
+
+        // Stage: strict entity validation & ActionKind conversion (never execute partial/malformed output).
+        let validated = match validate_proposal_with_registry(
+            &response.candidate.proposal,
+            &self.registry,
+            &self.config.general.default_browser,
+        ) {
+            Ok(v) => v,
+            Err(err) => {
+                let msg = err.to_string();
+                self.state_machine.fail(msg.clone());
+                return Some(Err(msg));
+            }
+        };
+
+        match validated {
+            ValidatedProposal::NeedsClarification(msg) => {
+                self.state_machine
+                    .transition(ConversationState::WaitingForUser);
+                Some(Err(msg))
+            }
+            ValidatedProposal::Unsupported(msg) | ValidatedProposal::Failed(msg) => {
+                self.state_machine.fail(msg.clone());
+                Some(Err(msg))
+            }
+            ValidatedProposal::Resolved {
+                actions,
+                continue_workflow,
+            } => {
+                if reasoning_token.is_stale() {
+                    self.state_machine.cancel();
+                    return Some(Ok(TaskReport {
+                        task_id,
+                        generation: reasoning_token.generation,
+                        outcomes: Vec::new(),
+                        cancelled: true,
+                        blocked_reason: None,
+                        confirmation_prompt: None,
+                    }));
+                }
+
+                if continue_workflow {
+                    if self.workflows.resumable_plan().is_some() {
+                        self.state_machine.transition(ConversationState::Executing);
+                        if let Some(wf_report) = self
+                            .workflows
+                            .continue_resumable(
+                                &self.engine,
+                                task_id,
+                                &self.registry,
+                                &self.cancellation,
+                            )
+                            .await
+                        {
+                            self.context.clear_active_workflow();
+                            return Some(Ok(
+                                self.finalize_workflow_report(wf_report, false, false, None)
+                            ));
+                        }
+                    }
+                    if let Some(last_utterance) = self.context.interrupted_utterance.take() {
+                        return Some(Box::pin(self.handle_utterance(&last_utterance)).await);
+                    }
+                    let msg = "no interrupted task available to continue".to_string();
+                    self.state_machine.fail(msg.clone());
+                    return Some(Err(msg));
+                }
+
+                if actions
+                    .iter()
+                    .any(|a| matches!(a, ActionKind::CancelTask { .. }))
+                {
+                    let new_gen = self
+                        .workflows
+                        .cancel_active(&self.cancellation, "user stop/cancel");
+                    self.context.clear_active_workflow();
+                    if let Some(prev_id) = self.context.last_task_id {
+                        self.context.mark_task_cancelled(prev_id);
+                    }
+                    self.state_machine.cancel();
+                    return Some(Ok(TaskReport {
+                        task_id,
+                        generation: new_gen,
+                        outcomes: Vec::new(),
+                        cancelled: true,
+                        blocked_reason: None,
+                        confirmation_prompt: None,
+                    }));
+                }
+
+                // Stage: reference resolution
+                let resolved_actions = match ReferenceResolver::resolve_intent(
+                    &ParsedIntent::Actions {
+                        actions,
+                        supersedes_active: false,
+                    },
+                    &self.context,
+                    &self.registry,
+                    &self.config.general.default_browser,
+                ) {
+                    ResolutionResult::Resolved(cmd) => cmd.actions,
+                    ResolutionResult::NeedsClarification(msg) => {
+                        self.state_machine
+                            .transition(ConversationState::WaitingForUser);
+                        return Some(Err(msg));
+                    }
+                    ResolutionResult::NotFound => {
+                        let msg = "could not resolve reasoning proposal from context".to_string();
+                        self.state_machine.fail(msg.clone());
+                        return Some(Err(msg));
+                    }
+                };
+
+                // Stage: authoritative SafetyPolicy check (refuse any plan with a Blocked step upfront).
+                let plan_safety = SafetyPolicy::evaluate_plan(
+                    &resolved_actions,
+                    &self.config.safety,
+                    &self.registry,
+                );
+                if plan_safety.blocked_count > 0 {
+                    let blocked_reason = plan_safety
+                        .verdicts
+                        .into_iter()
+                        .find_map(|v| match v {
+                            SafetyVerdict::Blocked { reason } => Some(reason),
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| "action blocked by SafetyPolicy".to_string());
+                    self.state_machine.fail(blocked_reason.clone());
+                    return Some(Ok(TaskReport {
+                        task_id,
+                        generation: reasoning_token.generation,
+                        outcomes: Vec::new(),
+                        cancelled: false,
+                        blocked_reason: Some(blocked_reason),
+                        confirmation_prompt: None,
+                    }));
+                }
+
+                if reasoning_token.is_stale() {
+                    self.state_machine.cancel();
+                    return Some(Ok(TaskReport {
+                        task_id,
+                        generation: reasoning_token.generation,
+                        outcomes: Vec::new(),
+                        cancelled: true,
+                        blocked_reason: None,
+                        confirmation_prompt: None,
+                    }));
+                }
+
+                // Stage: WorkflowCoordinator + ExecutionEngine (handles RequiresConfirmation & pinning).
+                Some(Ok(self
+                    .execute_planned_workflow_with_pinned(
+                        task_id,
+                        utterance,
+                        resolved_actions,
+                        false,
+                        None,
+                    )
+                    .await))
+            }
+        }
     }
 
     fn finalize_workflow_report(

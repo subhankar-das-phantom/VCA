@@ -633,6 +633,27 @@ async function handleSendCdpCommand(cmd) {
     };
   }
 
+  if (method === "Target.createTarget") {
+    const cdpParams = isPlainObject(cmd.params) ? cmd.params : {};
+    const targetUrl = typeof cdpParams.url === "string" ? cdpParams.url.trim() : "";
+    if (
+      targetUrl.length > 0 &&
+      !targetUrl.startsWith("http://") &&
+      !targetUrl.startsWith("https://") &&
+      targetUrl !== "about:blank"
+    ) {
+      return {
+        ok: false,
+        code: NM_ERROR.INTERNAL_PAGE_BLOCKED,
+        message: "Target.createTarget only allows http://, https://, or about:blank URLs",
+      };
+    }
+    const created = await chrome.tabs.create(
+      targetUrl.length > 0 ? { url: targetUrl } : {}
+    );
+    return { ok: true, result: { targetId: String(created.id) } };
+  }
+
   const tabId = parseNumericTabId(cmd.tab_id);
   if (tabId === null) {
     return {
@@ -640,6 +661,33 @@ async function handleSendCdpCommand(cmd) {
       code: NM_ERROR.TAB_NOT_FOUND,
       message: `invalid tab_id '${cmd.tab_id}'`,
     };
+  }
+
+  if (method === "Target.activateTarget") {
+    try {
+      await chrome.tabs.update(tabId, { active: true });
+      return { ok: true, result: {} };
+    } catch {
+      return {
+        ok: false,
+        code: NM_ERROR.TAB_NOT_FOUND,
+        message: `tab '${tabId}' not found`,
+      };
+    }
+  }
+
+  if (method === "Target.closeTarget") {
+    try {
+      await safeDetachTab(tabId);
+      await chrome.tabs.remove(tabId);
+      return { ok: true, result: { success: true } };
+    } catch {
+      return {
+        ok: false,
+        code: NM_ERROR.TAB_NOT_FOUND,
+        message: `tab '${tabId}' not found`,
+      };
+    }
   }
 
   let tab;

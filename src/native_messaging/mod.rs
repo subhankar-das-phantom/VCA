@@ -2,8 +2,8 @@ pub mod host;
 pub mod protocol;
 
 pub use host::{
-    DEFAULT_PIPE_NAME, NativeMessagingBridgeClient, NativeMessagingHost, install_native_messaging_host,
-    native_messaging_manifest_path, run_native_messaging_host_stdio,
+    DEFAULT_PIPE_NAME, NativeMessagingBridgeClient, NativeMessagingHost,
+    install_native_messaging_host, native_messaging_manifest_path, run_native_messaging_host_stdio,
 };
 pub use protocol::{
     MAX_NM_MESSAGE_BYTES, NM_PROTOCOL_VERSION, NmCommand, NmError, NmErrorCode, NmRequest,

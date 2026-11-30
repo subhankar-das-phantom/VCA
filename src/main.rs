@@ -11,10 +11,11 @@ use vca::browser::interaction::BrowserInteractor;
 use vca::browser::{
     BrowserController, BrowserElementHint, BrowserKind, BrowserTargetIdentity, MockCdpTransport,
 };
-use vca::config::{load_applications_config, load_vca_config};
+use vca::config::{VcaConfig, load_applications_config, load_vca_config};
 use vca::diagnostics::{compute_stats_ms, init_tracing, sample_process_cpu, sample_process_memory};
 use vca::execution::action::{ActionKind, TaskId};
 use vca::planner::VcaSession;
+use vca::reasoning::{LlamaServerManager, ReasoningProvider};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -105,6 +106,38 @@ enum Commands {
     },
     /// Start the live global push-to-talk voice agent loop.
     Listen,
+    /// Install Chrome Native Messaging host manifest and register HKCU registry key.
+    InstallNmHost {
+        #[arg(long)]
+        exe_path: Option<PathBuf>,
+        #[arg(long)]
+        extension_id: Option<String>,
+    },
+    /// Run Chrome Native Messaging stdio <-> local named pipe bridge host.
+    NmHost {
+        #[arg(long)]
+        pipe: Option<String>,
+    },
+    /// Inspect local Phase 6 reasoning configuration, llama-server binary, and GGUF model status.
+    ReasoningStatus,
+    /// Benchmark Phase 6 local reasoning model cold start, warm-up, first-token/full latency, memory, CPU, and accuracy.
+    ReasoningBench {
+        #[arg(long, default_value_t = 5)]
+        iterations: usize,
+        #[arg(long)]
+        model: Option<PathBuf>,
+        #[arg(long)]
+        threads: Option<u32>,
+        #[arg(long)]
+        ctx_size: Option<u32>,
+    },
+    /// Verify Phase 6 Chrome Extension + Native Messaging bridge against a running Chrome profile.
+    ChromeBridgeTest {
+        #[arg(long)]
+        live: bool,
+        #[arg(long)]
+        pipe: Option<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -117,6 +150,15 @@ enum ModelCommands {
 
 #[tokio::main(worker_threads = 4)]
 async fn main() -> Result<()> {
+    // Chrome launches Native Messaging hosts with `chrome-extension://<id>/` in argv without
+    // subcommand flags; enter stdio bridge immediately without writing banners to stdout.
+    if std::env::args().any(|a| a.starts_with("chrome-extension://")) {
+        vca::native_messaging::run_native_messaging_host_stdio(None)
+            .await
+            .map_err(|e| anyhow::anyhow!(e))?;
+        return Ok(());
+    }
+
     let cli = Cli::parse();
     let config = load_vca_config(cli.config.as_deref())?;
     init_tracing(&config.diagnostics.log_level);
@@ -182,8 +224,13 @@ async fn main() -> Result<()> {
                 5_000,
                 config.general.window_wait_timeout_ms.max(4_000),
             ));
-            let mut session =
-                VcaSession::new_with_browser(Arc::clone(&platform), config, registry, browser);
+            let mut session = VcaSession::new_with_browser(
+                Arc::clone(&platform),
+                config.clone(),
+                registry,
+                browser,
+            );
+            attach_optional_reasoning(&mut session, &config);
             let res = session.handle_utterance(&utterance).await;
             if cli.json {
                 match res {
@@ -231,9 +278,14 @@ async fn main() -> Result<()> {
                 5_000,
                 config.general.window_wait_timeout_ms.max(4_000),
             ));
-            let mut session =
-                VcaSession::new_with_browser(Arc::clone(&platform), config, registry, browser);
-            println!("VCA Phase 5 Interactive Shell (type 'quit' to exit)");
+            let mut session = VcaSession::new_with_browser(
+                Arc::clone(&platform),
+                config.clone(),
+                registry,
+                browser,
+            );
+            attach_optional_reasoning(&mut session, &config);
+            println!("VCA Phase 6 Interactive Shell (type 'quit' to exit)");
             let stdin = io::stdin();
             loop {
                 print!("[{}] > ", session.state_machine.state());
@@ -367,8 +419,13 @@ async fn main() -> Result<()> {
                 5_000,
                 config.general.window_wait_timeout_ms.max(4_000),
             ));
-            let session =
-                VcaSession::new_with_browser(Arc::clone(&platform), config, registry, browser);
+            let mut session = VcaSession::new_with_browser(
+                Arc::clone(&platform),
+                config.clone(),
+                registry,
+                browser,
+            );
+            attach_optional_reasoning(&mut session, &config);
             let token = session.cancellation.begin_task(None);
             let outcome = worker.process_audio(samples, spec, token).await?;
             match outcome {
@@ -475,12 +532,13 @@ async fn main() -> Result<()> {
                     5_000,
                     config.general.window_wait_timeout_ms.max(4_000),
                 ));
-                let session = VcaSession::new_with_browser(
+                let mut session = VcaSession::new_with_browser(
                     Arc::clone(&platform),
                     config.clone(),
                     registry,
                     browser,
                 );
+                attach_optional_reasoning(&mut session, &config);
                 let audio = Arc::new(CpalAudioCapture::new());
                 let mut coord = VoicePipelineCoordinator::new(session, audio, worker);
 
@@ -587,9 +645,81 @@ async fn main() -> Result<()> {
                 }
             }
         }
+
+        Commands::InstallNmHost {
+            exe_path,
+            extension_id,
+        } => {
+            let manifest_path = vca::native_messaging::install_native_messaging_host(
+                exe_path,
+                extension_id.as_deref(),
+            )
+            .map_err(|e| anyhow::anyhow!(e))?;
+            println!(
+                "Installed VCA Chrome Native Messaging host manifest: {}",
+                manifest_path.display()
+            );
+            println!(
+                "Registered HKCU\\SOFTWARE\\Google\\Chrome\\NativeMessagingHosts\\{}",
+                vca::native_messaging::VCA_NATIVE_HOST_NAME
+            );
+            println!(
+                "Expected Extension ID: {}",
+                extension_id
+                    .as_deref()
+                    .unwrap_or(vca::native_messaging::VCA_EXTENSION_ID)
+            );
+        }
+
+        Commands::NmHost { pipe } => {
+            vca::native_messaging::run_native_messaging_host_stdio(pipe.as_deref())
+                .await
+                .map_err(|e| anyhow::anyhow!(e))?;
+        }
+
+        Commands::ReasoningStatus => {
+            let manager = LlamaServerManager::new(config.reasoning.clone());
+            let health = manager.health().await;
+            println!("Reasoning enabled in config: {}", config.reasoning.enabled);
+            println!("Model path: {:?}", config.reasoning.model_path);
+            println!(
+                "n_threads={}, ctx_size={}, max_tokens={}, timeout_ms={}, non_thinking={}",
+                config.reasoning.n_threads,
+                config.reasoning.ctx_size,
+                config.reasoning.max_tokens,
+                config.reasoning.request_timeout_ms,
+                config.reasoning.non_thinking_mode
+            );
+            println!("Health: {health:#?}");
+        }
+
+        Commands::ReasoningBench {
+            iterations,
+            model,
+            threads,
+            ctx_size,
+        } => {
+            run_reasoning_benchmark(&config, &registry, iterations, model, threads, ctx_size)
+                .await?;
+        }
+
+        Commands::ChromeBridgeTest { live, pipe } => {
+            run_chrome_bridge_test(live, pipe.as_deref()).await?;
+        }
     }
 
     Ok(())
+}
+
+fn attach_optional_reasoning<P: PlatformAutomation>(
+    session: &mut VcaSession<P>,
+    config: &VcaConfig,
+) {
+    if config.reasoning.enabled {
+        let provider: Arc<dyn ReasoningProvider> =
+            Arc::new(LlamaServerManager::new(config.reasoning.clone()));
+        session.set_reasoning_provider(Some(provider));
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -2069,5 +2199,460 @@ async fn run_unified_benchmark<P: PlatformAutomation + 'static>(
         mem_after.working_set_mb,
         mem_after.private_bytes_mb
     );
+    Ok(())
+}
+
+async fn run_reasoning_benchmark(
+    config: &VcaConfig,
+    registry: &ApplicationRegistry,
+    iterations: usize,
+    model_override: Option<PathBuf>,
+    threads_override: Option<u32>,
+    ctx_override: Option<u32>,
+) -> Result<()> {
+    use std::time::{Duration, Instant};
+    use vca::conversation::TaskContext;
+    use vca::diagnostics::{sample_pid_cpu, sample_pid_memory};
+    use vca::execution::cancellation::CancellationController;
+    use vca::execution::workflow::WorkflowCoordinator;
+    use vca::intent::DeterministicParser;
+    use vca::reasoning::{
+        ProposalStatus, ReasoningContext, ReasoningRequest, ValidatedProposal,
+        validate_proposal_with_registry,
+    };
+
+    let n = iterations.max(1);
+
+    // 1. Measure deterministic parser-only path separately.
+    let ctx_empty = TaskContext::default();
+    let mut parser_samples = Vec::with_capacity(100);
+    for _ in 0..100 {
+        let t0 = Instant::now();
+        let _ = DeterministicParser::parse(
+            "Open Chrome and search for rust async",
+            false,
+            &ctx_empty,
+            registry,
+            &config.general.default_browser,
+        );
+        parser_samples.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    if let Some(st) = compute_stats_ms(&parser_samples) {
+        println!(
+            "Deterministic parser-only (n={}): p50={:.4} ms, p95={:.4} ms, max={:.4} ms",
+            st.count, st.p50_ms, st.p95_ms, st.max_ms
+        );
+    }
+
+    // 2. Configure Phase 6 reasoning runtime.
+    let mut r_cfg = config.reasoning.clone();
+    r_cfg.enabled = true;
+    if let Some(m) = model_override {
+        r_cfg.model_path = m;
+    } else if r_cfg.model_path.as_os_str().is_empty() {
+        r_cfg.model_path = PathBuf::from("models/llm/Qwen3-1.7B-Q4_K_M.gguf");
+    }
+    if let Some(t) = threads_override {
+        r_cfg.n_threads = t;
+    }
+    if let Some(c) = ctx_override {
+        r_cfg.ctx_size = c;
+    }
+
+    println!(
+        "=== Phase 6 Reasoning Benchmark ===\nModel: {}\nConfig: threads={}, ctx_size={}, max_tokens={}, timeout_ms={}, non_thinking={}",
+        r_cfg.model_path.display(),
+        r_cfg.n_threads,
+        r_cfg.ctx_size,
+        r_cfg.max_tokens,
+        r_cfg.request_timeout_ms,
+        r_cfg.non_thinking_mode
+    );
+
+    let manager = LlamaServerManager::new(r_cfg.clone());
+    let cancel = CancellationController::new();
+    let tok = cancel.begin_task(None);
+
+    let t_warm = Instant::now();
+    manager
+        .warm_up(&tok)
+        .await
+        .map_err(|e| anyhow::anyhow!(e))?;
+    let warm_total_ms = t_warm.elapsed().as_secs_f64() * 1000.0;
+
+    let health = manager.health().await;
+    let llama_pid = health.pid;
+    println!(
+        "Cold start + warm-up total: {:.2} ms (pid={:?}, endpoint={:?})",
+        warm_total_ms, llama_pid, health.endpoint
+    );
+    if let Some(pid) = llama_pid {
+        let m = sample_pid_memory(pid);
+        println!(
+            "llama-server memory after warm-up: working_set={:.2} MB, private_bytes={:.2} MB",
+            m.working_set_mb, m.private_bytes_mb
+        );
+    }
+
+    // Build representative benchmark context (includes registered folder if none loaded).
+    let mut bench_apps_cfg = load_applications_config(None)?;
+    if !bench_apps_cfg.folders.contains_key("bharat_billing") {
+        bench_apps_cfg.folders.insert(
+            "bharat_billing".to_string(),
+            vca::config::FolderConfigEntry {
+                display_name: "Bharat Billing".to_string(),
+                aliases: vec!["billing".to_string(), "billing project".to_string()],
+                path: PathBuf::from("."),
+            },
+        );
+    }
+    let discovered = discover_os_apps(&bench_apps_cfg.applications);
+    let bench_registry = ApplicationRegistry::from_config(&bench_apps_cfg, &discovered);
+
+    struct BenchCase {
+        name: &'static str,
+        utterance: &'static str,
+        active_app: Option<&'static str>,
+        active_browser: Option<&'static str>,
+        active_query: Option<&'static str>,
+        recent_apps: Vec<&'static str>,
+        expect_status: ProposalStatus,
+    }
+
+    let cases = [
+        BenchCase {
+            name: "editor_earlier",
+            utterance: "Open the editor I used earlier.",
+            active_app: Some("chrome"),
+            active_browser: Some("chrome"),
+            active_query: None,
+            recent_apps: vec!["vscode", "chrome"],
+            expect_status: ProposalStatus::Resolved,
+        },
+        BenchCase {
+            name: "ask_gemini_same",
+            utterance: "Ask Gemini the same question.",
+            active_app: Some("chrome"),
+            active_browser: Some("chrome"),
+            active_query: Some("gold rate today"),
+            recent_apps: vec!["chrome"],
+            expect_status: ProposalStatus::Resolved,
+        },
+        BenchCase {
+            name: "use_chrome_instead",
+            utterance: "Use Chrome instead.",
+            active_app: Some("edge"),
+            active_browser: Some("edge"),
+            active_query: Some("rust async"),
+            recent_apps: vec!["edge"],
+            expect_status: ProposalStatus::Resolved,
+        },
+        BenchCase {
+            name: "close_current_window",
+            utterance: "Close the current window.",
+            active_app: Some("notepad"),
+            active_browser: None,
+            active_query: None,
+            recent_apps: vec!["notepad"],
+            expect_status: ProposalStatus::Resolved,
+        },
+        BenchCase {
+            name: "billing_project",
+            utterance: "Open my billing project.",
+            active_app: None,
+            active_browser: None,
+            active_query: None,
+            recent_apps: vec![],
+            expect_status: ProposalStatus::Resolved,
+        },
+        BenchCase {
+            name: "put_into_search",
+            utterance: "Put that into the search box.",
+            active_app: Some("chrome"),
+            active_browser: Some("chrome"),
+            active_query: Some("rust tokio"),
+            recent_apps: vec!["chrome"],
+            expect_status: ProposalStatus::Resolved,
+        },
+        BenchCase {
+            name: "continue_previous",
+            utterance: "Continue the previous task.",
+            active_app: Some("chrome"),
+            active_browser: Some("chrome"),
+            active_query: None,
+            recent_apps: vec!["chrome"],
+            expect_status: ProposalStatus::Resolved,
+        },
+        BenchCase {
+            name: "cancel_that",
+            utterance: "Cancel that.",
+            active_app: Some("chrome"),
+            active_browser: Some("chrome"),
+            active_query: None,
+            recent_apps: vec!["chrome"],
+            expect_status: ProposalStatus::Resolved,
+        },
+        BenchCase {
+            name: "compound_launch_search",
+            utterance: "Could you please launch Chrome and look up gold rate today?",
+            active_app: None,
+            active_browser: None,
+            active_query: None,
+            recent_apps: vec![],
+            expect_status: ProposalStatus::Resolved,
+        },
+        BenchCase {
+            name: "ambiguous_editor",
+            utterance: "Open the editor I used earlier.",
+            active_app: Some("chrome"),
+            active_browser: Some("chrome"),
+            active_query: None,
+            recent_apps: vec!["vscode", "antigravity", "chrome"],
+            expect_status: ProposalStatus::NeedsClarification,
+        },
+    ];
+
+    let mut first_token_samples = Vec::new();
+    let mut total_samples = Vec::new();
+    let mut passed_cases = 0usize;
+    let total_cases = cases.len();
+
+    let cpu_before = llama_pid.map(sample_pid_cpu);
+    let wall_before = Instant::now();
+
+    for (idx, case) in cases.iter().enumerate() {
+        let mut ctx = TaskContext::default();
+        ctx.active_app = case.active_app.map(str::to_string);
+        ctx.active_browser = case.active_browser.map(str::to_string);
+        ctx.active_query = case.active_query.map(str::to_string);
+        for app in &case.recent_apps {
+            ctx.record_turn(
+                format!("open {app}"),
+                None,
+                vec![(*app).to_string()],
+                None,
+                None,
+                false,
+            );
+        }
+        let wf = WorkflowCoordinator::new();
+        let summary = ReasoningContext::from_session_context(
+            &ctx,
+            &bench_registry,
+            &wf,
+            None,
+            Some(case.utterance),
+            None,
+        );
+        let req_tok = cancel.begin_task(None);
+        let req = ReasoningRequest {
+            utterance: case.utterance.to_string(),
+            context: summary,
+            token: req_tok,
+            timeout: Duration::from_millis(r_cfg.request_timeout_ms),
+        };
+        match manager.propose_actions(req).await {
+            Ok(resp) => {
+                if let Some(ft) = resp.telemetry.first_token_ms {
+                    first_token_samples.push(ft);
+                }
+                total_samples.push(resp.telemetry.total_ms);
+                let val_res = validate_proposal_with_registry(
+                    &resp.candidate.proposal,
+                    &bench_registry,
+                    &config.general.default_browser,
+                );
+                let status_ok = resp.candidate.proposal.status == case.expect_status;
+                let valid_ok = matches!(
+                    (&val_res, case.expect_status),
+                    (
+                        Ok(ValidatedProposal::Resolved { .. }),
+                        ProposalStatus::Resolved
+                    ) | (
+                        Ok(ValidatedProposal::NeedsClarification(_)),
+                        ProposalStatus::NeedsClarification
+                    )
+                );
+                if status_ok && valid_ok {
+                    passed_cases += 1;
+                }
+                println!(
+                    "  [case {}/{}] {:22} | status={:?} (expect={:?}) | valid={} | ttft={:.1} ms | total={:.1} ms | actions={}",
+                    idx + 1,
+                    total_cases,
+                    case.name,
+                    resp.candidate.proposal.status,
+                    case.expect_status,
+                    valid_ok,
+                    resp.telemetry.first_token_ms.unwrap_or(0.0),
+                    resp.telemetry.total_ms,
+                    resp.candidate.proposal.actions.len()
+                );
+            }
+            Err(err) => {
+                println!(
+                    "  [case {}/{}] {:22} | ERROR: {err}",
+                    idx + 1,
+                    total_cases,
+                    case.name
+                );
+            }
+        }
+    }
+
+    // Additional latency repetitions on a standard compound utterance.
+    for _ in 0..n {
+        let mut ctx = TaskContext::default();
+        ctx.active_app = Some("chrome".to_string());
+        let wf = WorkflowCoordinator::new();
+        let summary = ReasoningContext::from_session_context(
+            &ctx,
+            &bench_registry,
+            &wf,
+            None,
+            Some("Could you open notepad and write hello world"),
+            None,
+        );
+        let req_tok = cancel.begin_task(None);
+        if let Ok(resp) = manager
+            .propose_actions(ReasoningRequest {
+                utterance: "Could you open notepad and write hello world".to_string(),
+                context: summary,
+                token: req_tok,
+                timeout: Duration::from_millis(r_cfg.request_timeout_ms),
+            })
+            .await
+        {
+            if let Some(ft) = resp.telemetry.first_token_ms {
+                first_token_samples.push(ft);
+            }
+            total_samples.push(resp.telemetry.total_ms);
+        }
+    }
+
+    let wall_elapsed_ms = wall_before.elapsed().as_secs_f64() * 1000.0;
+    if let (Some(pid), Some(before)) = (llama_pid, cpu_before) {
+        let after = sample_pid_cpu(pid);
+        let cpu_delta = (after.total_cpu_ms - before.total_cpu_ms).max(0.0);
+        let mem = sample_pid_memory(pid);
+        let logical_cores = std::thread::available_parallelism()
+            .map(|p| p.get() as f64)
+            .unwrap_or(12.0);
+        let cpu_pct_system = if wall_elapsed_ms > 0.0 {
+            (cpu_delta / (wall_elapsed_ms * logical_cores)) * 100.0
+        } else {
+            0.0
+        };
+        println!(
+            "llama-server peak/final memory: working_set={:.2} MB, private_bytes={:.2} MB | CPU time={:.1} ms over {:.1} ms wall ({:.1}% total system CPU)",
+            mem.working_set_mb, mem.private_bytes_mb, cpu_delta, wall_elapsed_ms, cpu_pct_system
+        );
+    }
+
+    if let Some(ft) = compute_stats_ms(&first_token_samples) {
+        println!(
+            "First-token latency (n={}): p50={:.2} ms, p95={:.2} ms, max={:.2} ms",
+            ft.count, ft.p50_ms, ft.p95_ms, ft.max_ms
+        );
+    }
+    if let Some(tot) = compute_stats_ms(&total_samples) {
+        println!(
+            "Full structured response latency (n={}): p50={:.2} ms, p95={:.2} ms, max={:.2} ms",
+            tot.count, tot.p50_ms, tot.p95_ms, tot.max_ms
+        );
+    }
+    println!("Reasoning accuracy check: {passed_cases}/{total_cases} passed");
+
+    let _ = manager.shutdown().await;
+    Ok(())
+}
+
+async fn run_chrome_bridge_test(live: bool, pipe: Option<&str>) -> Result<()> {
+    use std::time::Duration;
+    use vca::browser::discovery::BrowserElementDiscovery;
+    use vca::browser::targets::BrowserTargetManager;
+    use vca::browser::{
+        BrowserController, BrowserElementHint, BrowserTransport, NativeMessagingCdpTransport,
+    };
+    use vca::execution::cancellation::CancellationController;
+
+    let pipe_name = pipe.unwrap_or(vca::native_messaging::DEFAULT_PIPE_NAME);
+    if !live {
+        println!(
+            "Dry-run: pass --live to probe Chrome Extension Native Messaging on '{pipe_name}'."
+        );
+        println!(
+            "Manifest path: {}",
+            vca::native_messaging::native_messaging_manifest_path().display()
+        );
+        return Ok(());
+    }
+
+    let cancel = CancellationController::new();
+    let tok = cancel.begin_task(None);
+    let nm = NativeMessagingCdpTransport::new(pipe_name, Duration::from_secs(5));
+    let status = nm
+        .probe_status(Some(&tok))
+        .await
+        .map_err(|e| anyhow::anyhow!("Native Messaging status failed: {e}"))?;
+    println!("Extension GetStatus OK: {status}");
+
+    let tabs = nm
+        .list_tabs(Some(&tok))
+        .await
+        .map_err(|e| anyhow::anyhow!("ListTabs failed: {e}"))?;
+    println!("Open non-internal Chrome tabs ({}):", tabs.len());
+    for t in &tabs {
+        println!(
+            "  tab_id={} active={} attached={} title=\"{}\" url={}",
+            t.tab_id,
+            t.active,
+            t.session_id.is_some(),
+            t.title,
+            t.url
+        );
+    }
+
+    let ctrl = BrowserController::new(5_000, 5_000)
+        .with_native_messaging_pipe(Some(pipe_name.to_string()));
+    let attached = ctrl
+        .try_connect_native_messaging(&tok)
+        .await
+        .map_err(|e| anyhow::anyhow!("Native Messaging attach failed: {e}"))?
+        .ok_or_else(|| anyhow::anyhow!("No attachable tab returned"))?;
+    println!(
+        "Attached via {:?}: tab_id={} title=\"{}\" url={}",
+        ctrl.transport_kind().await,
+        attached.tab_id,
+        attached.title,
+        attached.url
+    );
+
+    let (transport, sid, target, _, op_timeout) = ctrl
+        .active_cdp_binding()
+        .await
+        .map_err(|e| anyhow::anyhow!("active_cdp_binding failed: {e}"))?;
+    let discovery = BrowserElementDiscovery::new(Arc::clone(&transport));
+    let elements = discovery
+        .discover_elements(Some(&sid), &target, Some(&tok), op_timeout)
+        .await
+        .map_err(|e| anyhow::anyhow!("discover_elements failed: {e}"))?;
+    println!(
+        "Discovered {} accessible/DOM elements on active normal-profile tab (redacted sample):",
+        elements.len()
+    );
+    for el in elements.iter().take(8) {
+        println!(
+            "  role={:?} editable={} enabled={} label=\"{}\"",
+            el.role,
+            el.editable,
+            el.enabled,
+            el.redacted_label()
+        );
+    }
+    let _ = BrowserTargetManager::new(transport);
+    let _ = BrowserElementHint::for_query("search");
+    ctrl.shutdown().await;
+    println!("Detached cleanly from normal Chrome tab.");
     Ok(())
 }

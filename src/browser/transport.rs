@@ -85,7 +85,8 @@ impl ExternalCdpTransport {
         let Some(session) = mgr.try_attach_existing_loopback_cdp(Some(token)).await? else {
             return Ok(None);
         };
-        let client = Arc::new(CdpClient::connect(&session.ws_endpoint, connect_timeout, op_timeout).await?);
+        let client =
+            Arc::new(CdpClient::connect(&session.ws_endpoint, connect_timeout, op_timeout).await?);
         Ok(Some(Self::from_client(
             browser,
             client,
@@ -155,7 +156,10 @@ impl BrowserTransport for ExternalCdpTransport {
                     title,
                     origin: extract_origin(&url),
                     url,
-                    active: info.get("attached").and_then(|v| v.as_bool()).unwrap_or(false),
+                    active: info
+                        .get("attached")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false),
                 });
             }
             Ok(tabs)
@@ -317,13 +321,12 @@ impl BrowserTransport for NativeMessagingCdpTransport {
                 .and_then(|v| v.get("tabs"))
                 .cloned()
                 .unwrap_or_else(|| json!([]));
-            let raw_tabs: Vec<NmTabInfo> = serde_json::from_value(tabs_val).map_err(|err| {
-                BrowserError::ProtocolError {
+            let raw_tabs: Vec<NmTabInfo> =
+                serde_json::from_value(tabs_val).map_err(|err| BrowserError::ProtocolError {
                     method: "ListTabs".to_string(),
                     code: -32000,
                     message: err.to_string(),
-                }
-            })?;
+                })?;
             Ok(raw_tabs
                 .into_iter()
                 .map(|t| BrowserTab {
@@ -433,7 +436,10 @@ impl CdpTransport for NativeMessagingCdpTransport {
             }
 
             if method == "Target.getTargets" {
-                let tabs = self.list_tabs(token).await?;
+                let mut tabs = self.list_tabs(token).await?;
+                // Sort inactive tabs first and active tabs last so BrowserController's `.rev()`
+                // candidate prioritization selects the user's active tab first.
+                tabs.sort_by_key(|t| t.active);
                 let infos: Vec<Value> = tabs
                     .into_iter()
                     .map(|t| {
@@ -459,13 +465,31 @@ impl CdpTransport for NativeMessagingCdpTransport {
             }
 
             if method == "Target.detachFromTarget" {
-                if let Some(target_id) = params.get("targetId").and_then(|v| v.as_str()) {
-                    self.detach_tab(target_id, token).await?;
+                let target_id = params
+                    .get("targetId")
+                    .and_then(|v| v.as_str())
+                    .map(ToOwned::to_owned)
+                    .or_else(|| {
+                        params
+                            .get("sessionId")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.strip_prefix("nm-tab-").unwrap_or(s).to_string())
+                    });
+                if let Some(tid) = target_id {
+                    self.detach_tab(&tid, token).await?;
                 }
                 return Ok(json!({}));
             }
 
-            let tab_id = if let Some(sid) = session_id {
+            let tab_id = if matches!(method, "Target.activateTarget" | "Target.closeTarget") {
+                params
+                    .get("targetId")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| BrowserError::TargetNotFound("missing targetId".into()))?
+                    .to_string()
+            } else if method == "Target.createTarget" {
+                "0".to_string()
+            } else if let Some(sid) = session_id {
                 sid.strip_prefix("nm-tab-").unwrap_or(sid).to_string()
             } else if let Some(active) = self.active_tab_id.lock().await.clone() {
                 active
