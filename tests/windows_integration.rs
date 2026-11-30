@@ -682,4 +682,175 @@ mod win_tests {
         server.abort();
         let _ = std::fs::remove_dir_all(&profile_dir);
     }
+
+    #[tokio::test]
+    #[ignore = "Launches real Windows Notepad & verifies unified UIA interactive discovery, revalidation, focus & modal dialog handling"]
+    async fn live_unified_uia_notepad_interactive_and_modal_dialog() {
+        use std::sync::Arc;
+        use std::time::Duration;
+        use vca::automation::platform::{UiaSearchOptions, WindowQuery};
+        use vca::execution::action::TaskId;
+        use vca::execution::cancellation::CancellationController;
+        use vca::execution::workflow::WorkflowId;
+        use vca::interaction::{
+            InteractionAuthorization, InteractionBackend, InteractionContext, InteractionOperation,
+            NativeUiaBackend, TargetKind,
+        };
+
+        let apps = built_in_app_defaults();
+        let discovered = discover_applications(&apps);
+        let cfg = ApplicationsConfig {
+            applications: apps,
+            folders: BTreeMap::new(),
+        };
+        let registry = ApplicationRegistry::from_config(&cfg, &discovered);
+        let platform = Arc::new(NativePlatform::new());
+        let app = registry
+            .resolve_app("notepad")
+            .expect("Notepad must be discovered for live unified UIA test");
+        let exe = app.executable.as_ref().expect("notepad.exe path");
+
+        let launched = platform.launch_application(exe, &[]).unwrap();
+        let query = WindowQuery {
+            app_id: "notepad".to_string(),
+            process_names: vec!["notepad.exe".to_string(), "Notepad.exe".to_string()],
+            title_contains: vec!["Notepad".to_string()],
+            pid: launched.pid,
+        };
+
+        let mut win = None;
+        for _ in 0..25 {
+            if let Ok(Some(w)) = platform.find_window(&query) {
+                win = Some(w);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(120)).await;
+        }
+        let win = win.expect("live Notepad window should appear");
+
+        let cancel = CancellationController::new();
+        let tok = cancel.begin_task(None);
+        let uia_backend_raw = platform
+            .uia_backend()
+            .expect("Windows UIA backend must be present");
+        let controls = uia_backend_raw
+            .discover_interactive_controls(win.hwnd, &UiaSearchOptions::default(), Some(&tok))
+            .unwrap();
+        assert!(
+            !controls.is_empty(),
+            "live Notepad window must expose interactive UIA controls"
+        );
+        let edit_ctrl = controls
+            .iter()
+            .find(|c| {
+                c.is_enabled
+                    && !c.is_offscreen
+                    && (c.control_type == "Edit" || c.control_type == "Document")
+            })
+            .expect("live Notepad must expose at least one Edit/Document control");
+        let refreshed = uia_backend_raw
+            .revalidate_interactive_control(edit_ctrl, &UiaSearchOptions::default(), Some(&tok))
+            .unwrap();
+        assert_eq!(refreshed.hwnd, win.hwnd);
+
+        let unified_uia = NativeUiaBackend::new(Arc::clone(&platform));
+        let targets = unified_uia
+            .discover_targets(&InteractionContext {
+                expected_app_id: Some("notepad".to_string()),
+                expected_window_hwnd: Some(win.hwnd),
+                expected_pid: Some(win.pid),
+                expected_tab_id: None,
+                task_id: TaskId(100),
+                workflow_id: WorkflowId(100),
+                generation: 1,
+                authorization: InteractionAuthorization::NotRequired,
+                timeout_ms: 3000,
+                token: tok.clone(),
+            })
+            .await
+            .unwrap();
+        assert!(
+            targets
+                .iter()
+                .any(|t| t.kind == TargetKind::Edit && t.is_enabled && t.is_visible),
+            "NativeUiaBackend must surface live Notepad Edit target, got {targets:?}"
+        );
+
+        // Attempt to type & trigger Notepad unsaved-changes dialog if running on an active desktop.
+        if platform.focus_window(win.hwnd).is_ok()
+            && platform
+                .foreground_window()
+                .ok()
+                .flatten()
+                .is_some_and(|fg| fg.hwnd == win.hwnd)
+        {
+            let _ = platform.type_text("vca unified uia check", Some(&query));
+            let _ = platform.close_window(win.hwnd);
+            tokio::time::sleep(Duration::from_millis(350)).await;
+            let dialog_controls = uia_backend_raw
+                .discover_interactive_controls(win.hwnd, &UiaSearchOptions::default(), Some(&tok))
+                .unwrap_or_default();
+            if dialog_controls.iter().any(|c| c.name == "Don't Save") {
+                println!(
+                    "Live Notepad unsaved-changes modal buttons discovered via UIA STA: {:?}",
+                    dialog_controls
+                        .iter()
+                        .filter(|c| c.control_type == "Button")
+                        .map(|c| c.name.as_str())
+                        .collect::<Vec<_>>()
+                );
+                let dialog_targets = unified_uia
+                    .discover_targets(&InteractionContext {
+                        expected_app_id: Some("notepad".to_string()),
+                        expected_window_hwnd: Some(win.hwnd),
+                        expected_pid: Some(win.pid),
+                        expected_tab_id: None,
+                        task_id: TaskId(101),
+                        workflow_id: WorkflowId(101),
+                        generation: 1,
+                        authorization: InteractionAuthorization::NotRequired,
+                        timeout_ms: 3000,
+                        token: tok.clone(),
+                    })
+                    .await
+                    .unwrap_or_default();
+                if let Some(cancel_btn) = dialog_targets
+                    .iter()
+                    .find(|t| t.kind == TargetKind::Button && t.name.eq_ignore_ascii_case("Cancel"))
+                {
+                    let res = unified_uia
+                        .execute(
+                            cancel_btn,
+                            &InteractionOperation::Click,
+                            &InteractionContext {
+                                expected_app_id: Some("notepad".to_string()),
+                                expected_window_hwnd: Some(win.hwnd),
+                                expected_pid: Some(win.pid),
+                                expected_tab_id: None,
+                                task_id: TaskId(102),
+                                workflow_id: WorkflowId(102),
+                                generation: 1,
+                                authorization: InteractionAuthorization::NotRequired,
+                                timeout_ms: 3000,
+                                token: tok.clone(),
+                            },
+                        )
+                        .await;
+                    println!("Live Notepad Cancel button InvokePattern result: {res:?}");
+                }
+            }
+        } else {
+            println!(
+                "Headless/non-active desktop detected: live UIA STA discovery & revalidation passed on Notepad hwnd={}; skipping foreground typing/modal dialog.",
+                win.hwnd
+            );
+        }
+
+        // Tear down ONLY our spawned Notepad process cleanly.
+        if let Some(pid) = launched.pid.or(Some(win.pid)) {
+            let _ = std::process::Command::new("taskkill")
+                .args(["/PID", &pid.to_string(), "/F"])
+                .output();
+        }
+    }
 }

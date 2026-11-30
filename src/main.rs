@@ -94,6 +94,15 @@ enum Commands {
         #[arg(long)]
         live_chrome: bool,
     },
+    /// Benchmark the Unified Desktop UIA + Browser CDP Interaction Architecture (Section 13).
+    UnifiedBench {
+        #[arg(long, default_value_t = 100)]
+        iterations: usize,
+        #[arg(long)]
+        live_desktop: bool,
+        #[arg(long)]
+        live_chrome: bool,
+    },
     /// Start the live global push-to-talk voice agent loop.
     Listen,
 }
@@ -425,6 +434,15 @@ async fn main() -> Result<()> {
             live_chrome,
         } => {
             run_cdp_benchmark(iterations, live_chrome, &registry).await?;
+        }
+
+        Commands::UnifiedBench {
+            iterations,
+            live_desktop,
+            live_chrome,
+        } => {
+            run_unified_benchmark(platform, iterations, live_desktop, live_chrome, &registry)
+                .await?;
         }
 
         Commands::Listen => {
@@ -1353,6 +1371,686 @@ async fn run_cdp_benchmark(
                 println!("Live local Chrome CDP probe skipped/failed: {err}");
             }
         }
+    }
+
+    let mem_after = sample_process_memory();
+    println!(
+        "Process Memory: before(ws={:.2} MB, priv={:.2} MB) -> after(ws={:.2} MB, priv={:.2} MB)",
+        mem_before.working_set_mb,
+        mem_before.private_bytes_mb,
+        mem_after.working_set_mb,
+        mem_after.private_bytes_mb
+    );
+    Ok(())
+}
+
+async fn run_unified_benchmark<P: PlatformAutomation + 'static>(
+    live_platform: Arc<P>,
+    iterations: usize,
+    live_desktop: bool,
+    live_chrome: bool,
+    registry: &ApplicationRegistry,
+) -> Result<()> {
+    use std::path::Path;
+    use std::time::{Duration, Instant};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use vca::automation::platform::{
+        AutomationError, EditableControlInfo, InteractiveControlInfo, LaunchResult,
+        PlatformCapabilities, UiAutomationBackend, UiaPatternAction, UiaPatternOutcome,
+        UiaPatternSupport, UiaSearchOptions, WindowInfo, WindowQuery,
+    };
+    use vca::execution::action::{KeyChord, TaskId};
+    use vca::execution::cancellation::CancellationController;
+    use vca::execution::workflow::WorkflowId;
+    use vca::interaction::{
+        BrowserCdpBackend, InteractionAuthorization, InteractionBackend, InteractionContext,
+        InteractionOperation, NativeUiaBackend, TargetHint, TargetKind, TargetResolution,
+        TargetResolver,
+    };
+
+    struct BenchUnifiedUiaPlatform {
+        win: WindowInfo,
+        controls: Vec<InteractiveControlInfo>,
+    }
+
+    impl BenchUnifiedUiaPlatform {
+        fn new() -> Self {
+            let win = WindowInfo {
+                hwnd: 0x4040,
+                pid: 4040,
+                process_name: "notepad.exe".to_string(),
+                title: "Notepad".to_string(),
+                exe_path: Some(PathBuf::from(r"C:\Windows\System32\notepad.exe")),
+                class_name: "#32770".to_string(),
+                is_visible: true,
+                is_minimized: false,
+                is_elevated: false,
+            };
+            let controls = vec![
+                InteractiveControlInfo {
+                    name: "Save".to_string(),
+                    automation_id: "CommandButton_6".to_string(),
+                    control_type: "Button".to_string(),
+                    class_name: "Button".to_string(),
+                    is_enabled: true,
+                    is_offscreen: false,
+                    is_keyboard_focusable: true,
+                    has_keyboard_focus: true,
+                    is_read_only: false,
+                    is_password: false,
+                    supports_text_or_value: false,
+                    is_dialog_child: true,
+                    dialog_title: Some("Notepad".to_string()),
+                    patterns: UiaPatternSupport {
+                        invoke: true,
+                        keyboard_focus: true,
+                        ..Default::default()
+                    },
+                    selection_state: None,
+                    toggle_state: None,
+                    expand_state: None,
+                    hwnd: win.hwnd,
+                    pid: win.pid,
+                    runtime_id: vec![42, 4040, 1],
+                },
+                InteractiveControlInfo {
+                    name: "Don't Save".to_string(),
+                    automation_id: "CommandButton_7".to_string(),
+                    control_type: "Button".to_string(),
+                    class_name: "Button".to_string(),
+                    is_enabled: true,
+                    is_offscreen: false,
+                    is_keyboard_focusable: true,
+                    has_keyboard_focus: false,
+                    is_read_only: false,
+                    is_password: false,
+                    supports_text_or_value: false,
+                    is_dialog_child: true,
+                    dialog_title: Some("Notepad".to_string()),
+                    patterns: UiaPatternSupport {
+                        invoke: true,
+                        keyboard_focus: true,
+                        ..Default::default()
+                    },
+                    selection_state: None,
+                    toggle_state: None,
+                    expand_state: None,
+                    hwnd: win.hwnd,
+                    pid: win.pid,
+                    runtime_id: vec![42, 4040, 2],
+                },
+                InteractiveControlInfo {
+                    name: "Cancel".to_string(),
+                    automation_id: "CommandButton_2".to_string(),
+                    control_type: "Button".to_string(),
+                    class_name: "Button".to_string(),
+                    is_enabled: true,
+                    is_offscreen: false,
+                    is_keyboard_focusable: true,
+                    has_keyboard_focus: false,
+                    is_read_only: false,
+                    is_password: false,
+                    supports_text_or_value: false,
+                    is_dialog_child: true,
+                    dialog_title: Some("Notepad".to_string()),
+                    patterns: UiaPatternSupport {
+                        invoke: true,
+                        keyboard_focus: true,
+                        ..Default::default()
+                    },
+                    selection_state: None,
+                    toggle_state: None,
+                    expand_state: None,
+                    hwnd: win.hwnd,
+                    pid: win.pid,
+                    runtime_id: vec![42, 4040, 3],
+                },
+            ];
+            Self { win, controls }
+        }
+    }
+
+    impl UiAutomationBackend for BenchUnifiedUiaPlatform {
+        fn discover_editable_controls(
+            &self,
+            _hwnd: isize,
+            _options: &UiaSearchOptions,
+            _token: Option<&vca::execution::cancellation::TaskToken>,
+        ) -> Result<Vec<EditableControlInfo>, AutomationError> {
+            Ok(Vec::new())
+        }
+
+        fn focused_control(
+            &self,
+            _hwnd: isize,
+            _options: &UiaSearchOptions,
+            _token: Option<&vca::execution::cancellation::TaskToken>,
+        ) -> Result<Option<EditableControlInfo>, AutomationError> {
+            Ok(None)
+        }
+
+        fn focus_control(
+            &self,
+            control: &EditableControlInfo,
+            _options: &UiaSearchOptions,
+            _token: Option<&vca::execution::cancellation::TaskToken>,
+        ) -> Result<EditableControlInfo, AutomationError> {
+            Ok(control.clone())
+        }
+
+        fn discover_interactive_controls(
+            &self,
+            _hwnd: isize,
+            _options: &UiaSearchOptions,
+            token: Option<&vca::execution::cancellation::TaskToken>,
+        ) -> Result<Vec<InteractiveControlInfo>, AutomationError> {
+            if let Some(tok) = token
+                && tok.token.is_cancelled()
+            {
+                return Err(AutomationError::UiaCancelled("bench cancelled".to_string()));
+            }
+            Ok(self.controls.clone())
+        }
+
+        fn revalidate_interactive_control(
+            &self,
+            control: &InteractiveControlInfo,
+            _options: &UiaSearchOptions,
+            token: Option<&vca::execution::cancellation::TaskToken>,
+        ) -> Result<InteractiveControlInfo, AutomationError> {
+            if let Some(tok) = token
+                && tok.token.is_cancelled()
+            {
+                return Err(AutomationError::UiaCancelled("bench cancelled".to_string()));
+            }
+            self.controls
+                .iter()
+                .find(|c| c.runtime_id == control.runtime_id)
+                .cloned()
+                .ok_or_else(|| AutomationError::WindowNotFound("missing".to_string()))
+        }
+
+        fn execute_pattern_action(
+            &self,
+            control: &InteractiveControlInfo,
+            action: &UiaPatternAction,
+            _options: &UiaSearchOptions,
+            token: Option<&vca::execution::cancellation::TaskToken>,
+        ) -> Result<UiaPatternOutcome, AutomationError> {
+            if let Some(tok) = token
+                && tok.token.is_cancelled()
+            {
+                return Err(AutomationError::UiaCancelled("bench cancelled".to_string()));
+            }
+            Ok(UiaPatternOutcome {
+                updated_control: control.clone(),
+                detail: format!("{action:?}"),
+                verified: true,
+            })
+        }
+    }
+
+    impl PlatformAutomation for BenchUnifiedUiaPlatform {
+        fn capabilities(&self) -> PlatformCapabilities {
+            PlatformCapabilities {
+                platform_name: "bench-uia",
+                can_launch_apps: true,
+                can_enumerate_windows: true,
+                can_focus_windows: true,
+                can_inject_input: true,
+                can_read_accessibility_tree: true,
+                can_capture_global_ptt: false,
+                notes: "bench",
+            }
+        }
+
+        fn uia_backend(&self) -> Option<&dyn UiAutomationBackend> {
+            Some(self)
+        }
+
+        fn launch_application(
+            &self,
+            executable: &Path,
+            _args: &[String],
+        ) -> Result<LaunchResult, AutomationError> {
+            Ok(LaunchResult {
+                pid: None,
+                launched_target: executable.to_path_buf(),
+            })
+        }
+
+        fn open_folder(&self, _path: &Path) -> Result<(), AutomationError> {
+            Ok(())
+        }
+
+        fn open_file(&self, _path: &Path) -> Result<(), AutomationError> {
+            Ok(())
+        }
+
+        fn enumerate_windows(&self) -> Result<Vec<WindowInfo>, AutomationError> {
+            Ok(vec![self.win.clone()])
+        }
+
+        fn foreground_window(&self) -> Result<Option<WindowInfo>, AutomationError> {
+            Ok(Some(self.win.clone()))
+        }
+
+        fn focus_window(&self, _hwnd: isize) -> Result<WindowInfo, AutomationError> {
+            Ok(self.win.clone())
+        }
+
+        fn close_window(&self, _hwnd: isize) -> Result<(), AutomationError> {
+            Ok(())
+        }
+
+        fn type_text(
+            &self,
+            _text: &str,
+            _expected_target: Option<&WindowQuery>,
+        ) -> Result<(), AutomationError> {
+            Ok(())
+        }
+
+        fn press_key(
+            &self,
+            _chord: &KeyChord,
+            _expected_target: Option<&WindowQuery>,
+        ) -> Result<(), AutomationError> {
+            Ok(())
+        }
+    }
+
+    let n = iterations.max(10);
+    let mem_before = sample_process_memory();
+    println!(
+        "=== VCA Unified Interaction Benchmark (iterations={n}, live_desktop={live_desktop}, live_chrome={live_chrome}) ==="
+    );
+
+    let cancel = CancellationController::new();
+    let tok = cancel.begin_task(None);
+    let uia_platform = Arc::new(BenchUnifiedUiaPlatform::new());
+    let uia_backend = NativeUiaBackend::new(uia_platform);
+
+    let uia_ctx = InteractionContext {
+        expected_app_id: Some("notepad".to_string()),
+        expected_window_hwnd: Some(0x4040),
+        expected_pid: Some(4040),
+        expected_tab_id: None,
+        task_id: TaskId(1),
+        workflow_id: WorkflowId(1),
+        generation: 1,
+        authorization: InteractionAuthorization::NotRequired,
+        timeout_ms: 2000,
+        token: tok.clone(),
+    };
+    let save_hint = TargetHint::for_query("Save").with_kinds(vec![TargetKind::Button]);
+
+    let mut uia_disc = Vec::with_capacity(n);
+    let mut resolve_s = Vec::with_capacity(n);
+    let mut uia_reval = Vec::with_capacity(n);
+    let mut uia_invoke = Vec::with_capacity(n);
+
+    for _ in 0..n {
+        let t_d = Instant::now();
+        let candidates = uia_backend.discover_targets(&uia_ctx).await?;
+        uia_disc.push(t_d.elapsed().as_secs_f64() * 1000.0);
+
+        let t_res = Instant::now();
+        let res = TargetResolver::resolve(&candidates, &save_hint, &InteractionOperation::Click);
+        resolve_s.push(t_res.elapsed().as_secs_f64() * 1000.0);
+        let TargetResolution::Selected(target) = res else {
+            anyhow::bail!("unexpected resolution result in unified bench: {res:?}");
+        };
+
+        let t_rv = Instant::now();
+        let refreshed = uia_backend.revalidate_target(&target, &uia_ctx).await?;
+        uia_reval.push(t_rv.elapsed().as_secs_f64() * 1000.0);
+
+        let t_ex = Instant::now();
+        let _ = uia_backend
+            .execute(&refreshed, &InteractionOperation::Click, &uia_ctx)
+            .await?;
+        uia_invoke.push(t_ex.elapsed().as_secs_f64() * 1000.0);
+    }
+
+    for (label, samples) in [
+        ("UIA element discovery (contract mock)", &uia_disc),
+        ("Target resolution (TargetResolver)", &resolve_s),
+        ("UIA target revalidation", &uia_reval),
+        ("UIA InvokePattern dispatch", &uia_invoke),
+    ] {
+        if let Some(st) = compute_stats_ms(samples) {
+            println!(
+                "{label}: p50={:.4} ms, p95={:.4} ms, max={:.4} ms (n={})",
+                st.p50_ms, st.p95_ms, st.max_ms, st.count
+            );
+        }
+    }
+
+    // BrowserCdpBackend discovery + revalidation + click dispatch benchmark (MockCdpTransport).
+    let mock_cdp = Arc::new(MockCdpTransport::new());
+    let ax_fixture = serde_json::json!({
+        "nodes": [
+            {
+                "nodeId": "1",
+                "backendDOMNodeId": 201,
+                "role": { "value": "searchbox" },
+                "name": { "value": "Search" },
+                "properties": [
+                    { "name": "editable", "value": { "value": "plaintext" } },
+                    { "name": "focusable", "value": { "value": true } }
+                ]
+            },
+            {
+                "nodeId": "2",
+                "backendDOMNodeId": 202,
+                "role": { "value": "button" },
+                "name": { "value": "Search" },
+                "properties": [{ "name": "focusable", "value": { "value": true } }]
+            }
+        ]
+    });
+    let ax_clone = ax_fixture.clone();
+    mock_cdp.set_handler(move |_sid, method, params| {
+        Ok(match method {
+            "Target.getTargets" => serde_json::json!({
+                "targetInfos": [{
+                    "targetId": "TAB-1",
+                    "type": "page",
+                    "title": "GitHub",
+                    "url": "https://github.com",
+                    "attached": true
+                }]
+            }),
+            "Accessibility.getFullAXTree" => ax_clone.clone(),
+            "DOM.describeNode" => {
+                let bid = params.get("backendNodeId").and_then(|v| v.as_i64()).unwrap_or(0);
+                if bid == 201 {
+                    serde_json::json!({ "node": { "nodeName": "INPUT", "attributes": ["type", "search"] } })
+                } else {
+                    serde_json::json!({ "node": { "nodeName": "BUTTON", "attributes": ["type", "button"] } })
+                }
+            }
+            "DOM.getBoxModel" => serde_json::json!({
+                "model": { "content": [20, 20, 120, 20, 120, 50, 20, 50], "width": 100, "height": 30 }
+            }),
+            "DOM.getContentQuads" => serde_json::json!({
+                "quads": [[20.0, 20.0, 120.0, 20.0, 120.0, 50.0, 20.0, 50.0]]
+            }),
+            _ => serde_json::json!({}),
+        })
+    });
+    let bench_target = BrowserTargetIdentity {
+        target_id: "TAB-1".to_string(),
+        session_id: Some("SID-1".to_string()),
+        origin: "https://github.com".to_string(),
+        url: "https://github.com".to_string(),
+        title: "GitHub".to_string(),
+    };
+    let ctrl = Arc::new(BrowserController::for_transport(
+        BrowserKind::Chrome,
+        mock_cdp,
+        bench_target,
+        Some("SID-1".to_string()),
+        Duration::from_secs(1),
+    ));
+    let cdp_backend = BrowserCdpBackend::new(ctrl);
+    let cdp_ctx = InteractionContext {
+        expected_app_id: Some("chrome".to_string()),
+        expected_window_hwnd: None,
+        expected_pid: None,
+        expected_tab_id: Some("TAB-1".to_string()),
+        task_id: TaskId(2),
+        workflow_id: WorkflowId(2),
+        generation: 1,
+        authorization: InteractionAuthorization::NotRequired,
+        timeout_ms: 2000,
+        token: tok.clone(),
+    };
+    let cdp_hint = TargetHint::for_query("Search button").with_kinds(vec![TargetKind::Button]);
+
+    let mut cdp_disc = Vec::with_capacity(n);
+    let mut cdp_reval = Vec::with_capacity(n);
+    let mut cdp_exec = Vec::with_capacity(n);
+    for _ in 0..n {
+        let td = Instant::now();
+        let cands = cdp_backend.discover_targets(&cdp_ctx).await?;
+        cdp_disc.push(td.elapsed().as_secs_f64() * 1000.0);
+
+        let TargetResolution::Selected(target) =
+            TargetResolver::resolve(&cands, &cdp_hint, &InteractionOperation::Click)
+        else {
+            anyhow::bail!("expected Search button candidate in unified bench");
+        };
+
+        let tr = Instant::now();
+        let refreshed = cdp_backend.revalidate_target(&target, &cdp_ctx).await?;
+        cdp_reval.push(tr.elapsed().as_secs_f64() * 1000.0);
+
+        let te = Instant::now();
+        let _ = cdp_backend
+            .execute(&refreshed, &InteractionOperation::Click, &cdp_ctx)
+            .await?;
+        cdp_exec.push(te.elapsed().as_secs_f64() * 1000.0);
+    }
+    for (label, samples) in [
+        ("Browser element discovery (mock CDP)", &cdp_disc),
+        ("Browser target revalidation (mock CDP)", &cdp_reval),
+        ("CDP Click dispatch (mock CDP)", &cdp_exec),
+    ] {
+        if let Some(st) = compute_stats_ms(samples) {
+            println!(
+                "{label}: p50={:.4} ms, p95={:.4} ms, max={:.4} ms (n={})",
+                st.p50_ms, st.p95_ms, st.max_ms, st.count
+            );
+        }
+    }
+
+    // Cancellation latency check (UIA + CDP gates).
+    let mut cancel_lat = Vec::with_capacity(n);
+    for _ in 0..n {
+        let stale_tok = cancel.begin_task(None);
+        let t_c = Instant::now();
+        let _ = cancel.cancel_active("unified-bench cancel");
+        let cancelled_ctx = InteractionContext {
+            expected_app_id: Some("notepad".to_string()),
+            expected_window_hwnd: Some(0x4040),
+            expected_pid: Some(4040),
+            expected_tab_id: None,
+            task_id: TaskId(3),
+            workflow_id: WorkflowId(3),
+            generation: 1,
+            authorization: InteractionAuthorization::NotRequired,
+            timeout_ms: 1000,
+            token: stale_tok,
+        };
+        let _ = uia_backend.discover_targets(&cancelled_ctx).await;
+        cancel_lat.push(t_c.elapsed().as_secs_f64() * 1000.0);
+    }
+    if let Some(st) = compute_stats_ms(&cancel_lat) {
+        println!(
+            "Cancellation latency (token abort + gate): p50={:.4} ms, p95={:.4} ms, max={:.4} ms (n={})",
+            st.p50_ms, st.p95_ms, st.max_ms, st.count
+        );
+    }
+
+    // Live Windows UIA STA benchmark when requested (--live-desktop).
+    if live_desktop {
+        if let Some(app) = registry.resolve_app("notepad")
+            && let Some(exe) = app.executable.as_ref()
+        {
+            let tok_live = cancel.begin_task(None);
+            let launched = live_platform.launch_application(exe, &[])?;
+            let q = WindowQuery {
+                app_id: "notepad".to_string(),
+                process_names: vec!["notepad.exe".to_string(), "Notepad.exe".to_string()],
+                title_contains: vec!["Notepad".to_string()],
+                pid: launched.pid,
+            };
+            let mut found_win = None;
+            for _ in 0..25 {
+                if let Ok(Some(w)) = live_platform.find_window(&q) {
+                    found_win = Some(w);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(120)).await;
+            }
+            if let Some(win) = found_win {
+                let live_uia = NativeUiaBackend::new(Arc::clone(&live_platform));
+                let live_ctx = InteractionContext {
+                    expected_app_id: Some("notepad".to_string()),
+                    expected_window_hwnd: Some(win.hwnd),
+                    expected_pid: Some(win.pid),
+                    expected_tab_id: None,
+                    task_id: TaskId(4),
+                    workflow_id: WorkflowId(4),
+                    generation: 1,
+                    authorization: InteractionAuthorization::NotRequired,
+                    timeout_ms: 3000,
+                    token: tok_live,
+                };
+                let live_n = n.min(20);
+                let mut l_disc = Vec::with_capacity(live_n);
+                let mut l_reval = Vec::with_capacity(live_n);
+                let mut first_target = None;
+                for _ in 0..live_n {
+                    let td = Instant::now();
+                    if let Ok(cands) = live_uia.discover_targets(&live_ctx).await {
+                        l_disc.push(td.elapsed().as_secs_f64() * 1000.0);
+                        if first_target.is_none() {
+                            first_target = cands.into_iter().find(|c| c.is_enabled && c.is_visible);
+                        }
+                        if let Some(ref target) = first_target {
+                            let tr = Instant::now();
+                            if live_uia.revalidate_target(target, &live_ctx).await.is_ok() {
+                                l_reval.push(tr.elapsed().as_secs_f64() * 1000.0);
+                            }
+                        }
+                    }
+                }
+                if let Some(st) = compute_stats_ms(&l_disc) {
+                    println!(
+                        "Live Windows UIA discovery (Notepad STA): p50={:.2} ms, p95={:.2} ms, max={:.2} ms (n={})",
+                        st.p50_ms, st.p95_ms, st.max_ms, st.count
+                    );
+                }
+                if let Some(st) = compute_stats_ms(&l_reval) {
+                    println!(
+                        "Live Windows UIA revalidation (Notepad STA): p50={:.2} ms, p95={:.2} ms, max={:.2} ms (n={})",
+                        st.p50_ms, st.p95_ms, st.max_ms, st.count
+                    );
+                }
+                let _ = live_platform.close_window(win.hwnd);
+            } else {
+                println!("Live Windows UIA bench skipped: Notepad window did not appear in time");
+            }
+        } else {
+            println!("Live Windows UIA bench skipped: Notepad not resolved in registry");
+        }
+    }
+
+    // Live Chrome CDP benchmark when requested (--live-chrome).
+    if live_chrome {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let html = "<!doctype html><html><head><title>VCA Live Bench</title></head><body><button id=\"go\" type=\"button\">Go button</button></body></html>";
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            html.len(),
+            html
+        );
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let r = resp.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 512];
+                    let _ = sock.read(&mut buf).await;
+                    let _ = sock.write_all(r.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let live_ctrl = Arc::new(BrowserController::new(10_000, 10_000));
+        let tok_live = cancel.begin_task(None);
+        match live_ctrl
+            .ensure_connected(BrowserKind::Chrome, registry, &tok_live)
+            .await
+        {
+            Ok(tab) => {
+                let url = format!("http://127.0.0.1:{port}/");
+                live_ctrl
+                    .navigate_url(BrowserKind::Chrome, &url, registry, &tok_live)
+                    .await?;
+                let live_cdp = BrowserCdpBackend::new(Arc::clone(&live_ctrl));
+                let live_ctx = InteractionContext {
+                    expected_app_id: Some("chrome".to_string()),
+                    expected_window_hwnd: None,
+                    expected_pid: None,
+                    expected_tab_id: Some(tab.tab_id),
+                    task_id: TaskId(5),
+                    workflow_id: WorkflowId(5),
+                    generation: 1,
+                    authorization: InteractionAuthorization::NotRequired,
+                    timeout_ms: 5000,
+                    token: tok_live,
+                };
+                let go_hint =
+                    TargetHint::for_query("Go button").with_kinds(vec![TargetKind::Button]);
+                let live_n = n.min(15);
+                let mut lc_disc = Vec::with_capacity(live_n);
+                let mut lc_reval = Vec::with_capacity(live_n);
+                let mut lc_click = Vec::with_capacity(live_n);
+                for _ in 0..live_n {
+                    let td = Instant::now();
+                    let cands = live_cdp.discover_targets(&live_ctx).await?;
+                    lc_disc.push(td.elapsed().as_secs_f64() * 1000.0);
+
+                    let TargetResolution::Selected(target) =
+                        TargetResolver::resolve(&cands, &go_hint, &InteractionOperation::Click)
+                    else {
+                        continue;
+                    };
+
+                    let tr = Instant::now();
+                    let refreshed = live_cdp.revalidate_target(&target, &live_ctx).await?;
+                    lc_reval.push(tr.elapsed().as_secs_f64() * 1000.0);
+
+                    let tc = Instant::now();
+                    let _ = live_cdp
+                        .execute(&refreshed, &InteractionOperation::Click, &live_ctx)
+                        .await?;
+                    lc_click.push(tc.elapsed().as_secs_f64() * 1000.0);
+                }
+                if let Some(st) = compute_stats_ms(&lc_disc) {
+                    println!(
+                        "Live Chrome CDP discovery: p50={:.2} ms, p95={:.2} ms, max={:.2} ms (n={})",
+                        st.p50_ms, st.p95_ms, st.max_ms, st.count
+                    );
+                }
+                if let Some(st) = compute_stats_ms(&lc_reval) {
+                    println!(
+                        "Live Chrome CDP revalidation: p50={:.2} ms, p95={:.2} ms, max={:.2} ms (n={})",
+                        st.p50_ms, st.p95_ms, st.max_ms, st.count
+                    );
+                }
+                if let Some(st) = compute_stats_ms(&lc_click) {
+                    println!(
+                        "Live Chrome CDP click dispatch: p50={:.2} ms, p95={:.2} ms, max={:.2} ms (n={})",
+                        st.p50_ms, st.p95_ms, st.max_ms, st.count
+                    );
+                }
+                live_ctrl.shutdown().await;
+            }
+            Err(err) => {
+                println!("Live Chrome unified bench skipped/failed: {err}");
+            }
+        }
+        server_task.abort();
     }
 
     let mem_after = sample_process_memory();
