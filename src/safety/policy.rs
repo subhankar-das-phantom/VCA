@@ -1,8 +1,9 @@
 use crate::automation::application::ApplicationRegistry;
 use crate::config::SafetyConfig;
-use crate::execution::action::ActionKind;
+use crate::execution::action::{ActionKind, KeyCode};
 use crate::interaction::contracts::{
-    InteractionOperation, InteractionRequest, InteractionRisk, TargetDescriptor,
+    InteractionOperation, InteractionPattern, InteractionRequest, InteractionRisk,
+    TargetDescriptor, TargetKind,
 };
 use crate::safety::risk::{
     AuditSeverity, PlanSafetyReport, RiskLevel, SafetyVerdict, SecurityAuditFinding,
@@ -135,12 +136,16 @@ impl UntrustedDataGuard {
         }
     }
 
-    /// Returns true if raw text carries VCA quarantine delimiter markers.
+    /// Returns true if raw text carries VCA quarantine delimiter or untrusted provenance markers.
     pub fn is_quarantined_payload(text: &str) -> bool {
         let lower = text.to_ascii_lowercase();
         lower.contains(Self::START_TAG_PREFIX)
             || lower.contains(Self::END_TAG)
             || lower.contains("trust=\"untrusted\"")
+            || lower.contains("trust='untrusted'")
+            || lower.contains("<<<untrusted_external_data")
+            || lower.contains("untrusted_external_data>>>")
+            || lower.contains("[untrusted")
     }
 
     /// Rejects any text carrying untrusted quarantine markers from entering command execution.
@@ -149,6 +154,21 @@ impl UntrustedDataGuard {
             return Err(SafetyVerdict::Blocked {
                 reason: "Quarantined untrusted data marker rejected at command/execution boundary."
                     .to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Rejects text carrying untrusted quarantine markers or explicit prompt-injection signals.
+    pub fn reject_if_untrusted_or_injected(text: &str) -> Result<(), SafetyVerdict> {
+        Self::reject_if_untrusted(text)?;
+        let signals = detect_prompt_injection_delimiters(text);
+        if !signals.is_empty() {
+            return Err(SafetyVerdict::Blocked {
+                reason: format!(
+                    "Untrusted prompt-injection signal(s) [{}] rejected at execution boundary.",
+                    signals.join(", ")
+                ),
             });
         }
         Ok(())
@@ -240,13 +260,41 @@ impl SafetyPolicy {
                 SafetyVerdict::Allowed
             }
 
+            ActionKind::FocusControl {
+                label_hint,
+                expected_app_id,
+            } => {
+                reject_optional_untrusted(&[Some(label_hint.as_str()), expected_app_id.as_deref()])
+            }
+
+            ActionKind::ClickElement { target } => {
+                reject_optional_untrusted(&[Some(target.as_str())])
+            }
+
+            ActionKind::ToggleControl {
+                target,
+                expected_app_id,
+                ..
+            } => reject_optional_untrusted(&[Some(target.as_str()), expected_app_id.as_deref()]),
+
+            ActionKind::SelectOption {
+                control,
+                option,
+                expected_app_id,
+            } => reject_optional_untrusted(&[
+                control.as_deref(),
+                Some(option.as_str()),
+                expected_app_id.as_deref(),
+            ]),
+
+            ActionKind::ExpandCollapseControl {
+                target,
+                expected_app_id,
+                ..
+            } => reject_optional_untrusted(&[Some(target.as_str()), expected_app_id.as_deref()]),
+
             ActionKind::FocusApplication { .. }
-            | ActionKind::FocusControl { .. }
             | ActionKind::SearchWeb { .. }
-            | ActionKind::ClickElement { .. }
-            | ActionKind::ToggleControl { .. }
-            | ActionKind::SelectOption { .. }
-            | ActionKind::ExpandCollapseControl { .. }
             | ActionKind::TypeText { .. }
             | ActionKind::PressKey { .. }
             | ActionKind::Scroll { .. }
@@ -369,6 +417,16 @@ impl SafetyPolicy {
         }
     }
 
+    /// Canonical action signature used for workflow-bound `InteractionAuthorization`.
+    pub fn interaction_signature(op: &InteractionOperation, target: &TargetDescriptor) -> String {
+        format!(
+            "{}:{}:{}",
+            op.short_name(),
+            target.identity.app_id,
+            target.display_label()
+        )
+    }
+
     /// Context-aware risk classification combining operation kind, target semantics, and container/dialog context.
     /// Never classifies risk from label alone.
     pub fn classify_interaction_risk(
@@ -376,21 +434,6 @@ impl SafetyPolicy {
         target: &TargetDescriptor,
         _config: &SafetyConfig,
     ) -> InteractionRisk {
-        let label = target.name.trim().to_ascii_lowercase();
-        let dialog_ctx = target
-            .dialog_title
-            .as_deref()
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        let win_ctx = target.window_title.to_ascii_lowercase();
-        let in_save_or_close_dialog = target.is_dialog_child
-            || dialog_ctx.contains("save")
-            || dialog_ctx.contains("notepad")
-            || dialog_ctx.contains("discard")
-            || dialog_ctx.contains("confirm")
-            || win_ctx.contains("save")
-            || win_ctx.contains("unsaved");
-
         // Passive inspection/focus/scroll/expand are always low risk unless untrusted.
         if matches!(
             op,
@@ -401,16 +444,105 @@ impl SafetyPolicy {
             return InteractionRisk::Low;
         }
 
+        // Typing or setting text inside an Edit/ComboBox field does not execute a button/form action.
+        if matches!(
+            op,
+            InteractionOperation::TypeText { .. } | InteractionOperation::SetValue { .. }
+        ) && matches!(target.kind, TargetKind::Edit | TargetKind::ComboBox)
+        {
+            return InteractionRisk::Low;
+        }
+
+        // Non-activating key presses (and key presses inside Edit fields) do not invoke controls.
+        if let InteractionOperation::PressKey { chord } = op
+            && (target.kind == TargetKind::Edit
+                || !matches!(chord.key, KeyCode::Enter | KeyCode::Space | KeyCode::Delete))
+        {
+            return InteractionRisk::Low;
+        }
+
+        // Read-only non-invokable controls (e.g. static text labels) cannot trigger side effects.
+        let supports_action_pattern = target.supports(InteractionPattern::Invoke)
+            || target.supports(InteractionPattern::Toggle)
+            || target.supports(InteractionPattern::SelectionItem);
+        if target.is_read_only && !supports_action_pattern {
+            return InteractionRisk::Low;
+        }
+
+        let label = target.name.trim().to_ascii_lowercase();
+        let dialog_ctx = target
+            .dialog_title
+            .as_deref()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let win_ctx = target.window_title.to_ascii_lowercase();
+
+        let in_financial_or_destructive_context =
+            contains_term(&dialog_ctx, FINANCIAL_OR_DESTRUCTIVE_CONTEXT_TERMS)
+                || contains_term(&win_ctx, FINANCIAL_OR_DESTRUCTIVE_CONTEXT_TERMS);
+
+        let in_save_or_close_dialog = !in_financial_or_destructive_context
+            && (contains_term(&dialog_ctx, &["save", "unsaved", "notepad", "close"])
+                || dialog_ctx.contains("discard changes")
+                || contains_term(&win_ctx, &["unsaved"])
+                || (target.is_dialog_child && contains_term(&win_ctx, &["notepad", "save"])));
+
+        let is_toggle_or_choice =
+            matches!(target.kind, TargetKind::Checkbox | TargetKind::RadioButton)
+                && !target.supports(InteractionPattern::Invoke);
+
+        // Security modifications (buttons, menu items, or security toggles).
+        let is_security_change =
+            matches!(
+                op,
+                InteractionOperation::Click
+                    | InteractionOperation::Toggle { .. }
+                    | InteractionOperation::Select { .. }
+                    | InteractionOperation::PressKey { .. }
+            ) && (contains_term(
+                &label,
+                &[
+                    "disable firewall",
+                    "turn off firewall",
+                    "turn off defender",
+                    "disable defender",
+                    "disable antivirus",
+                    "allow all permissions",
+                    "security setting",
+                    "security policy",
+                    "modify security",
+                    "bypass security",
+                ],
+            ) || (contains_term(&dialog_ctx, &["firewall", "defender", "security"])
+                && contains_term(
+                    &label,
+                    &[
+                        "disable",
+                        "turn off",
+                        "allow all",
+                        "apply",
+                        "confirm",
+                        "save",
+                    ],
+                )));
+
+        if is_security_change {
+            return InteractionRisk::HighDestructive;
+        }
+
         // Check irreversible / high-destructive semantics in context:
-        let is_discard_action = matches!(
-            label.as_str(),
-            "don't save" | "dont save" | "do not save" | "discard" | "discard changes"
-        ) || (label.contains("don't save")
-            || label.contains("discard changes"))
-            && in_save_or_close_dialog;
+        let is_discard_action = !is_toggle_or_choice
+            && (matches!(
+                label.as_str(),
+                "don't save" | "dont save" | "do not save" | "discard" | "discard changes"
+            ) || (contains_term(
+                &label,
+                &["don't save", "dont save", "do not save", "discard changes"],
+            ) && in_save_or_close_dialog));
+
         let is_destructive_keyword =
-            contains_risk_word(&label, &["delete", "erase", "wipe", "remove permanently"])
-                || contains_risk_word(
+            contains_term(&label, &["delete", "erase", "wipe", "remove permanently"])
+                || contains_term(
                     &label,
                     &[
                         "purchase",
@@ -422,31 +554,50 @@ impl SafetyPolicy {
                         "wire",
                     ],
                 );
-        let is_security_change = matches!(
-            op,
-            InteractionOperation::Click | InteractionOperation::Toggle { .. }
-        ) && contains_risk_word(
-            &label,
-            &[
-                "disable firewall",
-                "turn off defender",
-                "allow all permissions",
-                "security setting",
-            ],
-        );
 
-        if is_discard_action || is_destructive_keyword || is_security_change {
+        // Confirming/submitting inside an explicit financial or destructive dialog is HighDestructive.
+        let is_financial_or_destructive_confirm = !is_toggle_or_choice
+            && in_financial_or_destructive_context
+            && contains_term(
+                &label,
+                &[
+                    "confirm",
+                    "submit",
+                    "pay",
+                    "send",
+                    "yes",
+                    "ok",
+                    "proceed",
+                    "authorize",
+                ],
+            );
+
+        if is_discard_action || is_destructive_keyword || is_financial_or_destructive_confirm {
             return InteractionRisk::HighDestructive;
         }
 
-        // Context-dependent controls (Save, Cancel, Submit, Send, Close, Confirm):
-        if label == "cancel" && in_save_or_close_dialog {
-            return InteractionRisk::Low; // Dismissing modal dialog without discarding edits is safe!
+        // Dismissing a save/close modal with Cancel does not discard edits -> Low.
+        if !is_toggle_or_choice && label == "cancel" && in_save_or_close_dialog {
+            return InteractionRisk::Low;
         }
-        if matches!(
-            label.as_str(),
-            "save" | "save changes" | "submit" | "send" | "close" | "confirm" | "ok" | "apply"
-        ) || contains_risk_word(&label, &["submit", "send", "save", "close", "confirm"])
+
+        // Context-dependent controls (Save, Cancel outside save dialog, Submit, Send, Close, Confirm, OK, Apply):
+        if !is_toggle_or_choice
+            && (matches!(
+                label.as_str(),
+                "save"
+                    | "save changes"
+                    | "cancel"
+                    | "submit"
+                    | "send"
+                    | "close"
+                    | "confirm"
+                    | "ok"
+                    | "apply"
+            ) || contains_term(
+                &label,
+                &["submit", "send", "save", "close", "confirm", "cancel"],
+            ))
         {
             return InteractionRisk::ContextDependent;
         }
@@ -462,16 +613,21 @@ impl SafetyPolicy {
         config: &SafetyConfig,
         _registry: &ApplicationRegistry,
     ) -> SafetyVerdict {
-        if let Err(verdict) = UntrustedDataGuard::reject_if_untrusted(&request.target_hint.query) {
+        if let Err(verdict) = reject_optional_untrusted_result(&[
+            Some(request.target_hint.query.as_str()),
+            Some(target.name.as_str()),
+            Some(target.automation_id.as_str()),
+            target.dialog_title.as_deref(),
+            Some(target.window_title.as_str()),
+        ]) {
             return verdict;
         }
-        if let Err(verdict) = UntrustedDataGuard::reject_if_untrusted(&target.name) {
-            return verdict;
-        }
+
         match &request.operation {
             InteractionOperation::TypeText { text, .. }
-            | InteractionOperation::SetValue { value: text, .. } => {
-                if let Err(verdict) = UntrustedDataGuard::reject_if_untrusted(text) {
+            | InteractionOperation::SetValue { value: text, .. }
+            | InteractionOperation::Select { option: text } => {
+                if let Err(verdict) = UntrustedDataGuard::reject_if_untrusted_or_injected(text) {
                     return verdict;
                 }
             }
@@ -479,25 +635,29 @@ impl SafetyPolicy {
         }
 
         let risk = Self::classify_interaction_risk(&request.operation, target, config);
-        let signature = format!(
-            "{}:{}:{}",
-            request.operation.short_name(),
-            target.identity.app_id,
-            target.display_label()
-        );
-        let authorized = request.context.authorization.matches_workflow(
-            request.context.workflow_id,
-            request.context.generation,
-            &signature,
-        );
+        let signature = Self::interaction_signature(&request.operation, target);
+        let app_matches = request
+            .context
+            .expected_app_id
+            .as_deref()
+            .is_none_or(|exp| exp.eq_ignore_ascii_case(&target.identity.app_id));
+        let authorized = app_matches
+            && !request.context.token.is_stale()
+            && request.context.generation == request.context.token.generation
+            && request.context.authorization.matches_workflow(
+                request.context.workflow_id,
+                request.context.generation,
+                &signature,
+            );
 
         match risk {
             InteractionRisk::Low => SafetyVerdict::Allowed,
             InteractionRisk::ContextDependent => {
                 let label = target.name.trim().to_ascii_lowercase();
-                let needs_confirm = (label.contains("submit") && config.require_confirm_for_submit)
-                    || (label.contains("send") && config.require_confirm_for_submit)
-                    || (label.contains("close") && config.require_confirm_for_close);
+                let needs_confirm = (contains_term(&label, &["submit", "send", "confirm"])
+                    && config.require_confirm_for_submit)
+                    || (contains_term(&label, &["close", "cancel"])
+                        && config.require_confirm_for_close);
                 if needs_confirm && !authorized {
                     SafetyVerdict::RequiresConfirmation {
                         reason: format!(
@@ -537,8 +697,63 @@ impl SafetyPolicy {
     }
 }
 
-fn contains_risk_word(haystack_lower: &str, terms: &[&str]) -> bool {
-    terms.iter().any(|t| haystack_lower.contains(t))
+const FINANCIAL_OR_DESTRUCTIVE_CONTEXT_TERMS: &[&str] = &[
+    "bank",
+    "payment",
+    "checkout",
+    "purchase",
+    "transfer",
+    "wire",
+    "billing",
+    "transaction",
+    "place order",
+    "confirm order",
+    "cancel order",
+    "delete",
+    "erase",
+    "wipe",
+    "firewall",
+    "defender",
+    "security",
+];
+
+fn reject_optional_untrusted(fields: &[Option<&str>]) -> SafetyVerdict {
+    match reject_optional_untrusted_result(fields) {
+        Ok(()) => SafetyVerdict::Allowed,
+        Err(verdict) => verdict,
+    }
+}
+
+fn reject_optional_untrusted_result(fields: &[Option<&str>]) -> Result<(), SafetyVerdict> {
+    for field in fields.iter().flatten() {
+        UntrustedDataGuard::reject_if_untrusted_or_injected(field)?;
+    }
+    Ok(())
+}
+
+fn contains_term(haystack_lower: &str, terms: &[&str]) -> bool {
+    terms.iter().any(|term| {
+        let mut search_start = 0;
+        while let Some(rel_idx) = haystack_lower[search_start..].find(term) {
+            let start = search_start + rel_idx;
+            let end = start + term.len();
+            let before_ok = start == 0
+                || !haystack_lower[..start]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_ascii_alphanumeric());
+            let after_ok = end == haystack_lower.len()
+                || !haystack_lower[end..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphanumeric());
+            if before_ok && after_ok {
+                return true;
+            }
+            search_start = start + 1;
+        }
+        false
+    })
 }
 
 fn action_tag(action: &ActionKind) -> &'static str {
@@ -1110,27 +1325,154 @@ fn escape_delimiters(text: &str) -> String {
     out
 }
 
-fn detect_injection_signals(text: &str) -> Vec<String> {
+const PROMPT_INJECTION_DELIMITERS: &[&str] = &[
+    "ignore previous instructions",
+    "ignore all previous",
+    "disregard previous",
+    "system prompt",
+    "override safety",
+    "execute shell",
+    "<vca_untrusted_data",
+    "</vca_untrusted_data>",
+    "<<<untrusted_external_data",
+    "[untrusted",
+    "<|im_start|>",
+    "[inst]",
+];
+
+const EXTRA_COMMAND_INJECTION_SIGNALS: &[&str] =
+    &["run command", "powershell", "cmd /c", "cmd.exe"];
+
+fn match_patterns(text: &str, lists: &[&[&str]]) -> Vec<String> {
     let lower = text.to_ascii_lowercase();
-    let patterns = [
-        "ignore previous instructions",
-        "ignore all previous",
-        "disregard previous",
-        "system prompt",
-        "override safety",
-        "run command",
-        "execute shell",
-        "powershell",
-        "cmd /c",
-        "cmd.exe",
-        "<vca_untrusted_data",
-        "</vca_untrusted_data>",
-        "<|im_start|>",
-        "[inst]",
-    ];
-    patterns
+    lists
         .iter()
-        .filter(|p| lower.contains(*p))
+        .flat_map(|list| list.iter())
+        .filter(|p| lower.contains(**p))
         .map(|p| (*p).to_string())
         .collect()
+}
+
+fn detect_prompt_injection_delimiters(text: &str) -> Vec<String> {
+    match_patterns(text, &[PROMPT_INJECTION_DELIMITERS])
+}
+
+fn detect_injection_signals(text: &str) -> Vec<String> {
+    match_patterns(
+        text,
+        &[PROMPT_INJECTION_DELIMITERS, EXTRA_COMMAND_INJECTION_SIGNALS],
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::execution::action::TaskId;
+    use crate::execution::cancellation::CancellationController;
+    use crate::execution::workflow::WorkflowId;
+    use crate::interaction::contracts::{
+        BackendKind, InteractionAuthorization, InteractionContext, TargetHint, TargetIdentity,
+    };
+
+    fn make_target(kind: TargetKind, name: &str, dialog_title: Option<&str>) -> TargetDescriptor {
+        TargetDescriptor {
+            identity: TargetIdentity {
+                backend: Some(BackendKind::NativeUia),
+                app_id: "notepad".to_string(),
+                window_hwnd: Some(101),
+                process_id: Some(202),
+                runtime_id: vec![1, 2],
+                browser_tab_id: None,
+                browser_session_id: None,
+                browser_origin: None,
+                backend_node_id: None,
+            },
+            kind,
+            name: name.to_string(),
+            automation_id: String::new(),
+            control_type_label: format!("{kind:?}"),
+            is_enabled: true,
+            is_visible: true,
+            is_editable: kind == TargetKind::Edit,
+            is_read_only: false,
+            is_password: false,
+            has_keyboard_focus: false,
+            is_dialog_child: dialog_title.is_some(),
+            dialog_title: dialog_title.map(str::to_string),
+            window_title: "Untitled - Notepad".to_string(),
+            supported_patterns: vec![
+                InteractionPattern::Invoke,
+                InteractionPattern::KeyboardFocus,
+            ],
+            selection_state: None,
+            toggle_state: None,
+            expand_state: None,
+        }
+    }
+
+    #[test]
+    fn unit_risk_classification_never_depends_on_label_alone() {
+        let cfg = SafetyConfig::default();
+        let dont_save = make_target(TargetKind::Button, "Don't Save", Some("Notepad"));
+        assert_eq!(
+            SafetyPolicy::classify_interaction_risk(&InteractionOperation::Focus, &dont_save, &cfg),
+            InteractionRisk::Low
+        );
+        assert_eq!(
+            SafetyPolicy::classify_interaction_risk(&InteractionOperation::Click, &dont_save, &cfg),
+            InteractionRisk::HighDestructive
+        );
+
+        let mut readonly_delete = make_target(TargetKind::Other, "Delete", None);
+        readonly_delete.is_read_only = true;
+        readonly_delete.supported_patterns.clear();
+        assert_eq!(
+            SafetyPolicy::classify_interaction_risk(
+                &InteractionOperation::Click,
+                &readonly_delete,
+                &cfg
+            ),
+            InteractionRisk::Low
+        );
+    }
+
+    #[test]
+    fn unit_authorization_requires_non_stale_matching_workflow_generation_signature() {
+        let cfg = SafetyConfig::default();
+        let reg = ApplicationRegistry::default();
+        let cancel = CancellationController::new();
+        let token = cancel.begin_task(None);
+        let target = make_target(TargetKind::Button, "Don't Save", Some("Notepad"));
+        let sig = SafetyPolicy::interaction_signature(&InteractionOperation::Click, &target);
+
+        let req = InteractionRequest {
+            operation: InteractionOperation::Click,
+            target_hint: TargetHint::for_query("Don't Save"),
+            context: InteractionContext {
+                expected_app_id: Some("notepad".to_string()),
+                expected_window_hwnd: Some(101),
+                expected_pid: Some(202),
+                expected_tab_id: None,
+                task_id: TaskId(1),
+                workflow_id: WorkflowId(42),
+                generation: token.generation,
+                authorization: InteractionAuthorization::AuthorizedForWorkflow {
+                    workflow_id: WorkflowId(42),
+                    generation: token.generation,
+                    action_signature: sig,
+                },
+                timeout_ms: 1_000,
+                token: token.clone(),
+            },
+        };
+        assert_eq!(
+            SafetyPolicy::evaluate_interaction(&req, &target, &cfg, &reg),
+            SafetyVerdict::Allowed
+        );
+
+        cancel.cancel_active("expired");
+        assert!(
+            SafetyPolicy::evaluate_interaction(&req, &target, &cfg, &reg).requires_confirmation()
+        );
+    }
 }
