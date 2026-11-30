@@ -521,6 +521,8 @@ impl WorkflowCoordinator {
         let mut pinned_target = initial_pinned;
 
         if !cancelled {
+            let allow_external_cdp_attach =
+                ActionKind::plan_requires_browser_cdp(plan.steps.iter().map(|s| &s.action));
             let total_steps = plan.steps.len();
             for step_idx in 0..total_steps {
                 if token.is_stale() {
@@ -570,7 +572,7 @@ impl WorkflowCoordinator {
                     Some(limit) => {
                         match tokio::time::timeout(
                             limit,
-                            engine.execute_single_with_pinned_and_auth(
+                            engine.execute_single_with_cdp_policy(
                                 task_id,
                                 action.clone(),
                                 registry,
@@ -579,6 +581,7 @@ impl WorkflowCoordinator {
                                 Some(&mut pinned_target),
                                 Some(eff_wf_id),
                                 wf_auth,
+                                allow_external_cdp_attach,
                             ),
                         )
                         .await
@@ -614,7 +617,7 @@ impl WorkflowCoordinator {
                     }
                     None => {
                         engine
-                            .execute_single_with_pinned_and_auth(
+                            .execute_single_with_cdp_policy(
                                 task_id,
                                 action,
                                 registry,
@@ -623,6 +626,7 @@ impl WorkflowCoordinator {
                                 Some(&mut pinned_target),
                                 Some(eff_wf_id),
                                 wf_auth,
+                                allow_external_cdp_attach,
                             )
                             .await
                     }
@@ -1553,6 +1557,50 @@ mod tests {
         assert_eq!(
             coordinator.history().back().unwrap().utterance,
             "Open notepad #10"
+        );
+    }
+
+    #[tokio::test]
+    async fn plain_open_chrome_skips_cdp_attach_and_uses_native_launch() {
+        let platform = MockPlatform::new();
+        let bc = Arc::new(crate::browser::BrowserController::new(200, 200));
+        let engine = ExecutionEngine::with_browser_controller(
+            Arc::clone(&platform),
+            GeneralConfig::default(),
+            SafetyConfig::default(),
+            Arc::clone(&bc),
+        );
+        let registry = test_registry();
+        let cancellation = CancellationController::new();
+        let mut coordinator = WorkflowCoordinator::new();
+
+        let (plan, token) = coordinator.begin_workflow(
+            "Open Chrome".to_string(),
+            vec![ActionKind::OpenApplication {
+                app_id: "chrome".to_string(),
+                args: Vec::new(),
+            }],
+            false,
+            &cancellation,
+        );
+        let report = coordinator
+            .execute_plan(&engine, TaskId(42), plan, &registry, &cancellation, &token)
+            .await;
+
+        assert!(
+            report.is_completed(),
+            "expected Open Chrome to complete: {report:?}"
+        );
+        assert!(
+            !bc.is_active_session_for(Some("chrome")).await,
+            "plain Open Chrome must not attach external CDP session prematurely"
+        );
+        assert!(
+            platform
+                .calls_snapshot()
+                .iter()
+                .any(|c| matches!(c, RecordedCall::Launch { exe, args: _ } if exe.to_string_lossy().contains("chrome.exe"))),
+            "plain Open Chrome must fall back to native app focus/launch cleanly"
         );
     }
 }

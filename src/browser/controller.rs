@@ -10,18 +10,22 @@ use crate::browser::errors::BrowserError;
 use crate::browser::interaction::BrowserInteractor;
 use crate::browser::models::{
     BrowserConnectionState, BrowserElementHint, BrowserKind, BrowserLaunchConfig,
-    BrowserOperationResult, BrowserSession, BrowserTab, BrowserTargetIdentity,
+    BrowserOperationResult, BrowserSession, BrowserTab, BrowserTarget, BrowserTargetIdentity,
     BrowserWaitCondition, CdpTransport, extract_origin,
 };
-use crate::browser::navigation::BrowserNavigator;
+use crate::browser::navigation::{BrowserNavigator, build_search_url};
 use crate::browser::readiness::BrowserReadinessWaiter;
 use crate::browser::targets::BrowserTargetManager;
 use crate::execution::action::ScrollDirection;
 use crate::execution::cancellation::TaskToken;
 use crate::safety::{QuarantinedText, UntrustedDataGuard, UntrustedSource};
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
+
+const TAB_PROBE_TIMEOUT: Duration = Duration::from_millis(750);
+const MAX_TARGET_PROBES: usize = 4;
 
 #[derive(Default)]
 struct ControllerState {
@@ -185,31 +189,11 @@ impl BrowserController {
         }
 
         let mut guard = self.state.lock().await;
-        let same_browser = guard.browser == Some(browser);
-        let already_connected = same_browser
-            && guard
-                .transport
-                .as_ref()
-                .is_some_and(|t| t.connection_state() == BrowserConnectionState::Connected);
-
-        if already_connected
-            && let (Some(transport), Some(target)) = (&guard.transport, &guard.active_target)
+        if let Some(tab) = self
+            .reuse_or_reattach_existing(&mut guard, browser, token)
+            .await?
         {
-            let targets = BrowserTargetManager::new(Arc::clone(transport));
-            if let Ok(live) = targets
-                .verify_target_live(target, Some(token), self.op_timeout)
-                .await
-            {
-                guard.active_target = Some(live.clone());
-                return Ok(Some(BrowserTab {
-                    tab_id: live.target_id,
-                    session_id: live.session_id.or_else(|| guard.cdp_session_id.clone()),
-                    title: live.title,
-                    url: live.url,
-                    origin: live.origin,
-                    active: true,
-                }));
-            }
+            return Ok(Some(tab));
         }
 
         if !self.allow_managed_launch {
@@ -254,55 +238,17 @@ impl BrowserController {
         let targets = BrowserTargetManager::new(Arc::clone(&transport));
         let navigator = BrowserNavigator::new(Arc::clone(&transport), self.op_timeout);
 
-        let existing_targets = targets.list_targets(Some(token), self.op_timeout).await?;
-        let preferred_target = existing_targets
-            .iter()
-            .find(|t| {
-                let url_l = t.identity.url.to_ascii_lowercase();
-                url_l.starts_with("http://") || url_l.starts_with("https://")
-            })
-            .cloned()
-            .or_else(|| existing_targets.into_iter().next());
-        let (tab, cdp_session_id) = if let Some(first) = preferred_target {
-            let sid = targets
-                .attach_to_target(&first.identity.target_id, Some(token), self.op_timeout)
+        let (tab, cdp_session_id) =
+            attach_verified_target(&transport, &targets, &navigator, self.op_timeout, token)
                 .await?;
-            let _ = transport
-                .send_command(
-                    Some(&sid),
-                    "Page.enable",
-                    serde_json::json!({}),
-                    Some(token),
-                    self.op_timeout,
-                )
-                .await;
-            (
-                BrowserTab {
-                    tab_id: first.identity.target_id,
-                    session_id: Some(sid.clone()),
-                    title: first.identity.title,
-                    url: first.identity.url,
-                    origin: first.identity.origin,
-                    active: true,
-                },
-                sid,
-            )
-        } else {
-            navigator.new_tab(None, 2_000, token).await?
-        };
-
-        let mut identity = identity_from_tab(&tab, Some(cdp_session_id.clone()));
-        if identity.origin.is_empty() && !identity.url.is_empty() {
-            identity.origin = extract_origin(&identity.url);
-        }
-
-        if session.managed_by_vca {
-            guard.manager = Some(mgr);
-        }
-        guard.transport = Some(transport);
-        guard.browser = Some(browser);
-        guard.cdp_session_id = Some(cdp_session_id);
-        guard.active_target = Some(identity);
+        store_connected_session(
+            &mut guard,
+            browser,
+            session.managed_by_vca.then_some(mgr),
+            transport,
+            &tab,
+            cdp_session_id,
+        );
 
         Ok(Some(tab))
     }
@@ -328,31 +274,11 @@ impl BrowserController {
             mgr.poll_exit()?;
         }
 
-        let same_browser = guard.browser == Some(browser);
-        let already_connected = same_browser
-            && guard
-                .transport
-                .as_ref()
-                .is_some_and(|t| t.connection_state() == BrowserConnectionState::Connected);
-
-        if already_connected
-            && let (Some(transport), Some(target)) = (&guard.transport, &guard.active_target)
+        if let Some(tab) = self
+            .reuse_or_reattach_existing(&mut guard, browser, token)
+            .await?
         {
-            let targets = BrowserTargetManager::new(Arc::clone(transport));
-            if let Ok(live) = targets
-                .verify_target_live(target, Some(token), self.op_timeout)
-                .await
-            {
-                guard.active_target = Some(live.clone());
-                return Ok(BrowserTab {
-                    tab_id: live.target_id,
-                    session_id: live.session_id.or_else(|| guard.cdp_session_id.clone()),
-                    title: live.title,
-                    url: live.url,
-                    origin: live.origin,
-                    active: true,
-                });
-            }
+            return Ok(tab);
         }
 
         if !self.allow_managed_launch {
@@ -395,55 +321,17 @@ impl BrowserController {
         let targets = BrowserTargetManager::new(Arc::clone(&transport));
         let navigator = BrowserNavigator::new(Arc::clone(&transport), self.op_timeout);
 
-        let existing_targets = targets.list_targets(Some(token), self.op_timeout).await?;
-        let preferred_target = existing_targets
-            .iter()
-            .find(|t| {
-                let url_l = t.identity.url.to_ascii_lowercase();
-                url_l.starts_with("http://") || url_l.starts_with("https://")
-            })
-            .cloned()
-            .or_else(|| existing_targets.into_iter().next());
-        let (tab, cdp_session_id) = if let Some(first) = preferred_target {
-            let sid = targets
-                .attach_to_target(&first.identity.target_id, Some(token), self.op_timeout)
+        let (tab, cdp_session_id) =
+            attach_verified_target(&transport, &targets, &navigator, self.op_timeout, token)
                 .await?;
-            let _ = transport
-                .send_command(
-                    Some(&sid),
-                    "Page.enable",
-                    serde_json::json!({}),
-                    Some(token),
-                    self.op_timeout,
-                )
-                .await;
-            (
-                BrowserTab {
-                    tab_id: first.identity.target_id,
-                    session_id: Some(sid.clone()),
-                    title: first.identity.title,
-                    url: first.identity.url,
-                    origin: first.identity.origin,
-                    active: true,
-                },
-                sid,
-            )
-        } else {
-            navigator.new_tab(None, 2_000, token).await?
-        };
-
-        let mut identity = identity_from_tab(&tab, Some(cdp_session_id.clone()));
-        if identity.origin.is_empty() && !identity.url.is_empty() {
-            identity.origin = extract_origin(&identity.url);
-        }
-
-        if session.managed_by_vca {
-            guard.manager = Some(mgr);
-        }
-        guard.transport = Some(transport);
-        guard.browser = Some(browser);
-        guard.cdp_session_id = Some(cdp_session_id);
-        guard.active_target = Some(identity);
+        store_connected_session(
+            &mut guard,
+            browser,
+            session.managed_by_vca.then_some(mgr),
+            transport,
+            &tab,
+            cdp_session_id,
+        );
 
         Ok(tab)
     }
@@ -455,24 +343,8 @@ impl BrowserController {
         registry: &ApplicationRegistry,
         token: &TaskToken,
     ) -> Result<BrowserOperationResult, BrowserError> {
-        self.ensure_connected(browser, registry, token).await?;
-        let mut guard = self.state.lock().await;
-        let (transport, session_id, target) = snapshot_session(&mut guard)?;
-        let navigator = BrowserNavigator::new(transport, self.op_timeout);
-        let res = navigator
-            .open_url(
-                &session_id,
-                &target.target_id,
-                url,
-                self.op_timeout.as_millis() as u64,
-                token,
-            )
-            .await?;
-        if let Some(ref tab) = res.tab {
-            guard.active_target = Some(identity_from_tab(tab, Some(session_id)));
-            guard.active_element_hint = None;
-        }
-        Ok(res)
+        self.navigate_with_recovery(browser, url, token, registry)
+            .await
     }
 
     pub async fn search(
@@ -482,25 +354,153 @@ impl BrowserController {
         registry: &ApplicationRegistry,
         token: &TaskToken,
     ) -> Result<BrowserOperationResult, BrowserError> {
+        let validated_url = build_search_url(query, &self.search_url_template)?;
+        let mut res = self
+            .navigate_with_recovery(browser, &validated_url, token, registry)
+            .await?;
+        res.operation = "search".to_string();
+        res.detail = format!("searched '{}' via {validated_url}", query.trim());
+        Ok(res)
+    }
+
+    async fn reuse_or_reattach_existing(
+        &self,
+        guard: &mut ControllerState,
+        browser: BrowserKind,
+        token: &TaskToken,
+    ) -> Result<Option<BrowserTab>, BrowserError> {
+        let already_connected = guard.browser == Some(browser)
+            && guard
+                .transport
+                .as_ref()
+                .is_some_and(|t| t.connection_state() == BrowserConnectionState::Connected);
+        if !already_connected {
+            return Ok(None);
+        }
+
+        let transport = Arc::clone(guard.transport.as_ref().expect("checked connected"));
+        let targets = BrowserTargetManager::new(Arc::clone(&transport));
+
+        if let Some(target) = guard.active_target.as_ref() {
+            match targets
+                .verify_target_live(target, Some(token), self.op_timeout)
+                .await
+            {
+                Ok(live) => {
+                    guard.active_target = Some(live.clone());
+                    return Ok(Some(BrowserTab {
+                        tab_id: live.target_id,
+                        session_id: live.session_id.or_else(|| guard.cdp_session_id.clone()),
+                        title: live.title,
+                        url: live.url,
+                        origin: live.origin,
+                        active: true,
+                    }));
+                }
+                Err(err @ BrowserError::Cancelled(_)) => return Err(err),
+                Err(BrowserError::Disconnected(_)) => {
+                    guard.transport = None;
+                    clear_active_tab(guard);
+                    return Ok(None);
+                }
+                Err(_) => {
+                    clear_active_tab(guard);
+                    if !self.allow_managed_launch {
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+
+        if transport.connection_state() != BrowserConnectionState::Connected {
+            guard.transport = None;
+            clear_active_tab(guard);
+            return Ok(None);
+        }
+
+        let navigator = BrowserNavigator::new(Arc::clone(&transport), self.op_timeout);
+        match attach_verified_target(&transport, &targets, &navigator, self.op_timeout, token).await
+        {
+            Ok((tab, sid)) => {
+                guard.cdp_session_id = Some(sid.clone());
+                guard.active_target = Some(identity_from_tab(&tab, Some(sid)));
+                guard.active_element_hint = None;
+                Ok(Some(tab))
+            }
+            Err(err @ BrowserError::Disconnected(_)) => {
+                guard.transport = None;
+                clear_active_tab(guard);
+                if !self.allow_managed_launch {
+                    Err(err)
+                } else {
+                    Ok(None)
+                }
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn navigate_with_recovery(
+        &self,
+        browser: BrowserKind,
+        validated_url: &str,
+        token: &TaskToken,
+        registry: &ApplicationRegistry,
+    ) -> Result<BrowserOperationResult, BrowserError> {
         self.ensure_connected(browser, registry, token).await?;
+        let wait_ms = self.op_timeout.as_millis() as u64;
         let mut guard = self.state.lock().await;
         let (transport, session_id, target) = snapshot_session(&mut guard)?;
-        let navigator = BrowserNavigator::new(transport, self.op_timeout);
-        let res = navigator
-            .search(
+        let navigator = BrowserNavigator::new(Arc::clone(&transport), self.op_timeout);
+        match navigator
+            .open_url(
                 &session_id,
                 &target.target_id,
-                query,
-                &self.search_url_template,
-                self.op_timeout.as_millis() as u64,
+                validated_url,
+                wait_ms,
                 token,
             )
-            .await?;
-        if let Some(ref tab) = res.tab {
-            guard.active_target = Some(identity_from_tab(tab, Some(session_id)));
-            guard.active_element_hint = None;
+            .await
+        {
+            Ok(res) => {
+                if let Some(ref tab) = res.tab {
+                    guard.active_target = Some(identity_from_tab(tab, Some(session_id)));
+                    guard.active_element_hint = None;
+                }
+                Ok(res)
+            }
+            Err(err)
+                if is_stale_or_hung_target_error(&err)
+                    && !token.is_stale()
+                    && transport.connection_state() == BrowserConnectionState::Connected =>
+            {
+                tracing::warn!(
+                    target_id = %target.target_id,
+                    error = %err,
+                    "active CDP tab stale or stalled on Page.enable; recovering in fresh tab"
+                );
+                detach_best_effort(&transport, &session_id).await;
+                clear_active_tab(&mut guard);
+                let (tab, new_sid) = navigator
+                    .new_tab(Some(validated_url), wait_ms, token)
+                    .await?;
+                guard.cdp_session_id = Some(new_sid.clone());
+                guard.active_target = Some(identity_from_tab(&tab, Some(new_sid)));
+                guard.active_element_hint = None;
+                Ok(tab_nav_result(
+                    "navigate",
+                    tab.clone(),
+                    format!("navigated to {}", tab.url),
+                ))
+            }
+            Err(err) => {
+                if is_stale_or_hung_target_error(&err) {
+                    detach_best_effort(&transport, &session_id).await;
+                    clear_active_tab(&mut guard);
+                }
+                Err(err)
+            }
         }
-        Ok(res)
     }
 
     pub async fn go_back(
@@ -956,5 +956,548 @@ pub fn parse_browser_element_hint(raw: &str) -> BrowserElementHint {
             .unwrap_or(cleaned)
             .trim();
         BrowserElementHint::for_query(stripped)
+    }
+}
+
+fn clear_active_tab(guard: &mut ControllerState) {
+    guard.cdp_session_id = None;
+    guard.active_target = None;
+    guard.active_element_hint = None;
+}
+
+fn store_connected_session(
+    guard: &mut ControllerState,
+    browser: BrowserKind,
+    managed_mgr: Option<BrowserManager>,
+    transport: Arc<dyn CdpTransport>,
+    tab: &BrowserTab,
+    cdp_session_id: String,
+) {
+    let mut identity = identity_from_tab(tab, Some(cdp_session_id.clone()));
+    if identity.origin.is_empty() && !identity.url.is_empty() {
+        identity.origin = extract_origin(&identity.url);
+    }
+    if let Some(mgr) = managed_mgr {
+        guard.manager = Some(mgr);
+    }
+    guard.transport = Some(transport);
+    guard.browser = Some(browser);
+    guard.cdp_session_id = Some(cdp_session_id);
+    guard.active_target = Some(identity);
+    guard.active_element_hint = None;
+}
+
+fn is_stale_or_hung_target_error(err: &BrowserError) -> bool {
+    match err {
+        BrowserError::TargetClosed(_) | BrowserError::TargetNotFound(_) => true,
+        BrowserError::OperationTimeout { op, .. } => op == "Page.enable",
+        _ => false,
+    }
+}
+
+async fn detach_best_effort(transport: &Arc<dyn CdpTransport>, session_id: &str) {
+    if session_id.trim().is_empty() {
+        return;
+    }
+    let _ = transport
+        .send_command(
+            None,
+            "Target.detachFromTarget",
+            serde_json::json!({ "sessionId": session_id }),
+            None,
+            Duration::from_millis(250),
+        )
+        .await;
+}
+
+fn is_web_http_url(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://")
+}
+
+fn is_browser_settings_or_devtools_url(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    lower.starts_with("chrome://inspect")
+        || lower.starts_with("edge://inspect")
+        || lower.starts_with("devtools://")
+}
+
+fn push_unique_candidate<'a>(
+    out: &mut Vec<&'a BrowserTarget>,
+    seen: &mut HashSet<&'a str>,
+    candidate: &'a BrowserTarget,
+) {
+    if seen.insert(candidate.identity.target_id.as_str()) {
+        out.push(candidate);
+    }
+}
+
+fn select_target_candidates(targets: &[BrowserTarget]) -> Vec<&BrowserTarget> {
+    let mut out = Vec::with_capacity(targets.len());
+    let mut seen = HashSet::with_capacity(targets.len());
+
+    // Tier 1: unattached http/https pages; try newest (last) and first before middle tabs
+    // because Chrome lists older sleeping Memory Saver tabs alongside recently active tabs.
+    let unattached_http: Vec<&BrowserTarget> = targets
+        .iter()
+        .filter(|t| !t.attached && is_web_http_url(&t.identity.url))
+        .collect();
+    if let Some(last) = unattached_http.last().copied() {
+        push_unique_candidate(&mut out, &mut seen, last);
+    }
+    if let Some(first) = unattached_http.first().copied() {
+        push_unique_candidate(&mut out, &mut seen, first);
+    }
+    for t in unattached_http.into_iter().rev() {
+        push_unique_candidate(&mut out, &mut seen, t);
+    }
+
+    // Tier 2: unattached neutral pages (e.g. about:blank, chrome://newtab), preserving chrome://inspect.
+    for t in targets.iter().rev() {
+        if !t.attached && !is_browser_settings_or_devtools_url(&t.identity.url) {
+            push_unique_candidate(&mut out, &mut seen, t);
+        }
+    }
+
+    // Tier 3: already-attached http/https tabs (e.g. user opened DevTools on an active tab).
+    for t in targets.iter().rev() {
+        if t.attached && is_web_http_url(&t.identity.url) {
+            push_unique_candidate(&mut out, &mut seen, t);
+        }
+    }
+
+    out
+}
+
+async fn attach_verified_target(
+    transport: &Arc<dyn CdpTransport>,
+    targets: &BrowserTargetManager,
+    navigator: &BrowserNavigator,
+    op_timeout: Duration,
+    token: &TaskToken,
+) -> Result<(BrowserTab, String), BrowserError> {
+    let probe_timeout = op_timeout.min(TAB_PROBE_TIMEOUT);
+    let existing_targets = targets.list_targets(Some(token), op_timeout).await?;
+
+    for candidate in select_target_candidates(&existing_targets)
+        .into_iter()
+        .take(MAX_TARGET_PROBES)
+    {
+        let sid = match targets
+            .attach_to_target(&candidate.identity.target_id, Some(token), probe_timeout)
+            .await
+        {
+            Ok(sid) => sid,
+            Err(err @ (BrowserError::Cancelled(_) | BrowserError::Disconnected(_))) => {
+                return Err(err);
+            }
+            Err(err) => {
+                tracing::debug!(
+                    target_id = %candidate.identity.target_id,
+                    url = %candidate.identity.url,
+                    error = %err,
+                    "skipping candidate CDP target during attach"
+                );
+                continue;
+            }
+        };
+
+        match transport
+            .send_command(
+                Some(&sid),
+                "Page.enable",
+                serde_json::json!({}),
+                Some(token),
+                probe_timeout,
+            )
+            .await
+        {
+            Ok(_) => {
+                return Ok((
+                    BrowserTab {
+                        tab_id: candidate.identity.target_id.clone(),
+                        session_id: Some(sid.clone()),
+                        title: candidate.identity.title.clone(),
+                        url: candidate.identity.url.clone(),
+                        origin: candidate.identity.origin.clone(),
+                        active: true,
+                    },
+                    sid,
+                ));
+            }
+            Err(BrowserError::Cancelled(reason)) => {
+                detach_best_effort(transport, &sid).await;
+                return Err(BrowserError::Cancelled(reason));
+            }
+            Err(BrowserError::Disconnected(reason)) => {
+                return Err(BrowserError::Disconnected(reason));
+            }
+            Err(err) => {
+                tracing::warn!(
+                    target_id = %candidate.identity.target_id,
+                    url = %candidate.identity.url,
+                    error = %err,
+                    "candidate CDP target failed Page.enable probe; detaching and trying next tab"
+                );
+                detach_best_effort(transport, &sid).await;
+            }
+        }
+    }
+
+    navigator.new_tab(None, 2_000, token).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::browser::models::{CdpEvent, MockCdpTransport};
+    use crate::execution::cancellation::CancellationController;
+    use serde_json::json;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    fn make_target(id: &str, url: &str, attached: bool) -> BrowserTarget {
+        BrowserTarget {
+            identity: BrowserTargetIdentity {
+                target_id: id.to_string(),
+                session_id: None,
+                origin: extract_origin(url),
+                url: url.to_string(),
+                title: id.to_string(),
+            },
+            target_type: "page".to_string(),
+            attached,
+        }
+    }
+
+    #[test]
+    fn select_target_candidates_prioritizes_unattached_web_and_preserves_inspect() {
+        let targets = vec![
+            make_target("inspect-1", "chrome://inspect/#remote-debugging", false),
+            make_target("attached-web", "https://devtools.example/", true),
+            make_target("old-web", "https://old.example/", false),
+            make_target("newtab-1", "chrome://newtab/", false),
+            make_target("newest-web", "https://newest.example/", false),
+        ];
+
+        let ordered_ids: Vec<&str> = select_target_candidates(&targets)
+            .into_iter()
+            .map(|t| t.identity.target_id.as_str())
+            .collect();
+
+        assert_eq!(
+            ordered_ids,
+            vec!["newest-web", "old-web", "newtab-1", "attached-web"]
+        );
+    }
+
+    #[tokio::test]
+    async fn attach_verified_target_detaches_hung_tab_and_selects_live_tab() {
+        let transport_concrete = Arc::new(MockCdpTransport::new());
+        let transport: Arc<dyn CdpTransport> =
+            Arc::clone(&transport_concrete) as Arc<dyn CdpTransport>;
+        transport_concrete.set_handler(|sid, method, params| match method {
+            "Target.getTargets" => Ok(json!({
+                "targetInfos": [
+                    {
+                        "targetId": "tab-discarded",
+                        "type": "page",
+                        "title": "Sleeping Tab",
+                        "url": "https://sleeping.example/",
+                        "attached": false
+                    },
+                    {
+                        "targetId": "tab-live",
+                        "type": "page",
+                        "title": "Live Tab",
+                        "url": "https://live.example/",
+                        "attached": false
+                    }
+                ]
+            })),
+            "Target.attachToTarget" => {
+                let tid = params["targetId"].as_str().unwrap_or("");
+                Ok(json!({ "sessionId": format!("sid-{tid}") }))
+            }
+            "Page.enable" => {
+                if sid == Some("sid-tab-live") {
+                    Err(BrowserError::OperationTimeout {
+                        op: "Page.enable".to_string(),
+                        timeout_ms: 750,
+                    })
+                } else {
+                    Ok(json!({}))
+                }
+            }
+            "Target.detachFromTarget" => Ok(json!({})),
+            "Page.getNavigationHistory" => Ok(json!({
+                "currentIndex": 0,
+                "entries": [{ "id": 1, "url": "https://github.com/", "title": "GitHub" }]
+            })),
+            "Page.navigate" => Ok(json!({ "frameId": "main", "loaderId": "loader-1" })),
+            other => panic!("unexpected CDP method '{other}'"),
+        });
+
+        let targets = BrowserTargetManager::new(Arc::clone(&transport));
+        let navigator = BrowserNavigator::new(Arc::clone(&transport), Duration::from_secs(2));
+        let cancel = CancellationController::new();
+        let token = cancel.begin_task(None);
+
+        let (tab, sid) = attach_verified_target(
+            &transport,
+            &targets,
+            &navigator,
+            Duration::from_secs(2),
+            &token,
+        )
+        .await
+        .expect("should fall back to live responsive tab");
+
+        assert_eq!(tab.tab_id, "tab-discarded");
+        assert_eq!(sid, "sid-tab-discarded");
+
+        let cmds = transport_concrete.take_commands();
+        assert!(cmds.iter().any(|(_, m, p)| {
+            m == "Target.detachFromTarget" && p["sessionId"] == "sid-tab-live"
+        }));
+    }
+
+    #[tokio::test]
+    async fn attach_verified_target_creates_new_tab_when_existing_tabs_fail_page_enable() {
+        let transport_concrete = Arc::new(MockCdpTransport::new());
+        let transport: Arc<dyn CdpTransport> =
+            Arc::clone(&transport_concrete) as Arc<dyn CdpTransport>;
+        transport_concrete.set_handler(|sid, method, params| match method {
+            "Target.getTargets" => Ok(json!({
+                "targetInfos": [
+                    {
+                        "targetId": "tab-inspect",
+                        "type": "page",
+                        "title": "Inspect",
+                        "url": "chrome://inspect/#remote-debugging",
+                        "attached": false
+                    },
+                    {
+                        "targetId": "tab-hung",
+                        "type": "page",
+                        "title": "Hung",
+                        "url": "https://hung.example/",
+                        "attached": false
+                    }
+                ]
+            })),
+            "Target.attachToTarget" => {
+                let tid = params["targetId"].as_str().unwrap_or("");
+                Ok(json!({ "sessionId": format!("sid-{tid}") }))
+            }
+            "Target.createTarget" => Ok(json!({ "targetId": "tab-fresh" })),
+            "Page.enable" => {
+                if sid == Some("sid-tab-fresh") {
+                    Ok(json!({}))
+                } else {
+                    Err(BrowserError::OperationTimeout {
+                        op: "Page.enable".to_string(),
+                        timeout_ms: 750,
+                    })
+                }
+            }
+            "Target.detachFromTarget" => Ok(json!({})),
+            "Page.getNavigationHistory" => Ok(json!({
+                "currentIndex": 0,
+                "entries": [{ "id": 1, "url": "about:blank", "title": "about:blank" }]
+            })),
+            "Runtime.evaluate" => panic!("no JS evaluation allowed"),
+            other => panic!("unexpected CDP method '{other}'"),
+        });
+
+        let targets = BrowserTargetManager::new(Arc::clone(&transport));
+        let navigator = BrowserNavigator::new(Arc::clone(&transport), Duration::from_secs(2));
+        let cancel = CancellationController::new();
+        let token = cancel.begin_task(None);
+
+        let (tab, sid) = attach_verified_target(
+            &transport,
+            &targets,
+            &navigator,
+            Duration::from_secs(2),
+            &token,
+        )
+        .await
+        .expect("should create fresh blank tab instead of using hung or inspect tabs");
+
+        assert_eq!(tab.tab_id, "tab-fresh");
+        assert_eq!(sid, "sid-tab-fresh");
+    }
+
+    #[tokio::test]
+    async fn navigate_url_recovers_in_fresh_tab_when_active_session_stalls_on_page_enable() {
+        let transport = Arc::new(MockCdpTransport::new());
+        let weak_transport = Arc::downgrade(&transport);
+        let recovered_created = Arc::new(AtomicBool::new(false));
+        let created_flag = Arc::clone(&recovered_created);
+
+        transport.set_handler(move |sid, method, params| match method {
+            "Target.getTargets" => {
+                let mut infos = vec![json!({
+                    "targetId": "tab-stale",
+                    "type": "page",
+                    "title": "Stale",
+                    "url": "https://stale.example/",
+                    "attached": true
+                })];
+                if created_flag.load(Ordering::Relaxed) {
+                    infos.push(json!({
+                        "targetId": "tab-fresh",
+                        "type": "page",
+                        "title": "GitHub",
+                        "url": "https://github.com/",
+                        "attached": true
+                    }));
+                }
+                Ok(json!({ "targetInfos": infos }))
+            }
+            "Page.enable" => {
+                if sid == Some("sid-stale") {
+                    Err(BrowserError::OperationTimeout {
+                        op: "Page.enable".to_string(),
+                        timeout_ms: 5000,
+                    })
+                } else {
+                    if let Some(tx) = weak_transport.upgrade() {
+                        let emit_sid = sid.map(str::to_string);
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                            tx.emit_event(CdpEvent {
+                                session_id: emit_sid,
+                                method: "Page.loadEventFired".to_string(),
+                                params: json!({ "timestamp": 1.0 }),
+                            });
+                        });
+                    }
+                    Ok(json!({}))
+                }
+            }
+            "Target.createTarget" => {
+                created_flag.store(true, Ordering::Relaxed);
+                Ok(json!({ "targetId": "tab-fresh" }))
+            }
+            "Target.attachToTarget" => {
+                let tid = params["targetId"].as_str().unwrap_or("");
+                Ok(json!({ "sessionId": format!("sid-{tid}") }))
+            }
+            "Target.detachFromTarget" => Ok(json!({})),
+            "Page.getNavigationHistory" => Ok(json!({
+                "currentIndex": 0,
+                "entries": [{ "id": 1, "url": "https://github.com/", "title": "GitHub" }]
+            })),
+            "Page.navigate" => Ok(json!({ "frameId": "main", "loaderId": "loader-1" })),
+            other => panic!("unexpected CDP method '{other}'"),
+        });
+
+        let controller = BrowserController::for_transport(
+            BrowserKind::Chrome,
+            Arc::clone(&transport) as Arc<dyn CdpTransport>,
+            BrowserTargetIdentity {
+                target_id: "tab-stale".to_string(),
+                session_id: Some("sid-stale".to_string()),
+                origin: "https://stale.example".to_string(),
+                url: "https://stale.example/".to_string(),
+                title: "Stale".to_string(),
+            },
+            Some("sid-stale".to_string()),
+            Duration::from_secs(2),
+        );
+
+        let registry = ApplicationRegistry::default();
+        let cancel = CancellationController::new();
+        let token = cancel.begin_task(None);
+
+        let res = controller
+            .navigate_url(
+                BrowserKind::Chrome,
+                "https://github.com/",
+                &registry,
+                &token,
+            )
+            .await
+            .expect("stale Page.enable should recover cleanly on fresh tab");
+
+        let tab = res.tab.expect("navigation result includes tab");
+        assert_eq!(tab.tab_id, "tab-fresh");
+        assert_eq!(
+            controller
+                .session_snapshot()
+                .await
+                .and_then(|s| s.active_tab_id)
+                .as_deref(),
+            Some("tab-fresh")
+        );
+
+        let cmds = transport.take_commands();
+        assert!(
+            cmds.iter().any(|(_, m, p)| {
+                m == "Target.detachFromTarget" && p["sessionId"] == "sid-stale"
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn try_connect_existing_reattaches_without_reconnect_after_close_tab() {
+        let transport = Arc::new(MockCdpTransport::new());
+        transport.set_handler(|_sid, method, params| match method {
+            "Target.closeTarget" => Ok(json!({ "success": true })),
+            "Target.getTargets" => Ok(json!({
+                "targetInfos": [{
+                    "targetId": "tab-remaining",
+                    "type": "page",
+                    "title": "Docs",
+                    "url": "https://doc.rust-lang.org/",
+                    "attached": false
+                }]
+            })),
+            "Target.attachToTarget" => {
+                let tid = params["targetId"].as_str().unwrap_or("");
+                Ok(json!({ "sessionId": format!("sid-{tid}") }))
+            }
+            "Page.enable" => Ok(json!({})),
+            other => panic!("unexpected CDP method '{other}'"),
+        });
+
+        let controller = BrowserController::for_transport(
+            BrowserKind::Chrome,
+            Arc::clone(&transport) as Arc<dyn CdpTransport>,
+            BrowserTargetIdentity {
+                target_id: "tab-old".to_string(),
+                session_id: Some("sid-old".to_string()),
+                origin: "https://old.example".to_string(),
+                url: "https://old.example/".to_string(),
+                title: "Old".to_string(),
+            },
+            Some("sid-old".to_string()),
+            Duration::from_secs(2),
+        );
+
+        let cancel = CancellationController::new();
+        let token = cancel.begin_task(None);
+
+        controller
+            .close_tab(None, &token)
+            .await
+            .expect("close_tab should clear active target while keeping transport");
+
+        let reattached = controller
+            .try_connect_existing(BrowserKind::Chrome, &token)
+            .await
+            .expect("reattach on connected transport must not error")
+            .expect("should reattach remaining live tab on same connected transport");
+
+        assert_eq!(reattached.tab_id, "tab-remaining");
+        assert_eq!(
+            controller
+                .session_snapshot()
+                .await
+                .and_then(|s| s.active_tab_id)
+                .as_deref(),
+            Some("tab-remaining")
+        );
     }
 }

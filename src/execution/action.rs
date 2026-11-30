@@ -288,6 +288,40 @@ pub enum ActionKind {
     },
 }
 
+impl ActionKind {
+    /// Returns `true` when executing this action in a browser flow needs live CDP
+    /// DOM/page/tab automation rather than simple app focus or OS URL open.
+    pub fn requires_browser_cdp(&self) -> bool {
+        matches!(
+            self,
+            ActionKind::BrowserNewTab { url: None, .. }
+                | ActionKind::BrowserSwitchTab { .. }
+                | ActionKind::BrowserCloseTab { .. }
+                | ActionKind::BrowserNavigateBack { .. }
+                | ActionKind::BrowserNavigateForward { .. }
+                | ActionKind::BrowserReload { .. }
+                | ActionKind::BrowserFocusElement { .. }
+                | ActionKind::ClickElement { .. }
+                | ActionKind::ToggleControl { .. }
+                | ActionKind::SelectOption { .. }
+                | ActionKind::ExpandCollapseControl { .. }
+                | ActionKind::TypeText { .. }
+                | ActionKind::PressKey { .. }
+                | ActionKind::Scroll { .. }
+                | ActionKind::WaitForElement { .. }
+                | ActionKind::ReadPage { .. }
+                | ActionKind::SubmitPrompt { .. }
+        )
+    }
+
+    /// Returns `true` when any action in the workflow will need live CDP automation.
+    pub fn plan_requires_browser_cdp<'a>(
+        actions: impl IntoIterator<Item = &'a ActionKind>,
+    ) -> bool {
+        actions.into_iter().any(ActionKind::requires_browser_cdp)
+    }
+}
+
 /// Full execution record for one action, including lifecycle trace and latency timings.
 #[derive(Debug, Clone)]
 pub struct ActionRecord {
@@ -318,5 +352,77 @@ impl ActionRecord {
     pub fn transition(&mut self, next: ExecutionLifecycle) {
         self.lifecycle = next.clone();
         self.lifecycle_history.push(next);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plan_requires_browser_cdp_skips_plain_open_navigate_and_search() {
+        let plain_open = vec![ActionKind::OpenApplication {
+            app_id: "chrome".to_string(),
+            args: Vec::new(),
+        }];
+        assert!(!ActionKind::plan_requires_browser_cdp(&plain_open));
+
+        let open_and_nav = vec![
+            ActionKind::OpenApplication {
+                app_id: "chrome".to_string(),
+                args: Vec::new(),
+            },
+            ActionKind::FocusApplication {
+                app_id: "chrome".to_string(),
+            },
+            ActionKind::NavigateBrowser {
+                url: "https://github.com/".to_string(),
+                browser_id: "chrome".to_string(),
+            },
+        ];
+        assert!(!ActionKind::plan_requires_browser_cdp(&open_and_nav));
+
+        let search_only = vec![ActionKind::SearchWeb {
+            query: "rust".to_string(),
+            browser_id: "chrome".to_string(),
+        }];
+        assert!(!ActionKind::plan_requires_browser_cdp(&search_only));
+
+        let new_tab_with_url = vec![ActionKind::BrowserNewTab {
+            browser_id: "chrome".to_string(),
+            url: Some("https://github.com/".to_string()),
+        }];
+        assert!(!ActionKind::plan_requires_browser_cdp(&new_tab_with_url));
+    }
+
+    #[test]
+    fn plan_requires_browser_cdp_detects_dom_and_tab_actions() {
+        let chained = vec![
+            ActionKind::OpenApplication {
+                app_id: "chrome".to_string(),
+                args: Vec::new(),
+            },
+            ActionKind::NavigateBrowser {
+                url: "https://github.com/".to_string(),
+                browser_id: "chrome".to_string(),
+            },
+            ActionKind::ClickElement {
+                target: "search bar".to_string(),
+            },
+            ActionKind::TypeText {
+                text: "rust".to_string(),
+                expected_app_id: Some("chrome".to_string()),
+            },
+        ];
+        assert!(ActionKind::plan_requires_browser_cdp(&chained));
+
+        assert!(ActionKind::ReadPage { max_chars: 1000 }.requires_browser_cdp());
+        assert!(
+            ActionKind::BrowserNewTab {
+                browser_id: "chrome".to_string(),
+                url: None,
+            }
+            .requires_browser_cdp()
+        );
     }
 }

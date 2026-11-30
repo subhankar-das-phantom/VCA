@@ -157,25 +157,7 @@ impl BrowserNavigator {
         token: &TaskToken,
     ) -> Result<BrowserOperationResult, BrowserError> {
         let trimmed_query = query.trim();
-        if trimmed_query.is_empty() {
-            return Err(BrowserError::ProtocolError {
-                method: "search".to_string(),
-                code: -32602,
-                message: "search query must not be empty".to_string(),
-            });
-        }
-        if !search_url_template.contains("{query}") {
-            return Err(BrowserError::ProtocolError {
-                method: "search".to_string(),
-                code: -32602,
-                message: "search_url_template must contain '{query}' placeholder".to_string(),
-            });
-        }
-
-        let encoded: String =
-            url::form_urlencoded::byte_serialize(trimmed_query.as_bytes()).collect();
-        let search_url = search_url_template.replace("{query}", &encoded);
-        let validated_url = validate_navigation_url(&search_url)?;
+        let validated_url = build_search_url(trimmed_query, search_url_template)?;
 
         let mut result = self
             .open_url(
@@ -585,6 +567,31 @@ fn validate_history_entry_url(raw_url: &str) -> Result<(), BrowserError> {
         return Ok(());
     }
     validate_navigation_url(raw_url).map(|_| ())
+}
+
+pub(crate) fn build_search_url(
+    query: &str,
+    search_url_template: &str,
+) -> Result<String, BrowserError> {
+    let trimmed_query = query.trim();
+    if trimmed_query.is_empty() {
+        return Err(BrowserError::ProtocolError {
+            method: "search".to_string(),
+            code: -32602,
+            message: "search query must not be empty".to_string(),
+        });
+    }
+    if !search_url_template.contains("{query}") {
+        return Err(BrowserError::ProtocolError {
+            method: "search".to_string(),
+            code: -32602,
+            message: "search_url_template must contain '{query}' placeholder".to_string(),
+        });
+    }
+
+    let encoded: String = url::form_urlencoded::byte_serialize(trimmed_query.as_bytes()).collect();
+    let search_url = search_url_template.replace("{query}", &encoded);
+    validate_navigation_url(&search_url)
 }
 
 fn ensure_not_stale(token: &TaskToken, reason: &str) -> Result<(), BrowserError> {

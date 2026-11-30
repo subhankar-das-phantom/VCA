@@ -132,6 +132,7 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
         cancellation: &CancellationController,
         token: &TaskToken,
     ) -> TaskReport {
+        let allow_external_cdp_attach = ActionKind::plan_requires_browser_cdp(&actions);
         let mut outcomes = Vec::with_capacity(actions.len());
         let mut cancelled = false;
         let mut blocked_reason = None;
@@ -145,13 +146,16 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
             }
 
             let outcome = self
-                .execute_single_with_pinned(
+                .execute_single_with_cdp_policy(
                     task_id,
                     kind,
                     registry,
                     cancellation,
                     token,
                     Some(&mut pinned_target),
+                    None,
+                    None,
+                    allow_external_cdp_attach,
                 )
                 .await;
 
@@ -236,6 +240,33 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
         pinned_target: Option<&mut Option<PinnedWindowTarget>>,
         workflow_id: Option<WorkflowId>,
         workflow_auth: Option<&WorkflowExecutionAuth>,
+    ) -> ActionOutcome {
+        self.execute_single_with_cdp_policy(
+            task_id,
+            kind,
+            registry,
+            cancellation,
+            token,
+            pinned_target,
+            workflow_id,
+            workflow_auth,
+            true,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn execute_single_with_cdp_policy(
+        &self,
+        task_id: TaskId,
+        kind: ActionKind,
+        registry: &ApplicationRegistry,
+        cancellation: &CancellationController,
+        token: &TaskToken,
+        pinned_target: Option<&mut Option<PinnedWindowTarget>>,
+        workflow_id: Option<WorkflowId>,
+        workflow_auth: Option<&WorkflowExecutionAuth>,
+        allow_external_cdp_attach: bool,
     ) -> ActionOutcome {
         let action_id = ActionId(self.next_action_id.fetch_add(1, Ordering::Relaxed));
         let mut record = ActionRecord::new(action_id, task_id, token.generation, kind);
@@ -323,6 +354,7 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                 pinned_target,
                 eff_wf_id,
                 workflow_auth,
+                allow_external_cdp_attach,
             )
             .await;
 
@@ -460,6 +492,7 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
         mut pinned_target: Option<&mut Option<PinnedWindowTarget>>,
         workflow_id: WorkflowId,
         workflow_auth: Option<&WorkflowExecutionAuth>,
+        allow_external_cdp_attach: bool,
     ) -> Result<(String, VerificationStatus), ExecutionError> {
         match &record.kind {
             ActionKind::OpenApplication { app_id, args } => {
@@ -467,9 +500,16 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                     && args.is_empty()
                     && let Some(kind) = BrowserKind::from_app_id(app_id)
                 {
-                    let attach_existing = !bc.allows_managed_launch()
-                        || bc.is_active_session_for(Some(app_id)).await
-                        || matches!(bc.try_connect_existing(kind, token).await, Ok(Some(_)));
+                    let attach_existing = self
+                        .should_use_cdp_for_browser_step(
+                            bc,
+                            kind,
+                            registry,
+                            allow_external_cdp_attach,
+                            true,
+                            token,
+                        )
+                        .await;
                     if attach_existing {
                         match bc.ensure_connected(kind, registry, token).await {
                             Ok(tab) => {
@@ -687,9 +727,16 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                 if let Some(ref bc) = self.browser
                     && let Some(kind) = BrowserKind::from_app_id(browser_id)
                 {
-                    let attach_existing = !bc.allows_managed_launch()
-                        || bc.is_active_session_for(Some(browser_id)).await
-                        || matches!(bc.try_connect_existing(kind, token).await, Ok(Some(_)));
+                    let attach_existing = self
+                        .should_use_cdp_for_browser_step(
+                            bc,
+                            kind,
+                            registry,
+                            allow_external_cdp_attach,
+                            true,
+                            token,
+                        )
+                        .await;
                     if attach_existing {
                         match bc.search(kind, query, registry, token).await {
                             Ok(res) => {
@@ -737,9 +784,16 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                 if let Some(ref bc) = self.browser
                     && let Some(kind) = BrowserKind::from_app_id(browser_id)
                 {
-                    let attach_existing = !bc.allows_managed_launch()
-                        || bc.is_active_session_for(Some(browser_id)).await
-                        || matches!(bc.try_connect_existing(kind, token).await, Ok(Some(_)));
+                    let attach_existing = self
+                        .should_use_cdp_for_browser_step(
+                            bc,
+                            kind,
+                            registry,
+                            allow_external_cdp_attach,
+                            true,
+                            token,
+                        )
+                        .await;
                     if attach_existing {
                         match bc.navigate_url(kind, &validated_url, registry, token).await {
                             Ok(res) => {
@@ -785,9 +839,16 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                 let bc = self.require_browser_controller()?;
                 let kind = BrowserKind::from_app_id(browser_id)
                     .ok_or_else(|| AutomationError::ApplicationNotFound(browser_id.clone()))?;
-                if bc.allows_managed_launch()
-                    && !bc.is_active_session_for(Some(browser_id)).await
-                    && !matches!(bc.try_connect_existing(kind, token).await, Ok(Some(_)))
+                if !self
+                    .should_use_cdp_for_browser_step(
+                        bc,
+                        kind,
+                        registry,
+                        allow_external_cdp_attach,
+                        false,
+                        token,
+                    )
+                    .await
                     && let Some(u) = url.as_deref()
                 {
                     let validated_url = validate_navigation_url(u).map_err(map_browser_err)?;
@@ -1837,6 +1898,38 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
         }
     }
 
+    async fn should_use_cdp_for_browser_step(
+        &self,
+        bc: &BrowserController,
+        kind: BrowserKind,
+        registry: &ApplicationRegistry,
+        allow_external_cdp_attach: bool,
+        launch_managed_if_closed: bool,
+        token: &TaskToken,
+    ) -> bool {
+        let browser_id = kind.app_id();
+        if !bc.allows_managed_launch() || bc.is_active_session_for(Some(browser_id)).await {
+            return true;
+        }
+        if !allow_external_cdp_attach {
+            return false;
+        }
+        if matches!(bc.try_connect_existing(kind, token).await, Ok(Some(_))) {
+            return true;
+        }
+        launch_managed_if_closed && !self.has_open_browser_window(browser_id, registry)
+    }
+
+    fn has_open_browser_window(&self, app_id: &str, registry: &ApplicationRegistry) -> bool {
+        let Some(app) = registry.resolve_app(app_id) else {
+            return false;
+        };
+        matches!(
+            self.platform.find_window(&app.to_window_query(None)),
+            Ok(Some(_))
+        )
+    }
+
     async fn ensure_cdp_or_refuse_duplicate_browser(
         &self,
         bc: &BrowserController,
@@ -1850,19 +1943,14 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
         if matches!(bc.try_connect_existing(kind, token).await, Ok(Some(_))) {
             return Ok(());
         }
-        if let Some(app) = registry.resolve_app(kind.app_id())
-            && self
-                .platform
-                .find_window(&app.to_window_query(None))?
-                .is_some()
-        {
+        if self.has_open_browser_window(kind.app_id(), registry) {
             let scheme = if kind == BrowserKind::Edge {
                 "edge"
             } else {
                 "chrome"
             };
             return Err(map_browser_err(BrowserError::Disconnected(format!(
-                "your running {} window does not have local CDP debugging enabled. Open {scheme}://inspect/#remote-debugging to enable live page control in your logged-in profile (or close {} to use VCA's persistent automation profile)",
+                "your running {} window does not have local CDP debugging enabled. Open {scheme}://inspect/#remote-debugging (prompts Allow once per VCA session) for live page control in your logged-in profile, or close {} so VCA can launch its persistent zero-prompt profile",
                 kind.display_name(),
                 kind.display_name()
             ))));
