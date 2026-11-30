@@ -13,6 +13,42 @@ pub struct VcaConfig {
     pub diagnostics: DiagnosticsConfig,
     pub audio: AudioConfig,
     pub speech: SpeechConfig,
+    pub reasoning: ReasoningConfig,
+}
+
+/// Optional local CPU reasoning runtime configuration (Phase 6).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ReasoningConfig {
+    pub enabled: bool,
+    pub model_path: PathBuf,
+    pub llama_server_path: Option<PathBuf>,
+    pub n_threads: u32,
+    pub ctx_size: u32,
+    pub max_tokens: u32,
+    pub request_timeout_ms: u64,
+    pub startup_timeout_ms: u64,
+    pub port: u16,
+    pub warm_up: bool,
+    pub non_thinking_mode: bool,
+}
+
+impl Default for ReasoningConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            model_path: PathBuf::new(),
+            llama_server_path: None,
+            n_threads: 4,
+            ctx_size: 2048,
+            max_tokens: 512,
+            request_timeout_ms: 8000,
+            startup_timeout_ms: 30_000,
+            port: 18080,
+            warm_up: true,
+            non_thinking_mode: true,
+        }
+    }
 }
 
 /// Microphone capture and buffering settings.

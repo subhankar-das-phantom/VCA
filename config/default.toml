@@ -54,3 +54,12 @@ vad_hangover_frames = 10
 ort_intra_threads = 4
 preload_on_startup = true
 language = "en"
+
+[reasoning]
+enabled = false
+model_path = ""
+n_threads = 4
+ctx_size = 2048
+max_tokens = 512
+request_timeout_ms = 8000
+warm_up = true

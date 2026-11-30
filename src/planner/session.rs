@@ -16,6 +16,7 @@ use crate::execution::workflow::{
     WorkflowStepState,
 };
 use crate::intent::{DeterministicParser, ParsedIntent};
+use crate::reasoning::ReasoningProvider;
 use crate::resolver::{ReferenceResolver, ResolutionResult};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -60,6 +61,7 @@ pub struct VcaSession<P: PlatformAutomation> {
     pending_target_clarification: Option<PendingTargetClarification>,
     pending_confirmation: Option<PendingConfirmation>,
     last_authorized_workflow: Option<(WorkflowId, u64, String)>,
+    reasoning: Option<Arc<dyn ReasoningProvider>>,
     next_task_id: AtomicU64,
 }
 
@@ -77,6 +79,7 @@ impl<P: PlatformAutomation> VcaSession<P> {
             pending_target_clarification: None,
             pending_confirmation: None,
             last_authorized_workflow: None,
+            reasoning: None,
             next_task_id: AtomicU64::new(1),
         }
     }
@@ -104,8 +107,25 @@ impl<P: PlatformAutomation> VcaSession<P> {
             pending_target_clarification: None,
             pending_confirmation: None,
             last_authorized_workflow: None,
+            reasoning: None,
             next_task_id: AtomicU64::new(1),
         }
+    }
+
+    /// Attaches an optional Phase 6 local reasoning provider to this session.
+    pub fn with_reasoning(mut self, provider: Arc<dyn ReasoningProvider>) -> Self {
+        self.reasoning = Some(provider);
+        self
+    }
+
+    /// Sets or clears the optional Phase 6 local reasoning provider.
+    pub fn set_reasoning_provider(&mut self, provider: Option<Arc<dyn ReasoningProvider>>) {
+        self.reasoning = provider;
+    }
+
+    /// Returns the currently attached optional reasoning provider, if any.
+    pub fn reasoning_provider(&self) -> Option<&Arc<dyn ReasoningProvider>> {
+        self.reasoning.as_ref()
     }
 
     /// Returns true if a control-target clarification is currently pending user input.
@@ -446,13 +466,25 @@ impl<P: PlatformAutomation> VcaSession<P> {
                     }
                     ResolutionResult::NotFound => match other {
                         ParsedIntent::Unresolved { raw } => {
+                            if let Some(res) = self
+                                .try_reasoning_fallback(task_id, utterance, is_dictating)
+                                .await
+                            {
+                                return res;
+                            }
                             self.state_machine
                                 .fail(format!("unrecognized command: '{raw}'"));
                             Err(format!(
-                                "Unresolved command '{raw}'. Deterministic fast-path did not match; Phase 6 optional local reasoning is not enabled yet."
+                                "Unresolved command '{raw}'. Deterministic fast-path did not match; Phase 6 optional local reasoning is not enabled."
                             ))
                         }
                         _ => {
+                            if let Some(res) = self
+                                .try_reasoning_fallback(task_id, utterance, is_dictating)
+                                .await
+                            {
+                                return res;
+                            }
                             self.state_machine
                                 .fail(format!("unresolved reference: '{utterance}'"));
                             Err(format!(
@@ -463,6 +495,24 @@ impl<P: PlatformAutomation> VcaSession<P> {
                 }
             }
         }
+    }
+
+    /// Optional Phase 6 local reasoning fallback invoked ONLY when deterministic parsing
+    /// and reference resolution cannot resolve a non-dictation utterance.
+    async fn try_reasoning_fallback(
+        &mut self,
+        _task_id: TaskId,
+        _utterance: &str,
+        is_dictating: bool,
+    ) -> Option<Result<TaskReport, String>> {
+        if is_dictating || self.state_machine.is_dictating() {
+            return None;
+        }
+        let provider = self.reasoning.as_ref()?;
+        if !provider.is_enabled() {
+            return None;
+        }
+        None
     }
 
     fn finalize_workflow_report(
