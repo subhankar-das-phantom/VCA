@@ -60,17 +60,27 @@ impl<P: PlatformAutomation> InteractionCoordinator<P> {
         )
         .map_err(|err| match err {
             InteractionError::NotFound(reason)
-                if backend.backend_kind() == crate::interaction::contracts::BackendKind::NativeUia
-                    && self
-                        .platform
-                        .foreground_window()
-                        .ok()
-                        .flatten()
-                        .is_some_and(|fg| is_browser_process(&fg.process_name)) =>
+                if backend.backend_kind() == crate::interaction::contracts::BackendKind::NativeUia =>
             {
-                InteractionError::NotFound(format!(
-                    "{reason} (webpage elements inside Chrome/Edge are hidden from Windows UIA without local CDP—open chrome://inspect/#remote-debugging once in Chrome to enable live page interaction inside your logged-in tabs)"
-                ))
+                if let Ok(Some(fg)) = self.platform.foreground_window() {
+                    if is_browser_process(&fg.process_name) {
+                        return InteractionError::NotFound(format!(
+                            "{reason} (webpage elements inside Chrome/Edge are hidden from Windows UIA without local CDP—open chrome://inspect/#remote-debugging once in Chrome to enable live page interaction inside your logged-in tabs)"
+                        ));
+                    }
+                    let browser_open = self
+                        .platform
+                        .enumerate_windows()
+                        .ok()
+                        .is_some_and(|wins| wins.iter().any(|w| w.is_visible && is_browser_process(&w.process_name)));
+                    if browser_open {
+                        return InteractionError::NotFound(format!(
+                            "{reason} (active window is '{}'; focus Chrome/Edge or say 'open chrome then ...' to target the browser)",
+                            fg.process_name
+                        ));
+                    }
+                }
+                InteractionError::NotFound(reason)
             }
             other => other,
         })?;
@@ -181,7 +191,7 @@ fn is_browser_app_id(app_id: &str) -> bool {
     )
 }
 
-fn is_browser_process(process_name: &str) -> bool {
+pub(crate) fn is_browser_process(process_name: &str) -> bool {
     let lower = process_name.trim().to_ascii_lowercase();
     lower.contains("chrome")
         || lower.contains("msedge")

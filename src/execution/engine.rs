@@ -1024,6 +1024,7 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
             } => {
                 if let Some(ref bc) = self.browser
                     && bc.is_active_session_for(expected_app_id.as_deref()).await
+                    && (expected_app_id.is_some() || !self.foreground_is_non_browser())
                 {
                     self.verify_browser_foreground_guard(bc, expected_app_id.as_deref(), registry)
                         .await?;
@@ -1200,6 +1201,7 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                 if expected_app.is_none()
                     && let Some(ref bc) = self.browser
                     && let Some(active) = bc.active_browser().await
+                    && !self.foreground_is_non_browser()
                 {
                     expected_app = Some(active.app_id().to_string());
                 }
@@ -1207,7 +1209,10 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                 let (op, hint) = if editable_hint {
                     (
                         InteractionOperation::Focus,
-                        parse_unified_target_hint(target, vec![TargetKind::Edit]),
+                        parse_unified_target_hint(
+                            target,
+                            vec![TargetKind::Edit, TargetKind::ComboBox],
+                        ),
                     )
                 } else {
                     (
@@ -1215,7 +1220,7 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                         parse_unified_target_hint(target, Vec::new()),
                     )
                 };
-                let mut res = self
+                let primary_res = self
                     .dispatch_unified_interaction(
                         op,
                         hint,
@@ -1226,17 +1231,19 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                         workflow_auth,
                         registry,
                     )
-                    .await?;
+                    .await;
                 // Some pages (e.g., GitHub) render their header "Search..." control as a trigger Button
-                // that only reveals the actual <input> box after being clicked.
-                if editable_hint
-                    && res
-                        .target
-                        .as_ref()
-                        .is_some_and(|t| t.kind == TargetKind::Button)
-                {
-                    res = self
-                        .dispatch_unified_interaction(
+                // even alongside other <input> elements, and only reveal the actual <input> after clicking.
+                let clicked_trigger_button;
+                let res = match primary_res {
+                    Ok(r)
+                        if editable_hint
+                            && r.target
+                                .as_ref()
+                                .is_some_and(|t| t.kind == TargetKind::Button) =>
+                    {
+                        clicked_trigger_button = true;
+                        self.dispatch_unified_interaction(
                             InteractionOperation::Click,
                             parse_unified_target_hint(target, vec![TargetKind::Button]),
                             expected_app,
@@ -1246,12 +1253,60 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                             workflow_auth,
                             registry,
                         )
-                        .await?;
+                        .await?
+                    }
+                    Ok(r) => {
+                        clicked_trigger_button = false;
+                        r
+                    }
+                    Err(ExecutionError::Interaction(InteractionError::NotFound(
+                        primary_reason,
+                    ))) if editable_hint => {
+                        match self
+                            .dispatch_unified_interaction(
+                                InteractionOperation::Click,
+                                parse_unified_target_hint(
+                                    target,
+                                    vec![TargetKind::Button, TargetKind::Link],
+                                ),
+                                expected_app,
+                                pinned_target.as_deref().and_then(|s| s.as_ref()),
+                                workflow_id,
+                                token,
+                                workflow_auth,
+                                registry,
+                            )
+                            .await
+                        {
+                            Ok(clicked) => {
+                                clicked_trigger_button = true;
+                                clicked
+                            }
+                            Err(ExecutionError::Interaction(InteractionError::NotFound(_))) => {
+                                return Err(ExecutionError::Interaction(
+                                    InteractionError::NotFound(primary_reason),
+                                ));
+                            }
+                            Err(err) => return Err(err),
+                        }
+                    }
+                    Err(err) => return Err(err),
+                };
+
+                if clicked_trigger_button {
                     if let Some(ref bc) = self.browser {
                         bc.clear_active_element_hint().await;
                     }
                     if !token.is_stale() {
-                        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                        if let Some(ref bc) = self.browser
+                            && res.target.as_ref().is_some_and(|t| {
+                                t.identity.backend
+                                    == Some(crate::interaction::BackendKind::BrowserCdp)
+                            })
+                        {
+                            let _ = bc.focus_element(target, token).await;
+                        }
                     }
                 } else if editable_hint
                     && let Some(ref bc) = self.browser
@@ -1366,15 +1421,7 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
             }
 
             ActionKind::Scroll { direction, amount } => {
-                let desktop_in_foreground = self
-                    .platform
-                    .foreground_window()
-                    .ok()
-                    .flatten()
-                    .is_some_and(|fg| {
-                        let p = fg.process_name.to_ascii_lowercase();
-                        !p.contains("chrome") && !p.contains("msedge") && !p.contains("firefox")
-                    });
+                let desktop_in_foreground = self.foreground_is_non_browser();
                 if !desktop_in_foreground
                     && let Some(ref bc) = self.browser
                     && bc.is_active_session_for(None).await
@@ -1928,6 +1975,16 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
             self.platform.find_window(&app.to_window_query(None)),
             Ok(Some(_))
         )
+    }
+
+    fn foreground_is_non_browser(&self) -> bool {
+        self.platform
+            .foreground_window()
+            .ok()
+            .flatten()
+            .is_some_and(|fg| {
+                !crate::interaction::coordinator::is_browser_process(&fg.process_name)
+            })
     }
 
     async fn ensure_cdp_or_refuse_duplicate_browser(

@@ -1321,3 +1321,150 @@ async fn unified_browser_controls_disabled_hidden_stale_tab_switch_and_prompt_in
         .unwrap();
     assert!(!tab_err.outcomes[0].is_completed());
 }
+
+#[tokio::test]
+async fn unified_browser_search_bar_trigger_button_clicks_and_reveals_input_alongside_other_inputs()
+{
+    let mock = Arc::new(MockCdpTransport::new());
+    let chrome_win = WindowInfo {
+        hwnd: 9601,
+        pid: 5201,
+        process_name: "chrome.exe".to_string(),
+        exe_path: None,
+        title: "GitHub - Google Chrome".to_string(),
+        class_name: "Chrome_WidgetWin_1".to_string(),
+        is_visible: true,
+        is_minimized: false,
+        is_elevated: false,
+    };
+    let platform = ScriptedUiaPlatform::new(chrome_win, Vec::new());
+
+    let modal_open = Arc::new(Mutex::new(false));
+    let modal_flag = Arc::clone(&modal_open);
+    mock.set_handler(move |_sid, method, params| {
+        let is_modal = *modal_flag.lock().unwrap();
+        Ok(match method {
+            "Target.getTargets" => serde_json::json!({
+                "targetInfos": [{
+                    "targetId": "TAB-GH",
+                    "type": "page",
+                    "title": "GitHub",
+                    "url": "https://github.com/",
+                    "attached": true
+                }]
+            }),
+            "Target.getTargetInfo" => serde_json::json!({
+                "targetInfo": {
+                    "targetId": "TAB-GH",
+                    "type": "page",
+                    "title": "GitHub",
+                    "url": "https://github.com/"
+                }
+            }),
+            "DOM.getDocument" => serde_json::json!({ "root": { "nodeId": 1 } }),
+            "Accessibility.getFullAXTree" => {
+                let mut nodes = vec![
+                    serde_json::json!({
+                        "nodeId": "1",
+                        "backendDOMNodeId": 201,
+                        "role": { "value": "textbox" },
+                        "name": { "value": "Email address" },
+                        "properties": [
+                            { "name": "editable", "value": { "value": "plaintext" } },
+                            { "name": "focusable", "value": { "value": true } }
+                        ]
+                    }),
+                    serde_json::json!({
+                        "nodeId": "2",
+                        "backendDOMNodeId": 202,
+                        "role": { "value": "button" },
+                        "name": { "value": "Search or jump to..." },
+                        "properties": [{ "name": "focusable", "value": { "value": true } }]
+                    }),
+                ];
+                if is_modal {
+                    nodes.push(serde_json::json!({
+                        "nodeId": "3",
+                        "backendDOMNodeId": 203,
+                        "role": { "value": "searchbox" },
+                        "name": { "value": "Search or jump to..." },
+                        "properties": [
+                            { "name": "editable", "value": { "value": "plaintext" } },
+                            { "name": "focusable", "value": { "value": true } },
+                            { "name": "focused", "value": { "value": true } }
+                        ]
+                    }));
+                }
+                serde_json::json!({ "nodes": nodes })
+            }
+            "DOM.describeNode" => {
+                let bid = params.get("backendNodeId").and_then(|v| v.as_i64()).unwrap_or(0);
+                if bid == 201 {
+                    serde_json::json!({ "node": { "nodeName": "INPUT", "attributes": ["type", "email"] } })
+                } else if bid == 203 {
+                    serde_json::json!({ "node": { "nodeName": "INPUT", "attributes": ["id", "query-builder-test", "type", "text"] } })
+                } else {
+                    serde_json::json!({ "node": { "nodeName": "BUTTON", "attributes": ["type", "button"] } })
+                }
+            }
+            "DOM.getBoxModel" => serde_json::json!({
+                "model": { "content": [20, 20, 220, 20, 220, 52, 20, 52], "width": 200, "height": 32 }
+            }),
+            "DOM.getContentQuads" => serde_json::json!({
+                "quads": [[20.0, 20.0, 220.0, 20.0, 220.0, 52.0, 20.0, 52.0]]
+            }),
+            "DOM.scrollIntoViewIfNeeded" => serde_json::json!({}),
+            "Input.dispatchMouseEvent" => {
+                if params.get("type").and_then(|v| v.as_str()) == Some("mouseReleased") {
+                    *modal_flag.lock().unwrap() = true;
+                }
+                serde_json::json!({})
+            }
+            "DOM.focus" | "Input.insertText" | "Input.dispatchKeyEvent" => serde_json::json!({}),
+            "Runtime.evaluate" => panic!("no JS evaluation allowed"),
+            other => panic!("unexpected CDP method '{other}'"),
+        })
+    });
+
+    let controller = Arc::new(BrowserController::for_transport(
+        BrowserKind::Chrome,
+        Arc::clone(&mock) as Arc<dyn CdpTransport>,
+        BrowserTargetIdentity {
+            target_id: "TAB-GH".to_string(),
+            session_id: Some("SID-GH".to_string()),
+            origin: "https://github.com".to_string(),
+            url: "https://github.com/".to_string(),
+            title: "GitHub".to_string(),
+        },
+        Some("SID-GH".to_string()),
+        std::time::Duration::from_secs(2),
+    ));
+
+    let mut session = VcaSession::new_with_browser(
+        platform,
+        default_test_config(),
+        build_test_registry(None),
+        Arc::clone(&controller),
+    );
+    session.context.active_app = Some("chrome".to_string());
+    session.context.active_browser = Some("chrome".to_string());
+
+    let rep = session
+        .handle_utterance("Click on the search bar then type rust")
+        .await
+        .unwrap();
+    assert!(
+        !rep.outcomes.is_empty() && rep.outcomes.iter().all(|o| o.is_completed()),
+        "expected Click search bar + Type rust to succeed: {rep:?}"
+    );
+    let cmds = mock.take_commands();
+    assert!(
+        cmds.iter().any(|(_, m, _)| m == "Input.dispatchMouseEvent"),
+        "must click trigger button when page has unrelated inputs alongside search button"
+    );
+    assert!(
+        cmds.iter()
+            .any(|(_, m, p)| m == "Input.insertText" && p["text"] == "rust"),
+        "must type into newly revealed search input: {cmds:?}"
+    );
+}
