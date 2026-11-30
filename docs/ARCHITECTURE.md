@@ -83,11 +83,13 @@ Global PTT Hook (Win32 WH_KEYBOARD_LL: immediate key-down & key-up + missed-rele
 
 ---
 
-## 4. Browser Profile & CDP Automation Strategy (Phase 5)
+## 4. Browser Profile & CDP Automation Strategy (Phase 5 + Existing Logged-In Attach)
 
-1. **Dedicated Persistent Automation Profile:** Chrome and Edge automation launches use a dedicated VCA automation profile directory (e.g., `%LOCALAPPDATA%\VCA\browser-profiles\chrome` and `edge`) with `--remote-debugging-port=<port>` and `--remote-debugging-address=127.0.0.1` (strictly loopback-only, never exposed to LAN/0.0.0.0).
-2. **Manual Login & Session Persistence:** Because the profile is persistent and isolated from the user's daily browser profile, the user can sign into Gemini, ChatGPT, or Google once manually inside the VCA automation window and retain their session safely without interfering with or locking their regular Chrome/Edge profile, and without silently creating throwaway profiles.
-3. **Graceful CDP Fallback:** If CDP attachment is unavailable (e.g., port unreachable or user launched standard browser session), VCA falls back cleanly to standard native URL/search launch (`ShellExecuteExW`) for navigation/search actions and reports a clear, recoverable notice for DOM-specific operations (`ReadPage`, semantic click) instead of hanging.
+1. **Logged-In Browser First & Non-Intrusive Fallback:**
+   - Standard browser actions (*"Open Chrome"*, *"Search for ..."*, *"Go to ..."*) prefer your already-logged-in Chrome/Edge profile: if a loopback CDP session is already running (VCA's managed session OR your running Chrome with `chrome://inspect/#remote-debugging` / `DevToolsActivePort` / `127.0.0.1:9222`), VCA attaches over loopback CDP (`managed_by_vca = false` when external, so VCA shutdown never terminates your browser).
+   - Otherwise, VCA focuses/opens or navigates tabs directly via `ShellExecuteExW` inside your normal logged-in Chrome instead of spawning a separate blank profile window.
+2. **Dedicated Persistent Automation Profile (When Launching Managed CDP):** When no regular browser window is running and DOM-level CDP automation is invoked directly, Chrome/Edge launches use a dedicated persistent automation directory (`%LOCALAPPDATA%\VCA\browser-profiles\chrome` and `edge`) with `--remote-debugging-port=<ephemeral_port>` and `--remote-debugging-address=127.0.0.1` (strictly loopback-only, never exposed to LAN/0.0.0.0, and never passing personal `User Data` paths to `--user-data-dir`).
+3. **Resilient CDP Boundary:** If the user's running Chrome lacks loopback debugging during DOM-level CDP requests, VCA returns clear instructions to toggle `chrome://inspect/#remote-debugging` (rather than spawning an unrelated empty window).
 
 ---
 
@@ -130,3 +132,19 @@ Browser automation uses an isolated asynchronous CDP actor architecture decouple
 - **Contracts & Transport (`models.rs`, `errors.rs`, `connection.rs`, `client.rs`):** `CdpTransport` trait abstracts `CdpClient` (`tokio-tungstenite` WebSocket actor over `127.0.0.1`, bounded inflight map, cancellation via `TaskToken`, JS-method blocklist) and deterministic `MockCdpTransport` for offline testing.
 - **Process & Tab Lifecycle (`browser_manager.rs`, `targets.rs`):** `BrowserManager` owns dedicated persistent profile validation, loopback `/json/version` discovery, `vca-cdp-session.json` ownership checks, and safe per-PID cleanup; `BrowserTargetManager` lists/attaches tabs and enforces `BrowserTargetIdentity` (tab, session, origin, URL).
 - **Discovery, Readiness, Navigation & Interaction (`discovery.rs`, `readiness.rs`, `navigation.rs`, `interaction.rs`, `controller.rs`):** `BrowserController` coordinates `BrowserNavigator`, `BrowserReadinessWaiter` (`Page.loadEventFired`/`Page.frameStoppedLoading` + resilient `Page.getNavigationHistory`/`DOM.getDocument` fallback), `BrowserElementDiscovery` (AXTree+DOM with pre-action revalidation), and `BrowserInteractor` (newline sanitization, explicit mouse/key dispatch, password redaction) behind `ExecutionEngine`, `VcaSession`, `DeterministicParser`, and `SafetyPolicy`.
+
+---
+
+## 7. Unified Desktop & Browser Interaction Architecture (`src/interaction/`)
+
+To support buttons, checkboxes, radios, combo boxes, list/menu items, links, tabs, modal dialogs (e.g., Notepad's *Save* / *Don't Save* / *Cancel*), and scrollable containers without duplicated or coordinate-blind implementations, VCA enforces one shared contract layer backed by two strictly decoupled backends:
+
+1. **Shared Contracts & Resolver (`src/interaction/{contracts.rs, resolver.rs, coordinator.rs}`):**
+   - Strongly typed `TargetDescriptor`, `TargetIdentity`, `TargetKind`, `TargetHint`, `InteractionOperation`, `InteractionRisk`, `InteractionAuthorization`, `InteractionContext`, `InteractionRequest`, `InteractionResult`, `TargetResolution`, `InteractionError`, and `InteractionBackend`.
+   - `TargetResolver::resolve` deterministically filters by enabled/visible state, password policy, role suffixes/preferred kinds, and compatible patterns—returning `Ambiguous` -> `WaitingForUser` rather than guessing candidate `[0]`.
+   - `InteractionCoordinator` routes requests strictly by explicit app/browser context or OS foreground window (`WindowsPlatform::foreground_window()`) so non-browser desktop modal dialogs never accidentally route to Chrome CDP, evaluates contextual `SafetyPolicy::evaluate_interaction` **before** revalidation/dispatch, and upgrades authorization only via workflow-bound `WorkflowExecutionAuth`.
+2. **Native Windows UIA Backend (`src/interaction/native_uia.rs` + `src/automation/windows/uia.rs`):**
+   - Runs all COM calls on the isolated `vca-uia-sta` thread, covering `Button`, `Edit`, `CheckBox`, `RadioButton`, `ComboBox`, `ListItem`, `MenuItem`, `Hyperlink`, `Tab`, `Group`, `ScrollContainer`, and modal popups (`#32770`, WinUI `ContentDialog`, `GW_ENABLEDPOPUP`).
+   - Dispatches pattern-aware `InvokePattern`, `ValuePattern`, `SelectionItemPattern`, `SelectionPattern`, `TogglePattern`, `ExpandCollapsePattern`, and `ScrollPattern` only after live element revalidation—with zero blind coordinate mouse clicks. Top-level window identity (`window_hwnd`) stays bound to the parent window even when Windows 11 WinUI 3 controls (e.g., Notepad `RichEditD2DPT`) live inside a child island HWND.
+3. **Browser CDP Backend (`src/interaction/browser_cdp.rs`):**
+   - Implements the exact same `InteractionBackend` trait over local loopback CDP without Windows UIA dependencies or arbitrary JS evaluation, preserving `Click`, `Focus`, `TypeText`, `SetValue`, `Select`, `Toggle`, `ExpandCollapse`, `Scroll`, and `PressKey` parity.

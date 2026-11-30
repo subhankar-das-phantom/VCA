@@ -68,6 +68,15 @@
 
 ---
 
+## Unified Desktop UIA & Browser CDP Architecture (Completed & Live Verified)
+- [x] **Shared Typed Contracts (`src/interaction/{contracts.rs, resolver.rs, coordinator.rs}`):** Strongly typed `TargetDescriptor`, `TargetIdentity`, `TargetKind`, `TargetHint`, `InteractionOperation`, `InteractionResult`, `InteractionBackend`, `InteractionError`, `InteractionRisk`, `InteractionContext`, deterministic `TargetResolver` (ambiguity -> `WaitingForUser`, never guessing candidate `[0]`), and OS foreground-aware `InteractionCoordinator` routing.
+- [x] **Expanded Windows UIA Discovery & Pattern Execution (`src/automation/windows/uia.rs`, `src/interaction/native_uia.rs`):** Supports `Button`, `Edit`, `CheckBox`, `RadioButton`, `ComboBox`, `ListItem`, `MenuItem`, `Hyperlink`, `Tab`, `Group`, `ScrollContainer`, and modal popups (`#32770`, WinUI `ContentDialog`, `GW_ENABLEDPOPUP`), executing `InvokePattern`, `ValuePattern`, `SelectionItemPattern`, `SelectionPattern`, `TogglePattern`, `ExpandCollapsePattern`, and `ScrollPattern` only after live element revalidation—with zero blind coordinate clicking and proper WinUI 3 child-HWND island handling.
+- [x] **Decoupled CDP Interaction Backend & Logged-In Browser Preference (`src/interaction/browser_cdp.rs`, `src/browser/`):** Implements `InteractionBackend` over loopback CDP without Windows UIA dependencies or arbitrary JS eval, attaches read-only over loopback to already-running Chrome (`DevToolsActivePort` / `127.0.0.1:9222`) when enabled, and preserves regular logged-in Chrome for launch/search/navigation rather than spawning duplicate blank profiles.
+- [x] **Contextual Safety, Dialogs & Workflow-Bound Confirmations (`src/safety/policy.rs`, `src/intent/parser.rs`, `src/planner/session.rs`, `src/execution/`):** Keeps *"Click Cancel"* distinct from *"Cancel task"*, treats *"Click Don't Save"* as `HighDestructive` gated by workflow/generation/target-bound `PendingConfirmation`, prevents dependent actions (such as `PressKey(Enter)`) after prerequisite failures, and preserves strict `DictationMode` isolation.
+- [x] **Tests & Benchmarks (`tests/unified_safety_tests.rs`, `tests/unified_integration_tests.rs`, `vca unified-bench`):** Verified end-to-end safety/risk tests, scripted UIA + CDP workflow tests, `--release` benchmarks (`live_desktop` WinUI 3 Notepad STA `p50=112.10 ms` discovery / `7.44 ms` revalidation; `live_chrome` CDP `p50=2.43 ms` discovery / `12.46 ms` click), and live Windows integration tests (`live_unified_uia_notepad_interactive_and_modal_dialog`, `live_phase5_chrome_cdp_navigation_discovery_input_and_quarantine`, `live_phase4a_window_pinning_and_abort_verification`).
+
+---
+
 ## Phase 6 — Optional Local CPU Reasoning Model
 - [ ] Optional `llama-cpp-2` / managed loopback `llama-server` fallback strictly for unresolved utterances, with `<untrusted_data>` isolation and Rust `SafetyPolicy` gate.
 

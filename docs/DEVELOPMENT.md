@@ -68,13 +68,16 @@ cargo run -- models download
 cargo run --release -- transcribe-wav path\to\clip.wav
 cargo run --release -- speech-bench --iterations 5
 
+# Benchmark Unified Desktop UIA + Chrome CDP Interaction Architecture (p50/p95/max)
+cargo run --release -- unified-bench --iterations 100 --live-desktop --live-chrome
+
 # Run live push-to-talk desktop voice agent loop (requires connected microphone)
 cargo run --release -- listen
 ```
 
 ---
 
-## 4. Phase 2–5 Deployment Notes (ONNX Runtime & Browser Profiles)
+## 4. Phase 2–5 & Unified Interaction Deployment Notes
 
 - **ONNX Runtime Deployment (Phase 2):** Release distributions place `onnxruntime.dll` (`MIT`) alongside `vca.exe` (via `ort`'s `load-dynamic` or `download-binaries`), keeping models optional in `%LOCALAPPDATA%\VCA\models\` or `./models/` with SHA-256 verification.
-- **Dedicated Browser Automation Profile (Phase 5):** Chrome and Edge CDP modes launch with `--user-data-dir=%LOCALAPPDATA%\VCA\browser-profiles\<browser>` and `--remote-debugging-address=127.0.0.1 --remote-debugging-port=<port>` so logins persist safely without interfering with the user's primary browser profile.
+- **Browser Session & Logged-In Chrome Attach:** Basic actions (*"Open Chrome"*, *"Search ..."*, *"Go to ..."*) prefer your active/default logged-in Chrome rather than launching a second empty profile. To let VCA run full DOM-level CDP interactions (*Click*, *ReadPage*, *SwitchTab*) inside your logged-in Chrome tabs, enable `chrome://inspect/#remote-debugging` (writes loopback `DevToolsActivePort`) or pass `--remote-debugging-port=9222` on loopback. Otherwise, when Chrome is closed, VCA uses `%LOCALAPPDATA%\VCA\browser-profiles\<browser>` with `--remote-debugging-address=127.0.0.1` so logins persist safely.

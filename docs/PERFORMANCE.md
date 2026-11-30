@@ -78,3 +78,28 @@ Measured on Windows 11 (`AMD Ryzen 5 4600G`, `16 GB RAM`) via `cargo run -- spee
   - Semantic AX+DOM element discovery: `cold = 0.303 ms`, `warm p50 = 0.078 ms`, `p95 = 0.120 ms` (`n = 99`); revalidation: `cold = 0.033 ms`, `warm p50 = 0.017 ms` (`n = 99`).
   - Verified `TypeText`: `warm p50 = 0.224 ms`, `p95 = 0.483 ms`; verified `ClickElement`: `warm p50 = 0.215 ms`, `p95 = 0.383 ms`; cancellation gate: `p50 = 0.0008 ms` (`n = 100`).
   - Live local `chrome.exe` cold CDP launch + `/json/version` + target attach: `664.31 ms`; CDP bench process memory: `working_set = 28.80 MB`, `private_bytes = 6.47 MB`.
+
+---
+
+## 8. Measured Unified Desktop UIA & Browser CDP Benchmarks (`vca unified-bench --release`)
+
+Measured on Windows 11 (`AMD Ryzen 5 4600G`, `16 GB RAM`) in `--release` via `target\release\vca.exe unified-bench --iterations 100 --live-desktop --live-chrome`:
+
+| Operation | Environment / Mode | p50 (ms) | p95 (ms) | max (ms) | Samples |
+|---|---|---|---|---|---|
+| Element discovery | Contract mock UIA (`NativeUiaBackend`) | `0.0042` | `0.0052` | `0.0617` | `n = 100` |
+| Target resolution | Pure Rust `TargetResolver::resolve` | `0.0047` | `0.0053` | `0.0299` | `n = 100` |
+| Target revalidation | Contract mock UIA (`NativeUiaBackend`) | `0.0037` | `0.0041` | `0.0104` | `n = 100` |
+| UIA `InvokePattern` dispatch | Contract mock UIA (`NativeUiaBackend`) | `0.0118` | `0.0166` | `0.1681` | `n = 100` |
+| Browser element discovery | Mock CDP (`BrowserCdpBackend`) | `0.0286` | `0.0931` | `0.2946` | `n = 100` |
+| Browser target revalidation | Mock CDP (`BrowserCdpBackend`) | `0.0242` | `0.0375` | `0.2062` | `n = 100` |
+| CDP Click dispatch | Mock CDP (`BrowserCdpBackend`) | `0.0409` | `0.0929` | `0.2332` | `n = 100` |
+| Cancellation latency | Token abort + gate | `0.0004` | `0.0006` | `0.0308` | `n = 100` |
+| Live Windows UIA discovery | Real WinUI 3 Notepad (`vca-uia-sta`) | `112.10` | `271.55` | `271.55` | `n = 20` |
+| Live Windows UIA revalidation | Real WinUI 3 Notepad (`vca-uia-sta`) | `7.44` | `13.75` | `13.75` | `n = 20` |
+| Live Chrome CDP discovery | Real `chrome.exe` loopback HTML page | `2.43` | `10.41` | `10.41` | `n = 15` |
+| Live Chrome CDP revalidation | Real `chrome.exe` loopback HTML page | `2.71` | `66.95` | `66.95` | `n = 15` |
+| Live Chrome CDP click dispatch | Real `chrome.exe` loopback HTML page | `12.46` | `60.22` | `60.22` | `n = 15` |
+
+- **Benchmark Process Memory:** `WorkingSet = 17.68 MB -> 31.53 MB`, `PrivateBytes = 3.07 MB -> 7.16 MB`.
+- Audio capture and Moonshine/Silero speech workers remain completely independent of UIA COM STA and Tokio CDP execution.
