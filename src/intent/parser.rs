@@ -456,6 +456,7 @@ fn parse_single_clause(
         clean_raw.trim(),
         &["go to ", "navigate to ", "browse to ", "open ", "visit "],
     ) && let Some(url) = parse_web_url_candidate(url_raw)
+        .or_else(|| well_known_site_url(&clean_target_phrase(&normalize_command(url_raw))))
     {
         return Some(vec![ActionKind::NavigateBrowser {
             url,
@@ -672,6 +673,12 @@ fn parse_single_clause(
                 browser_id: active_browser.to_string(),
             }]);
         }
+        if let Some(site_url) = well_known_site_url(&clean_target_phrase(target)) {
+            return Some(vec![ActionKind::NavigateBrowser {
+                url: site_url,
+                browser_id: active_browser.to_string(),
+            }]);
+        }
         if let Some(app) = resolve_app_target(target, active_browser, registry) {
             return Some(vec![ActionKind::FocusApplication {
                 app_id: app.id.clone(),
@@ -733,6 +740,12 @@ fn parse_single_clause(
         if let Some(dest) = parse_ai_destination_name(&clean_target_phrase(target)) {
             return Some(vec![ActionKind::NavigateBrowser {
                 url: dest.url_for_query(None),
+                browser_id: active_browser.to_string(),
+            }]);
+        }
+        if let Some(site_url) = well_known_site_url(&clean_target_phrase(target)) {
+            return Some(vec![ActionKind::NavigateBrowser {
+                url: site_url,
                 browser_id: active_browser.to_string(),
             }]);
         }
@@ -1084,6 +1097,21 @@ fn parse_ai_destination_name(norm: &str) -> Option<AiDestination> {
         "chatgpt" | "chat gpt" => Some(AiDestination::ChatGpt),
         _ => None,
     }
+}
+
+fn well_known_site_url(norm: &str) -> Option<String> {
+    let url = match norm.trim() {
+        "github" | "git hub" => "https://github.com/",
+        "youtube" | "you tube" => "https://www.youtube.com/",
+        "gmail" | "g mail" => "https://mail.google.com/",
+        "google" => "https://www.google.com/",
+        "wikipedia" => "https://www.wikipedia.org/",
+        "reddit" => "https://www.reddit.com/",
+        "stackoverflow" | "stack overflow" => "https://stackoverflow.com/",
+        "linkedin" => "https://www.linkedin.com/",
+        _ => return None,
+    };
+    Some(url.to_string())
 }
 
 fn split_ai_destination_suffix(query: &str) -> Option<(&str, AiDestination)> {
@@ -2633,6 +2661,7 @@ mod tests {
             ("Click the Don't Save button", "Don't Save button"),
             ("Click Stop", "Stop"),
             ("Click the search button", "search button"),
+            ("Open the search bar", "search bar"),
             ("Press cancel button", "cancel button"),
             ("Press the cancel button", "cancel button"),
         ] {
@@ -2647,6 +2676,44 @@ mod tests {
                 "expected ClickElement for '{utterance}'"
             );
         }
+
+        // Known site shorthand + inline "type <text>" chain without "then"
+        assert_eq!(
+            DeterministicParser::parse(
+                "Open chrome then open github then click on the search bar type rust",
+                false,
+                &ctx,
+                &reg,
+                "chrome"
+            ),
+            ParsedIntent::Actions {
+                actions: vec![
+                    ActionKind::OpenApplication {
+                        app_id: "chrome".to_string(),
+                        args: Vec::new(),
+                    },
+                    ActionKind::NavigateBrowser {
+                        url: "https://github.com/".to_string(),
+                        browser_id: "chrome".to_string(),
+                    },
+                    ActionKind::ClickElement {
+                        target: "search bar".to_string(),
+                    },
+                    ActionKind::WaitForWindow {
+                        app_id: "chrome".to_string(),
+                        timeout_ms: 0,
+                    },
+                    ActionKind::FocusApplication {
+                        app_id: "chrome".to_string(),
+                    },
+                    ActionKind::TypeText {
+                        text: "rust".to_string(),
+                        expected_app_id: Some("chrome".to_string()),
+                    },
+                ],
+                supersedes_active: false,
+            }
+        );
     }
 
     #[test]
