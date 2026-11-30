@@ -1,7 +1,8 @@
 use crate::automation::platform::{
     AutomationError, EditableControlInfo, InteractiveControlInfo, UiAutomationBackend,
-    UiaPatternSupport, UiaSearchOptions,
+    UiaPatternAction, UiaPatternOutcome, UiaPatternSupport, UiaSearchOptions,
 };
+use crate::execution::action::{ExpandDesiredState, ScrollDirection, ToggleDesiredState};
 use crate::execution::cancellation::TaskToken;
 use std::collections::VecDeque;
 use std::sync::Mutex;
@@ -9,10 +10,10 @@ use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use uiautomation::patterns::{
-    UIExpandCollapsePattern, UIInvokePattern, UIScrollPattern, UISelectionItemPattern,
-    UISelectionPattern, UITextPattern, UITogglePattern, UIValuePattern,
+    UIExpandCollapsePattern, UIInvokePattern, UIScrollItemPattern, UIScrollPattern,
+    UISelectionItemPattern, UISelectionPattern, UITextPattern, UITogglePattern, UIValuePattern,
 };
-use uiautomation::types::{ControlType, ExpandCollapseState, Handle, ToggleState};
+use uiautomation::types::{ControlType, ExpandCollapseState, Handle, ScrollAmount, ToggleState};
 use uiautomation::{UIAutomation, UIElement};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
@@ -57,6 +58,14 @@ enum UiaRequest {
         token: Option<TaskToken>,
         deadline: Instant,
         reply: SyncSender<Result<InteractiveControlInfo, AutomationError>>,
+    },
+    ExecutePattern {
+        control: InteractiveControlInfo,
+        action: UiaPatternAction,
+        options: UiaSearchOptions,
+        token: Option<TaskToken>,
+        deadline: Instant,
+        reply: SyncSender<Result<UiaPatternOutcome, AutomationError>>,
     },
 }
 
@@ -312,6 +321,29 @@ impl UiAutomationBackend for WindowsUiaWorker {
             }
         })
     }
+
+    fn execute_pattern_action(
+        &self,
+        control: &InteractiveControlInfo,
+        action: &UiaPatternAction,
+        options: &UiaSearchOptions,
+        token: Option<&TaskToken>,
+    ) -> Result<UiaPatternOutcome, AutomationError> {
+        let opts = *options;
+        let tok = token.cloned();
+        let ctrl = control.clone();
+        let act = action.clone();
+        self.enqueue_and_wait(opts.timeout_ms, token, move |reply, deadline| {
+            UiaRequest::ExecutePattern {
+                control: ctrl,
+                action: act,
+                options: opts,
+                token: tok,
+                deadline,
+                reply,
+            }
+        })
+    }
 }
 
 fn run_sta_worker(rx: Receiver<UiaRequest>, init_tx: SyncSender<Result<(), AutomationError>>) {
@@ -389,6 +421,24 @@ fn run_sta_worker(rx: Receiver<UiaRequest>, init_tx: SyncSender<Result<(), Autom
                 let res = handle_revalidate_interactive(
                     &uia,
                     &control,
+                    &options,
+                    token.as_ref(),
+                    deadline,
+                );
+                let _ = reply.send(res);
+            }
+            UiaRequest::ExecutePattern {
+                control,
+                action,
+                options,
+                token,
+                deadline,
+                reply,
+            } => {
+                let res = handle_execute_pattern(
+                    &uia,
+                    &control,
+                    &action,
                     &options,
                     token.as_ref(),
                     deadline,
@@ -660,14 +710,7 @@ fn handle_focus_control(
             title: format!("{} ({e})", display_control_name(&info_before)),
         })?;
 
-    let has_focus = elem.has_keyboard_focus().unwrap_or(false)
-        || uia
-            .get_focused_element()
-            .ok()
-            .and_then(|fg| uia.compare_elements(&fg, &elem).ok())
-            .unwrap_or(false);
-
-    if !has_focus {
+    if !verify_element_focus(uia, &elem) {
         return Err(AutomationError::FocusVerificationFailed {
             title: display_control_name(&info_before),
         });
@@ -680,6 +723,15 @@ fn handle_focus_control(
         win_pid,
         focused_rid.as_deref(),
     ))
+}
+
+fn verify_element_focus(uia: &UIAutomation, elem: &UIElement) -> bool {
+    elem.has_keyboard_focus().unwrap_or(false)
+        || uia
+            .get_focused_element()
+            .ok()
+            .and_then(|fg| uia.compare_elements(&fg, elem).ok())
+            .unwrap_or(false)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -865,15 +917,23 @@ fn handle_discover_interactive(
     Ok(results)
 }
 
-fn handle_revalidate_interactive(
+struct LocatedInteractiveElement {
+    elem: UIElement,
+    raw_hwnd: HWND,
+    win_pid: u32,
+    walker: uiautomation::UITreeWalker,
+    dialog_ctx: DialogContext,
+}
+
+fn locate_interactive_element(
     uia: &UIAutomation,
     target: &InteractiveControlInfo,
     options: &UiaSearchOptions,
     token: Option<&TaskToken>,
     deadline: Instant,
-) -> Result<InteractiveControlInfo, AutomationError> {
-    const OP: &str = "revalidate_interactive_control";
-    check_budget(token, deadline, options.timeout_ms, OP)?;
+    op: &'static str,
+) -> Result<LocatedInteractiveElement, AutomationError> {
+    check_budget(token, deadline, options.timeout_ms, op)?;
     let (raw_hwnd, win_pid) = validate_window_hwnd(target.hwnd)?;
     if target.pid != 0 && win_pid != 0 && win_pid != target.pid {
         return Err(AutomationError::WindowNotFound(format!(
@@ -895,12 +955,6 @@ fn handle_revalidate_interactive(
             detail: e.to_string(),
         })?;
 
-    let focused_runtime = uia
-        .get_focused_element()
-        .ok()
-        .filter(|el| element_belongs_to_window(&walker, el, target.hwnd, win_pid))
-        .and_then(|el| el.get_runtime_id().ok());
-
     let max_depth = options.max_depth.max(1);
     let max_nodes = options.max_nodes.max(1);
     let mut queue = VecDeque::with_capacity(64);
@@ -911,7 +965,7 @@ fn handle_revalidate_interactive(
     let mut checked_enabled_popup = false;
 
     while let Some((elem, depth, dialog_ctx)) = queue.pop_front() {
-        check_budget(token, deadline, options.timeout_ms, OP)?;
+        check_budget(token, deadline, options.timeout_ms, op)?;
         visited += 1;
         if visited > max_nodes {
             break;
@@ -960,25 +1014,749 @@ fn handle_revalidate_interactive(
             token,
             deadline,
             options.timeout_ms,
-            OP,
+            op,
         )?;
     }
 
     let (elem, dialog_ctx) = matched.ok_or_else(|| AutomationError::NativeFailure {
-        op: OP,
+        op,
         detail: format!(
             "stale control '{}' (type '{}', hwnd {}) is no longer present in UIA tree",
             target.name, target.control_type, target.hwnd
         ),
     })?;
 
-    Ok(extract_interactive_control_info(
-        &elem,
-        target.hwnd,
+    if target.pid != 0
+        && let Ok(elem_pid) = elem.get_process_id()
+        && elem_pid != 0
+        && elem_pid != target.pid
+    {
+        return Err(AutomationError::NativeFailure {
+            op,
+            detail: format!(
+                "control '{}' belongs to PID {} instead of expected PID {}",
+                target.name, elem_pid, target.pid
+            ),
+        });
+    }
+
+    Ok(LocatedInteractiveElement {
+        elem,
+        raw_hwnd,
         win_pid,
-        focused_runtime.as_deref(),
+        walker,
         dialog_ctx,
+    })
+}
+
+fn handle_revalidate_interactive(
+    uia: &UIAutomation,
+    target: &InteractiveControlInfo,
+    options: &UiaSearchOptions,
+    token: Option<&TaskToken>,
+    deadline: Instant,
+) -> Result<InteractiveControlInfo, AutomationError> {
+    const OP: &str = "revalidate_interactive_control";
+    let located = locate_interactive_element(uia, target, options, token, deadline, OP)?;
+    let focused_runtime = uia
+        .get_focused_element()
+        .ok()
+        .filter(|el| element_belongs_to_window(&located.walker, el, target.hwnd, located.win_pid))
+        .and_then(|el| el.get_runtime_id().ok());
+
+    Ok(extract_interactive_control_info(
+        &located.elem,
+        target.hwnd,
+        located.win_pid,
+        focused_runtime.as_deref(),
+        located.dialog_ctx,
         None,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_execute_pattern(
+    uia: &UIAutomation,
+    control: &InteractiveControlInfo,
+    action: &UiaPatternAction,
+    options: &UiaSearchOptions,
+    token: Option<&TaskToken>,
+    deadline: Instant,
+) -> Result<UiaPatternOutcome, AutomationError> {
+    const OP: &str = "execute_pattern_action";
+    let located = locate_interactive_element(uia, control, options, token, deadline, OP)?;
+
+    let focused_runtime_before = uia
+        .get_focused_element()
+        .ok()
+        .filter(|el| element_belongs_to_window(&located.walker, el, control.hwnd, located.win_pid))
+        .and_then(|el| el.get_runtime_id().ok());
+
+    let before = extract_interactive_control_info(
+        &located.elem,
+        control.hwnd,
+        located.win_pid,
+        focused_runtime_before.as_deref(),
+        located.dialog_ctx.clone(),
+        None,
+    );
+    let label = display_interactive_name(&before);
+
+    if !before.is_enabled {
+        return Err(AutomationError::ControlNotEditable {
+            control: label,
+            reason: "control is disabled".to_string(),
+        });
+    }
+    if before.is_offscreen {
+        return Err(AutomationError::ControlNotEditable {
+            control: label,
+            reason: "control is offscreen (hidden)".to_string(),
+        });
+    }
+
+    let (detail, verified) = match action {
+        UiaPatternAction::Invoke => execute_invoke_pattern(&located.elem, &before, &label)?,
+        UiaPatternAction::Focus => execute_focus_pattern(uia, &located.elem, &label)?,
+        UiaPatternAction::SetValue(val) => {
+            execute_set_value_pattern(&located.elem, &before, &label, val)?
+        }
+        UiaPatternAction::SelectItem { option } => execute_select_item_pattern(
+            uia,
+            &located.walker,
+            &located.elem,
+            located.raw_hwnd,
+            located.win_pid,
+            &before,
+            &label,
+            option.as_deref(),
+            options,
+            token,
+            deadline,
+        )?,
+        UiaPatternAction::Toggle(desired) => {
+            execute_toggle_pattern(&located.elem, &label, *desired)?
+        }
+        UiaPatternAction::ExpandCollapse(desired) => {
+            execute_expand_collapse_pattern(&located.elem, &label, *desired)?
+        }
+        UiaPatternAction::Scroll { direction, amount } => {
+            execute_scroll_pattern(&located.elem, &label, *direction, *amount)?
+        }
+    };
+
+    let focused_runtime_after = uia
+        .get_focused_element()
+        .ok()
+        .filter(|el| element_belongs_to_window(&located.walker, el, control.hwnd, located.win_pid))
+        .and_then(|el| el.get_runtime_id().ok());
+
+    let updated_control = extract_interactive_control_info(
+        &located.elem,
+        control.hwnd,
+        located.win_pid,
+        focused_runtime_after.as_deref(),
+        located.dialog_ctx,
+        None,
+    );
+
+    Ok(UiaPatternOutcome {
+        updated_control,
+        detail,
+        verified,
+    })
+}
+
+fn execute_invoke_pattern(
+    elem: &UIElement,
+    before: &InteractiveControlInfo,
+    label: &str,
+) -> Result<(String, bool), AutomationError> {
+    if let Ok(pat) = elem.get_pattern::<UIInvokePattern>() {
+        pat.invoke().map_err(|e| AutomationError::NativeFailure {
+            op: "UIInvokePattern::invoke",
+            detail: e.to_string(),
+        })?;
+        return Ok((format!("Invoked '{label}' via UIA InvokePattern"), true));
+    }
+
+    let ctype = elem.get_control_type().ok();
+    if matches!(
+        ctype,
+        Some(ControlType::TabItem | ControlType::RadioButton | ControlType::ListItem)
+    ) && let Ok(sel_pat) = elem.get_pattern::<UISelectionItemPattern>()
+    {
+        return select_item_and_verify(&sel_pat, label);
+    }
+
+    if matches!(ctype, Some(ControlType::CheckBox))
+        && let Ok(toggle_pat) = elem.get_pattern::<UITogglePattern>()
+    {
+        toggle_pat
+            .toggle()
+            .map_err(|e| AutomationError::NativeFailure {
+                op: "UITogglePattern::toggle",
+                detail: e.to_string(),
+            })?;
+        return Ok((format!("Toggled '{label}' via UIA TogglePattern"), true));
+    }
+
+    if matches!(ctype, Some(ControlType::ComboBox))
+        && let Ok(expand_pat) = elem.get_pattern::<UIExpandCollapsePattern>()
+    {
+        expand_pat
+            .expand()
+            .map_err(|e| AutomationError::NativeFailure {
+                op: "UIExpandCollapsePattern::expand",
+                detail: e.to_string(),
+            })?;
+        return Ok((
+            format!("Expanded '{label}' via UIA ExpandCollapsePattern"),
+            true,
+        ));
+    }
+
+    Err(AutomationError::NativeFailure {
+        op: "execute_pattern_action(Invoke)",
+        detail: format!(
+            "unsupported pattern: control '{label}' (type '{}') lacks InvokePattern or compatible native fallback",
+            before.control_type
+        ),
+    })
+}
+
+fn select_item_and_verify(
+    sel_pat: &UISelectionItemPattern,
+    label: &str,
+) -> Result<(String, bool), AutomationError> {
+    sel_pat
+        .select()
+        .map_err(|e| AutomationError::NativeFailure {
+            op: "UISelectionItemPattern::select",
+            detail: e.to_string(),
+        })?;
+    let verified = match sel_pat.is_selected() {
+        Ok(true) => true,
+        Ok(false) => {
+            return Err(AutomationError::NativeFailure {
+                op: "UISelectionItemPattern::is_selected",
+                detail: format!("selection did not take effect on '{label}'"),
+            });
+        }
+        Err(_) => false,
+    };
+    Ok((
+        format!("Selected '{label}' via UIA SelectionItemPattern"),
+        verified,
+    ))
+}
+
+fn execute_focus_pattern(
+    uia: &UIAutomation,
+    elem: &UIElement,
+    label: &str,
+) -> Result<(String, bool), AutomationError> {
+    elem.set_focus()
+        .map_err(|e| AutomationError::FocusVerificationFailed {
+            title: format!("{label} ({e})"),
+        })?;
+    if !verify_element_focus(uia, elem) {
+        return Err(AutomationError::FocusVerificationFailed {
+            title: label.to_string(),
+        });
+    }
+    Ok((format!("Focused '{label}' via UIA SetFocus"), true))
+}
+
+fn execute_set_value_pattern(
+    elem: &UIElement,
+    before: &InteractiveControlInfo,
+    label: &str,
+    val: &str,
+) -> Result<(String, bool), AutomationError> {
+    if before.is_read_only {
+        return Err(AutomationError::ControlNotEditable {
+            control: label.to_string(),
+            reason: "control is read-only".to_string(),
+        });
+    }
+    if before.is_password {
+        return Err(AutomationError::ControlNotEditable {
+            control: "[password field]".to_string(),
+            reason: "password field cannot be modified via UIA SetValue".to_string(),
+        });
+    }
+
+    let val_pat =
+        elem.get_pattern::<UIValuePattern>()
+            .map_err(|_| AutomationError::NativeFailure {
+                op: "execute_pattern_action(SetValue)",
+                detail: format!(
+                    "unsupported pattern: control '{label}' (type '{}') lacks ValuePattern",
+                    before.control_type
+                ),
+            })?;
+
+    if val_pat.is_readonly().unwrap_or(false) {
+        return Err(AutomationError::ControlNotEditable {
+            control: label.to_string(),
+            reason: "control is read-only".to_string(),
+        });
+    }
+
+    val_pat
+        .set_value(val)
+        .map_err(|e| AutomationError::NativeFailure {
+            op: "UIValuePattern::set_value",
+            detail: e.to_string(),
+        })?;
+
+    let verified = val_pat
+        .get_value()
+        .map(|actual| actual == val)
+        .unwrap_or(true);
+    Ok((
+        format!("Set value on '{label}' via UIA ValuePattern"),
+        verified,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_select_item_pattern(
+    uia: &UIAutomation,
+    walker: &uiautomation::UITreeWalker,
+    elem: &UIElement,
+    raw_hwnd: HWND,
+    win_pid: u32,
+    before: &InteractiveControlInfo,
+    label: &str,
+    option: Option<&str>,
+    options: &UiaSearchOptions,
+    token: Option<&TaskToken>,
+    deadline: Instant,
+) -> Result<(String, bool), AutomationError> {
+    const OP: &str = "execute_pattern_action(SelectItem)";
+
+    if let Ok(sel_item) = elem.get_pattern::<UISelectionItemPattern>() {
+        if let Some(opt_text) = option.map(str::trim).filter(|s| !s.is_empty()) {
+            let opt_lower = opt_text.to_ascii_lowercase();
+            let matches_self = before.name.trim().eq_ignore_ascii_case(opt_text)
+                || before.automation_id.trim().eq_ignore_ascii_case(opt_text)
+                || before.name.trim().to_ascii_lowercase().contains(&opt_lower);
+            if !matches_self {
+                return Err(AutomationError::NativeFailure {
+                    op: OP,
+                    detail: format!("option '{opt_text}' does not match selection item '{label}'"),
+                });
+            }
+        }
+        return select_item_and_verify(&sel_item, label);
+    }
+
+    let ctype = elem.get_control_type().ok();
+    let is_container = matches!(
+        ctype,
+        Some(ControlType::ComboBox | ControlType::List | ControlType::Tab)
+    ) || before.patterns.selection
+        || before.patterns.expand_collapse;
+
+    if !is_container {
+        return Err(AutomationError::NativeFailure {
+            op: OP,
+            detail: format!(
+                "unsupported pattern: control '{label}' (type '{}') lacks SelectionItemPattern",
+                before.control_type
+            ),
+        });
+    }
+
+    let opt_text = option
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AutomationError::NativeFailure {
+            op: OP,
+            detail: format!(
+                "selecting inside container '{label}' requires a non-empty option name"
+            ),
+        })?;
+
+    if let Ok(expand_pat) = elem.get_pattern::<UIExpandCollapsePattern>()
+        && matches!(expand_pat.get_state(), Ok(ExpandCollapseState::Collapsed))
+    {
+        expand_pat
+            .expand()
+            .map_err(|e| AutomationError::NativeFailure {
+                op: "UIExpandCollapsePattern::expand",
+                detail: e.to_string(),
+            })?;
+    }
+
+    let mut candidates: Vec<(UIElement, String)> = Vec::new();
+    let mut queue = VecDeque::new();
+    queue.push_back((elem.clone(), 0usize));
+
+    let max_depth = options.max_depth.clamp(1, 8);
+    let max_nodes = options.max_nodes.max(1);
+    let mut visited = 0usize;
+    let mut checked_popup = false;
+
+    while let Some((cur, depth)) = queue.pop_front() {
+        check_budget(token, deadline, options.timeout_ms, OP)?;
+        visited += 1;
+        if visited > max_nodes {
+            break;
+        }
+
+        if depth > 0 && cur.get_pattern::<UISelectionItemPattern>().is_ok() {
+            let item_name = cur.get_name().unwrap_or_default();
+            if !item_name.trim().is_empty() {
+                candidates.push((cur.clone(), item_name));
+            }
+        }
+
+        if depth >= max_depth {
+            continue;
+        }
+
+        if let Ok(first_child) = walker.get_first_child(&cur) {
+            let mut cursor = Some(first_child);
+            while let Some(child) = cursor {
+                if visited + queue.len() >= max_nodes {
+                    break;
+                }
+                check_budget(token, deadline, options.timeout_ms, OP)?;
+                let next = walker.get_next_sibling(&child).ok();
+                queue.push_back((child, depth + 1));
+                cursor = next;
+            }
+        }
+
+        if depth == 0 && !checked_popup && matches!(ctype, Some(ControlType::ComboBox)) {
+            checked_popup = true;
+            if let Some(popup_elem) = enabled_popup_element(uia, raw_hwnd, win_pid) {
+                queue.push_back((popup_elem, 1));
+            }
+        }
+    }
+
+    let names: Vec<String> = candidates.iter().map(|(_, n)| n.clone()).collect();
+    let matched_idx = resolve_unique_option_index(&names, opt_text, label)?;
+    let (chosen_elem, chosen_name) = &candidates[matched_idx];
+
+    if !chosen_elem.is_enabled().unwrap_or(true) {
+        return Err(AutomationError::ControlNotEditable {
+            control: chosen_name.clone(),
+            reason: "option is disabled".to_string(),
+        });
+    }
+
+    if let Ok(scroll_item) = chosen_elem.get_pattern::<UIScrollItemPattern>() {
+        let _ = scroll_item.scroll_into_view();
+    }
+
+    let sel_pat = chosen_elem
+        .get_pattern::<UISelectionItemPattern>()
+        .map_err(|e| AutomationError::NativeFailure {
+            op: "UISelectionItemPattern",
+            detail: e.to_string(),
+        })?;
+    let (detail, verified) = select_item_and_verify(&sel_pat, chosen_name)?;
+    Ok((format!("{detail} inside '{label}'"), verified))
+}
+
+fn resolve_unique_option_index(
+    names: &[String],
+    opt_text: &str,
+    container_label: &str,
+) -> Result<usize, AutomationError> {
+    let opt_trimmed = opt_text.trim();
+    let opt_lower = opt_trimmed.to_ascii_lowercase();
+
+    let exact_indices: Vec<usize> = names
+        .iter()
+        .enumerate()
+        .filter(|(_, n)| n.trim().eq_ignore_ascii_case(opt_trimmed))
+        .map(|(i, _)| i)
+        .collect();
+
+    if exact_indices.len() >= 2 {
+        let matched_labels = exact_indices
+            .iter()
+            .take(5)
+            .map(|&i| format!("'{}'", names[i].trim()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(AutomationError::AmbiguousTarget {
+            app: container_label.to_string(),
+            detail: format!("multiple options match '{opt_trimmed}': {matched_labels}"),
+        });
+    }
+    if let Some(&idx) = exact_indices.first() {
+        return Ok(idx);
+    }
+
+    let partial_indices: Vec<usize> = names
+        .iter()
+        .enumerate()
+        .filter(|(_, n)| n.trim().to_ascii_lowercase().contains(&opt_lower))
+        .map(|(i, _)| i)
+        .collect();
+
+    if partial_indices.len() >= 2 {
+        let matched_labels = partial_indices
+            .iter()
+            .take(5)
+            .map(|&i| format!("'{}'", names[i].trim()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(AutomationError::AmbiguousTarget {
+            app: container_label.to_string(),
+            detail: format!("multiple options match '{opt_trimmed}': {matched_labels}"),
+        });
+    }
+    if let Some(&idx) = partial_indices.first() {
+        return Ok(idx);
+    }
+
+    Err(AutomationError::NativeFailure {
+        op: "execute_pattern_action(SelectItem)",
+        detail: format!("no option matching '{opt_trimmed}' found in '{container_label}'"),
+    })
+}
+
+fn toggle_state_matches_desired(state: ToggleState, desired: ToggleDesiredState) -> bool {
+    match desired {
+        ToggleDesiredState::Check => state == ToggleState::On,
+        ToggleDesiredState::Uncheck => state == ToggleState::Off,
+        ToggleDesiredState::Toggle => true,
+    }
+}
+
+fn execute_toggle_pattern(
+    elem: &UIElement,
+    label: &str,
+    desired: ToggleDesiredState,
+) -> Result<(String, bool), AutomationError> {
+    let toggle_pat =
+        elem.get_pattern::<UITogglePattern>()
+            .map_err(|_| AutomationError::NativeFailure {
+                op: "execute_pattern_action(Toggle)",
+                detail: format!("unsupported pattern: control '{label}' lacks TogglePattern"),
+            })?;
+
+    let initial = toggle_pat
+        .get_toggle_state()
+        .map_err(|e| AutomationError::NativeFailure {
+            op: "UITogglePattern::get_toggle_state",
+            detail: e.to_string(),
+        })?;
+
+    match desired {
+        ToggleDesiredState::Toggle => {
+            toggle_pat
+                .toggle()
+                .map_err(|e| AutomationError::NativeFailure {
+                    op: "UITogglePattern::toggle",
+                    detail: e.to_string(),
+                })?;
+            let after = toggle_pat.get_toggle_state().ok();
+            let verified = after.is_none_or(|s| s != initial);
+            Ok((format!("Toggled '{label}' via UIA TogglePattern"), verified))
+        }
+        ToggleDesiredState::Check | ToggleDesiredState::Uncheck => {
+            if toggle_state_matches_desired(initial, desired) {
+                let verb = if desired == ToggleDesiredState::Check {
+                    "checked"
+                } else {
+                    "unchecked"
+                };
+                return Ok((format!("'{label}' is already {verb}"), true));
+            }
+            for _ in 0..2 {
+                toggle_pat
+                    .toggle()
+                    .map_err(|e| AutomationError::NativeFailure {
+                        op: "UITogglePattern::toggle",
+                        detail: e.to_string(),
+                    })?;
+                if let Ok(state) = toggle_pat.get_toggle_state()
+                    && toggle_state_matches_desired(state, desired)
+                {
+                    let verb = if desired == ToggleDesiredState::Check {
+                        "Checked"
+                    } else {
+                        "Unchecked"
+                    };
+                    return Ok((format!("{verb} '{label}' via UIA TogglePattern"), true));
+                }
+            }
+            Err(AutomationError::NativeFailure {
+                op: "UITogglePattern::toggle",
+                detail: format!("control '{label}' did not reach desired state {desired:?}"),
+            })
+        }
+    }
+}
+
+fn execute_expand_collapse_pattern(
+    elem: &UIElement,
+    label: &str,
+    desired: ExpandDesiredState,
+) -> Result<(String, bool), AutomationError> {
+    let expand_pat = elem.get_pattern::<UIExpandCollapsePattern>().map_err(|_| {
+        AutomationError::NativeFailure {
+            op: "execute_pattern_action(ExpandCollapse)",
+            detail: format!("unsupported pattern: control '{label}' lacks ExpandCollapsePattern"),
+        }
+    })?;
+
+    let initial = expand_pat
+        .get_state()
+        .map_err(|e| AutomationError::NativeFailure {
+            op: "UIExpandCollapsePattern::get_state",
+            detail: e.to_string(),
+        })?;
+
+    if initial == ExpandCollapseState::LeafNode {
+        return Err(AutomationError::NativeFailure {
+            op: "UIExpandCollapsePattern::get_state",
+            detail: format!(
+                "unsupported pattern: control '{label}' is a LeafNode and cannot expand or collapse"
+            ),
+        });
+    }
+
+    match desired {
+        ExpandDesiredState::Expand => {
+            if initial == ExpandCollapseState::Expanded {
+                return Ok((format!("'{label}' is already expanded"), true));
+            }
+            expand_pat
+                .expand()
+                .map_err(|e| AutomationError::NativeFailure {
+                    op: "UIExpandCollapsePattern::expand",
+                    detail: e.to_string(),
+                })?;
+            let verified = expand_pat
+                .get_state()
+                .map(|s| {
+                    matches!(
+                        s,
+                        ExpandCollapseState::Expanded | ExpandCollapseState::PartiallyExpanded
+                    )
+                })
+                .unwrap_or(true);
+            Ok((
+                format!("Expanded '{label}' via UIA ExpandCollapsePattern"),
+                verified,
+            ))
+        }
+        ExpandDesiredState::Collapse => {
+            if initial == ExpandCollapseState::Collapsed {
+                return Ok((format!("'{label}' is already collapsed"), true));
+            }
+            expand_pat
+                .collapse()
+                .map_err(|e| AutomationError::NativeFailure {
+                    op: "UIExpandCollapsePattern::collapse",
+                    detail: e.to_string(),
+                })?;
+            let verified = expand_pat
+                .get_state()
+                .map(|s| s == ExpandCollapseState::Collapsed)
+                .unwrap_or(true);
+            Ok((
+                format!("Collapsed '{label}' via UIA ExpandCollapsePattern"),
+                verified,
+            ))
+        }
+        ExpandDesiredState::Toggle => {
+            if initial == ExpandCollapseState::Collapsed {
+                expand_pat
+                    .expand()
+                    .map_err(|e| AutomationError::NativeFailure {
+                        op: "UIExpandCollapsePattern::expand",
+                        detail: e.to_string(),
+                    })?;
+            } else {
+                expand_pat
+                    .collapse()
+                    .map_err(|e| AutomationError::NativeFailure {
+                        op: "UIExpandCollapsePattern::collapse",
+                        detail: e.to_string(),
+                    })?;
+            }
+            let verified = expand_pat.get_state().map(|s| s != initial).unwrap_or(true);
+            Ok((
+                format!("Toggled expand/collapse on '{label}' via UIA ExpandCollapsePattern"),
+                verified,
+            ))
+        }
+    }
+}
+
+fn map_scroll_amounts(direction: ScrollDirection, amount: i32) -> (ScrollAmount, ScrollAmount) {
+    let large = amount.unsigned_abs() >= 200;
+    match direction {
+        ScrollDirection::Up => (
+            ScrollAmount::NoAmount,
+            if large {
+                ScrollAmount::LargeDecrement
+            } else {
+                ScrollAmount::SmallDecrement
+            },
+        ),
+        ScrollDirection::Down => (
+            ScrollAmount::NoAmount,
+            if large {
+                ScrollAmount::LargeIncrement
+            } else {
+                ScrollAmount::SmallIncrement
+            },
+        ),
+        ScrollDirection::Left => (
+            if large {
+                ScrollAmount::LargeDecrement
+            } else {
+                ScrollAmount::SmallDecrement
+            },
+            ScrollAmount::NoAmount,
+        ),
+        ScrollDirection::Right => (
+            if large {
+                ScrollAmount::LargeIncrement
+            } else {
+                ScrollAmount::SmallIncrement
+            },
+            ScrollAmount::NoAmount,
+        ),
+    }
+}
+
+fn execute_scroll_pattern(
+    elem: &UIElement,
+    label: &str,
+    direction: ScrollDirection,
+    amount: i32,
+) -> Result<(String, bool), AutomationError> {
+    let scroll_pat =
+        elem.get_pattern::<UIScrollPattern>()
+            .map_err(|_| AutomationError::NativeFailure {
+                op: "execute_pattern_action(Scroll)",
+                detail: format!("unsupported pattern: control '{label}' lacks ScrollPattern"),
+            })?;
+
+    let (h_amount, v_amount) = map_scroll_amounts(direction, amount);
+    scroll_pat
+        .scroll(h_amount, v_amount)
+        .map_err(|e| AutomationError::NativeFailure {
+            op: "UIScrollPattern::scroll",
+            detail: e.to_string(),
+        })?;
+
+    Ok((
+        format!("Scrolled '{label}' {direction:?} via UIA ScrollPattern"),
+        true,
     ))
 }
 
@@ -1202,13 +1980,40 @@ fn map_expand_state(state: ExpandCollapseState) -> bool {
     )
 }
 
-fn display_control_name(info: &EditableControlInfo) -> String {
-    if !info.name.trim().is_empty() {
-        info.name.clone()
-    } else if !info.automation_id.trim().is_empty() {
-        info.automation_id.clone()
+fn format_control_label(
+    name: &str,
+    automation_id: &str,
+    control_type: &str,
+    class_name: &str,
+) -> String {
+    if !name.trim().is_empty() {
+        name.to_string()
+    } else if !automation_id.trim().is_empty() {
+        automation_id.to_string()
     } else {
-        format!("{} ({})", info.control_type, info.class_name)
+        format!("{control_type} ({class_name})")
+    }
+}
+
+fn display_control_name(info: &EditableControlInfo) -> String {
+    format_control_label(
+        &info.name,
+        &info.automation_id,
+        &info.control_type,
+        &info.class_name,
+    )
+}
+
+fn display_interactive_name(info: &InteractiveControlInfo) -> String {
+    if info.is_password {
+        "[password field]".to_string()
+    } else {
+        format_control_label(
+            &info.name,
+            &info.automation_id,
+            &info.control_type,
+            &info.class_name,
+        )
     }
 }
 
@@ -1601,6 +2406,14 @@ mod tests {
         let revalidated =
             worker.revalidate_interactive_control(&interactive_ctrl, &opts, Some(&token));
         assert!(matches!(revalidated, Err(AutomationError::UiaCancelled(_))));
+
+        let executed = worker.execute_pattern_action(
+            &interactive_ctrl,
+            &UiaPatternAction::Invoke,
+            &opts,
+            Some(&token),
+        );
+        assert!(matches!(executed, Err(AutomationError::UiaCancelled(_))));
     }
 
     #[test]
@@ -1630,6 +2443,11 @@ mod tests {
             .revalidate_interactive_control(&target, &opts, None)
             .expect_err("HWND 0 should fail cleanly for revalidation");
         assert!(matches!(err_reval, AutomationError::WindowNotFound(_)));
+
+        let err_exec = worker
+            .execute_pattern_action(&target, &UiaPatternAction::Invoke, &opts, None)
+            .expect_err("HWND 0 should fail cleanly for pattern execution");
+        assert!(matches!(err_exec, AutomationError::WindowNotFound(_)));
     }
 
     #[test]
@@ -1860,5 +2678,63 @@ mod tests {
             "Button",
             "Button",
         ));
+    }
+
+    #[test]
+    fn pattern_helpers_map_scroll_toggle_and_option_ambiguity_cleanly() {
+        assert_eq!(
+            map_scroll_amounts(ScrollDirection::Down, 400),
+            (ScrollAmount::NoAmount, ScrollAmount::LargeIncrement)
+        );
+        assert_eq!(
+            map_scroll_amounts(ScrollDirection::Up, 50),
+            (ScrollAmount::NoAmount, ScrollAmount::SmallDecrement)
+        );
+        assert_eq!(
+            map_scroll_amounts(ScrollDirection::Left, 300),
+            (ScrollAmount::LargeDecrement, ScrollAmount::NoAmount)
+        );
+        assert_eq!(
+            map_scroll_amounts(ScrollDirection::Right, 1),
+            (ScrollAmount::SmallIncrement, ScrollAmount::NoAmount)
+        );
+
+        assert!(toggle_state_matches_desired(
+            ToggleState::On,
+            ToggleDesiredState::Check
+        ));
+        assert!(!toggle_state_matches_desired(
+            ToggleState::Indeterminate,
+            ToggleDesiredState::Check
+        ));
+        assert!(toggle_state_matches_desired(
+            ToggleState::Off,
+            ToggleDesiredState::Uncheck
+        ));
+        assert!(!toggle_state_matches_desired(
+            ToggleState::Indeterminate,
+            ToggleDesiredState::Uncheck
+        ));
+
+        let opts = vec![
+            "Portrait".to_string(),
+            "Landscape".to_string(),
+            "Landscape Narrow".to_string(),
+        ];
+        // Exact case-insensitive match wins over partial prefix match.
+        assert_eq!(
+            resolve_unique_option_index(&opts, "landscape", "Orientation").unwrap(),
+            1
+        );
+        assert_eq!(
+            resolve_unique_option_index(&opts, "PORTRAIT", "Orientation").unwrap(),
+            0
+        );
+
+        // Ambiguous partial match (>= 2) fails cleanly.
+        let ambig = vec!["Option A".to_string(), "Option B".to_string()];
+        let err = resolve_unique_option_index(&ambig, "option", "List")
+            .expect_err("ambiguous options must not pick first");
+        assert!(matches!(err, AutomationError::AmbiguousTarget { .. }));
     }
 }
