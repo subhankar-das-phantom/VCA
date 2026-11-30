@@ -468,9 +468,38 @@ fn parse_single_clause(
         clean_raw.trim(),
         &["click on ", "click ", "press button ", "tap "],
     ) {
-        let target = strip_leading_the_article(trim_trailing_sentence_punct(click_target));
-        if !target.is_empty() {
-            return Some(vec![ActionKind::ClickElement { target }]);
+        let target_full = strip_leading_the_article(trim_trailing_sentence_punct(click_target));
+        let target_lower = target_full.to_ascii_lowercase();
+        if let Some(idx) = target_lower.find(" type ") {
+            let head = target_full[..idx].trim();
+            let tail = target_full[idx + " type ".len()..]
+                .trim()
+                .trim_matches(['"', '\''])
+                .trim();
+            let head_lower = head.to_ascii_lowercase();
+            if !head.is_empty()
+                && !tail.is_empty()
+                && (head_lower.ends_with(" bar")
+                    || head_lower.ends_with(" box")
+                    || head_lower.ends_with(" field")
+                    || head_lower.ends_with(" input")
+                    || head_lower.ends_with(" editor"))
+            {
+                return Some(vec![
+                    ActionKind::ClickElement {
+                        target: head.to_string(),
+                    },
+                    ActionKind::TypeText {
+                        text: tail.to_string(),
+                        expected_app_id: active_app.map(str::to_string),
+                    },
+                ]);
+            }
+        }
+        if !target_full.is_empty() {
+            return Some(vec![ActionKind::ClickElement {
+                target: target_full,
+            }]);
         }
     }
     if let Some(press_rest) = strip_any_prefix(clean_raw.trim(), &["press "]) {
