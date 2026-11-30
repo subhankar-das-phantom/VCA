@@ -23,7 +23,7 @@ cargo run --release -- listen
 ```
 
 ### Enable Phase 6 Local AI Reasoning (Optional Fallback)
-In `config/local.toml` (or temporarily in [`config/default.toml`](../config/default.toml)):
+Because [`load_vca_config`](../src/config/loader.rs) reads [`config/default.toml`](../config/default.toml) by default (`enabled = false`), pass `--config config/local.toml` (already gitignored) to enable local reasoning:
 ```toml
 [reasoning]
 enabled = true
@@ -31,14 +31,16 @@ model_path = "models/llm/Qwen3-4B-Q4_K_M.gguf"   # or models/llm/Qwen3-1.7B-Q4_K
 n_threads = 4
 ctx_size = 2048
 max_tokens = 512
-request_timeout_ms = 8000
+request_timeout_ms = 10000
 startup_timeout_ms = 30000
 warm_up = true
 non_thinking_mode = true
 ```
-Check readiness anytime with:
+Run with reasoning enabled:
 ```powershell
-cargo run --release -- reasoning-status
+cargo run --release -- --config config/local.toml reasoning-status
+cargo run --release -- --config config/local.toml interactive
+cargo run --release -- --config config/local.toml listen
 ```
 
 ### Enable Phase 6 Normal-Profile Chrome Extension Bridge
