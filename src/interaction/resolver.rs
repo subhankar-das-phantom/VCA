@@ -268,6 +268,10 @@ fn strip_kind_suffix_words(raw: &str) -> String {
         " menu item",
         " tab",
         " link",
+        " bar",
+        " box",
+        " field",
+        " input",
     ] {
         if let Some(head) = stripped.strip_suffix(suffix)
             && !head.trim().is_empty()

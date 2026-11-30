@@ -476,7 +476,13 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                                 let now = Instant::now();
                                 record.timestamps.native_api_returned_at = Some(now);
                                 record.timestamps.app_ready_at = Some(now);
-                                if let Some(slot) = pinned_target.as_deref_mut() {
+                                if bc.allows_managed_launch() {
+                                    self.best_effort_focus_browser_window(
+                                        app_id,
+                                        registry,
+                                        pinned_target.as_deref_mut(),
+                                    );
+                                } else if let Some(slot) = pinned_target.as_deref_mut() {
                                     *slot = None;
                                 }
                                 let pid = bc.session_snapshot().await.and_then(|s| s.pid);
@@ -690,6 +696,13 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                                 let now = Instant::now();
                                 record.timestamps.native_api_returned_at = Some(now);
                                 record.timestamps.app_ready_at = Some(now);
+                                if bc.allows_managed_launch() {
+                                    self.best_effort_focus_browser_window(
+                                        browser_id,
+                                        registry,
+                                        pinned_target.as_deref_mut(),
+                                    );
+                                }
                                 return Ok((
                                     format!(
                                         "Searched '{query}' in {} via CDP",
@@ -733,6 +746,13 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                                 let now = Instant::now();
                                 record.timestamps.native_api_returned_at = Some(now);
                                 record.timestamps.app_ready_at = Some(now);
+                                if bc.allows_managed_launch() {
+                                    self.best_effort_focus_browser_window(
+                                        browser_id,
+                                        registry,
+                                        pinned_target.as_deref_mut(),
+                                    );
+                                }
                                 return Ok((
                                     format!(
                                         "Navigated {} to {validated_url} via CDP",
@@ -1112,11 +1132,18 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
             }
 
             ActionKind::ClickElement { target } => {
-                let expected_app = pinned_target
+                let mut expected_app = pinned_target
                     .as_deref()
                     .and_then(|s| s.as_ref())
                     .and_then(|p| p.app_id.clone());
-                let (op, hint) = if is_editable_target_hint(target) {
+                if expected_app.is_none()
+                    && let Some(ref bc) = self.browser
+                    && let Some(active) = bc.active_browser().await
+                {
+                    expected_app = Some(active.app_id().to_string());
+                }
+                let editable_hint = is_editable_target_hint(target);
+                let (op, hint) = if editable_hint {
                     (
                         InteractionOperation::Focus,
                         parse_unified_target_hint(target, vec![TargetKind::Edit]),
@@ -1127,11 +1154,11 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                         parse_unified_target_hint(target, Vec::new()),
                     )
                 };
-                let res = self
+                let mut res = self
                     .dispatch_unified_interaction(
                         op,
                         hint,
-                        expected_app,
+                        expected_app.clone(),
                         pinned_target.as_deref().and_then(|s| s.as_ref()),
                         workflow_id,
                         token,
@@ -1139,6 +1166,27 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                         registry,
                     )
                     .await?;
+                // Some pages (e.g., GitHub) render their header "Search..." control as a trigger Button
+                // that only reveals the actual <input> box after being clicked.
+                if editable_hint
+                    && res
+                        .target
+                        .as_ref()
+                        .is_some_and(|t| t.kind == TargetKind::Button)
+                {
+                    res = self
+                        .dispatch_unified_interaction(
+                            InteractionOperation::Click,
+                            parse_unified_target_hint(target, vec![TargetKind::Button]),
+                            expected_app,
+                            pinned_target.as_deref().and_then(|s| s.as_ref()),
+                            workflow_id,
+                            token,
+                            workflow_auth,
+                            registry,
+                        )
+                        .await?;
+                }
                 record.timestamps.native_api_returned_at = Some(Instant::now());
                 Ok((
                     res.detail.clone(),
@@ -1750,6 +1798,29 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
             .map(|_| ())
             .map_err(ExecutionError::Automation),
             None => Ok(()),
+        }
+    }
+
+    fn best_effort_focus_browser_window(
+        &self,
+        app_id: &str,
+        registry: &ApplicationRegistry,
+        pinned_target: Option<&mut Option<PinnedWindowTarget>>,
+    ) {
+        let Some(app) = registry.resolve_app(app_id) else {
+            return;
+        };
+        let query = app.to_window_query(None);
+        let Ok(windows) = self.platform.enumerate_windows() else {
+            return;
+        };
+        let Some(win) = windows.into_iter().find(|w| query.matches(w)) else {
+            return;
+        };
+        if let Ok(focused) = self.platform.focus_window(win.hwnd)
+            && let Some(slot) = pinned_target
+        {
+            *slot = Some(PinnedWindowTarget::new(Some(app_id.to_string()), focused));
         }
     }
 

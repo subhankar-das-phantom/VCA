@@ -1561,6 +1561,20 @@ fn ensure_readiness_before_input_actions(actions: Vec<ActionKind>) -> Vec<Action
                     launched_unwaited_app = None;
                 }
             }
+            ActionKind::ClickElement { .. } => {
+                if let Some(launched) = launched_unwaited_app.take() {
+                    let already_waited = out.iter().rev().any(|prev| {
+                        matches!(prev, ActionKind::WaitForWindow { app_id, .. } if app_id == &launched)
+                    });
+                    if !already_waited {
+                        out.push(ActionKind::WaitForWindow {
+                            app_id: launched.clone(),
+                            timeout_ms: 0,
+                        });
+                    }
+                    out.push(ActionKind::FocusApplication { app_id: launched });
+                }
+            }
             _ => {}
         }
         out.push(action);
@@ -2696,15 +2710,15 @@ mod tests {
                         url: "https://github.com/".to_string(),
                         browser_id: "chrome".to_string(),
                     },
-                    ActionKind::ClickElement {
-                        target: "search bar".to_string(),
-                    },
                     ActionKind::WaitForWindow {
                         app_id: "chrome".to_string(),
                         timeout_ms: 0,
                     },
                     ActionKind::FocusApplication {
                         app_id: "chrome".to_string(),
+                    },
+                    ActionKind::ClickElement {
+                        target: "search bar".to_string(),
                     },
                     ActionKind::TypeText {
                         text: "rust".to_string(),
