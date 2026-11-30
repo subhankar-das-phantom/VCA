@@ -166,6 +166,13 @@ impl TargetDescriptor {
                         || self.supports(InteractionPattern::Invoke)
                         || self.identity.backend == Some(BackendKind::BrowserCdp)
                 }
+                TargetKind::Edit
+                | TargetKind::Group
+                | TargetKind::ScrollContainer
+                | TargetKind::Dialog => {
+                    self.supports(InteractionPattern::Invoke)
+                        || self.supports(InteractionPattern::SelectionItem)
+                }
                 _ => {
                     self.supports(InteractionPattern::Invoke)
                         || self.supports(InteractionPattern::SelectionItem)

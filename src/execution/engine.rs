@@ -14,6 +14,11 @@ use crate::execution::action::{
 };
 use crate::execution::cancellation::{CancellationController, TaskToken};
 use crate::execution::result::{ActionOutcome, ExecutionError, TaskReport};
+use crate::execution::workflow::WorkflowId;
+use crate::interaction::{
+    InteractionAuthorization, InteractionContext, InteractionCoordinator, InteractionError,
+    InteractionOperation, InteractionRequest, TargetDescriptor, TargetHint, TargetKind,
+};
 use crate::safety::{SafetyPolicy, SafetyVerdict};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -22,6 +27,27 @@ use std::time::Instant;
 
 /// Stable window identity captured during a workflow (`WaitForWindow` / `FocusApplication`)
 /// and revalidated before any subsequent UIA or keyboard input action.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkflowExecutionAuth {
+    pub workflow_id: WorkflowId,
+    pub generation: u64,
+    pub approved_summary: String,
+}
+
+impl WorkflowExecutionAuth {
+    pub fn matches_confirmation(
+        &self,
+        workflow_id: WorkflowId,
+        token: &TaskToken,
+        summary: &str,
+    ) -> bool {
+        !token.is_stale()
+            && self.workflow_id == workflow_id
+            && self.generation == token.generation
+            && (self.approved_summary == summary || self.approved_summary.starts_with(summary))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PinnedWindowTarget {
     pub app_id: Option<String>,
@@ -185,6 +211,32 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
         token: &TaskToken,
         pinned_target: Option<&mut Option<PinnedWindowTarget>>,
     ) -> ActionOutcome {
+        self.execute_single_with_pinned_and_auth(
+            task_id,
+            kind,
+            registry,
+            cancellation,
+            token,
+            pinned_target,
+            None,
+            None,
+        )
+        .await
+    }
+
+    /// Executes a single action with optional workflow ID, `WorkflowExecutionAuth`, and `PinnedWindowTarget`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn execute_single_with_pinned_and_auth(
+        &self,
+        task_id: TaskId,
+        kind: ActionKind,
+        registry: &ApplicationRegistry,
+        cancellation: &CancellationController,
+        token: &TaskToken,
+        pinned_target: Option<&mut Option<PinnedWindowTarget>>,
+        workflow_id: Option<WorkflowId>,
+        workflow_auth: Option<&WorkflowExecutionAuth>,
+    ) -> ActionOutcome {
         let action_id = ActionId(self.next_action_id.fetch_add(1, Ordering::Relaxed));
         let mut record = ActionRecord::new(action_id, task_id, token.generation, kind);
         record.transition(ExecutionLifecycle::Planned);
@@ -192,6 +244,8 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
         if token.is_stale() {
             return cancel_record(record, "stale generation before validation");
         }
+
+        let eff_wf_id = workflow_id.unwrap_or(WorkflowId(task_id.0));
 
         // Stage 6: Validation & authoritative safety policy evaluation
         let verdict = SafetyPolicy::evaluate(&record.kind, &self.safety, registry);
@@ -214,18 +268,22 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                 };
             }
             SafetyVerdict::RequiresConfirmation { summary, reason } => {
-                let msg = format!("{summary} ({reason})");
-                record.verification = VerificationStatus::Failed {
-                    reason: format!("CONFIRM: {msg}"),
-                };
-                record.transition(ExecutionLifecycle::Failed { error: msg.clone() });
-                record.timestamps.completed_at = Some(Instant::now());
-                let latencies = record.timestamps.breakdown();
-                return ActionOutcome {
-                    record,
-                    message: msg,
-                    latencies,
-                };
+                let authorized = workflow_auth
+                    .is_some_and(|a| a.matches_confirmation(eff_wf_id, token, &summary));
+                if !authorized {
+                    let msg = format!("{summary} ({reason})");
+                    record.verification = VerificationStatus::Failed {
+                        reason: format!("CONFIRM: {msg}"),
+                    };
+                    record.transition(ExecutionLifecycle::Failed { error: msg.clone() });
+                    record.timestamps.completed_at = Some(Instant::now());
+                    let latencies = record.timestamps.breakdown();
+                    return ActionOutcome {
+                        record,
+                        message: msg,
+                        latencies,
+                    };
+                }
             }
             SafetyVerdict::Allowed => {}
         }
@@ -257,7 +315,15 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
         record.transition(ExecutionLifecycle::Executing);
 
         let exec_res = self
-            .dispatch_action(&mut record, registry, cancellation, token, pinned_target)
+            .dispatch_action(
+                &mut record,
+                registry,
+                cancellation,
+                token,
+                pinned_target,
+                eff_wf_id,
+                workflow_auth,
+            )
             .await;
 
         match exec_res {
@@ -277,6 +343,29 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                 }
             }
             Err(ExecutionError::Cancelled(reason)) => cancel_record(record, &reason),
+            Err(ExecutionError::Interaction(InteractionError::UnsafeOrUnauthorized(detail))) => {
+                let (verif_reason, user_msg) = if let Some(rest) = detail.strip_prefix("CONFIRM: ")
+                {
+                    (detail.clone(), rest.to_string())
+                } else if let Some(rest) = detail.strip_prefix("BLOCKED: ") {
+                    (detail.clone(), rest.to_string())
+                } else {
+                    (detail.clone(), detail)
+                };
+                record.verification = VerificationStatus::Failed {
+                    reason: verif_reason,
+                };
+                record.transition(ExecutionLifecycle::Failed {
+                    error: user_msg.clone(),
+                });
+                record.timestamps.completed_at = Some(Instant::now());
+                let latencies = record.timestamps.breakdown();
+                ActionOutcome {
+                    record,
+                    message: user_msg,
+                    latencies,
+                }
+            }
             Err(err) => {
                 let msg = err.to_string();
                 record.verification = VerificationStatus::Failed {
@@ -361,6 +450,7 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn dispatch_action(
         &self,
         record: &mut ActionRecord,
@@ -368,6 +458,8 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
         cancellation: &CancellationController,
         token: &TaskToken,
         mut pinned_target: Option<&mut Option<PinnedWindowTarget>>,
+        workflow_id: WorkflowId,
+        workflow_auth: Option<&WorkflowExecutionAuth>,
     ) -> Result<(String, VerificationStatus), ExecutionError> {
         match &record.kind {
             ActionKind::OpenApplication { app_id, args } => {
@@ -925,13 +1017,22 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
             }
 
             ActionKind::ClickElement { target } => {
-                let bc = self.require_browser_controller()?;
-                self.verify_browser_foreground_guard(bc, None, registry)
+                let expected_app = pinned_target
+                    .as_deref()
+                    .and_then(|s| s.as_ref())
+                    .and_then(|p| p.app_id.clone());
+                let res = self
+                    .dispatch_unified_interaction(
+                        InteractionOperation::Click,
+                        parse_unified_target_hint(target, Vec::new()),
+                        expected_app,
+                        pinned_target.as_deref().and_then(|s| s.as_ref()),
+                        workflow_id,
+                        token,
+                        workflow_auth,
+                        registry,
+                    )
                     .await?;
-                let res = bc
-                    .click_element(target, token)
-                    .await
-                    .map_err(map_browser_err)?;
                 record.timestamps.native_api_returned_at = Some(Instant::now());
                 Ok((
                     res.detail.clone(),
@@ -940,33 +1041,145 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
             }
 
             ActionKind::ToggleControl {
-                target, desired, ..
-            } => Err(ExecutionError::Interaction(
-                crate::interaction::InteractionError::Backend(format!(
-                    "unified toggle '{target}' ({desired:?}) awaits Wave 1-2 backend integration"
-                )),
-            )),
+                target,
+                desired,
+                expected_app_id,
+            } => {
+                let res = self
+                    .dispatch_unified_interaction(
+                        InteractionOperation::Toggle { desired: *desired },
+                        parse_unified_target_hint(target, vec![TargetKind::Checkbox]),
+                        expected_app_id.clone(),
+                        pinned_target.as_deref().and_then(|s| s.as_ref()),
+                        workflow_id,
+                        token,
+                        workflow_auth,
+                        registry,
+                    )
+                    .await?;
+                record.timestamps.native_api_returned_at = Some(Instant::now());
+                Ok((
+                    res.detail.clone(),
+                    VerificationStatus::Verified { detail: res.detail },
+                ))
+            }
 
-            ActionKind::SelectOption { option, .. } => Err(ExecutionError::Interaction(
-                crate::interaction::InteractionError::Backend(format!(
-                    "unified select '{option}' awaits Wave 1-2 backend integration"
-                )),
-            )),
+            ActionKind::SelectOption {
+                control,
+                option,
+                expected_app_id,
+            } => {
+                let (query, preferred_kinds) = if let Some(ctrl) = control {
+                    (
+                        ctrl.as_str(),
+                        vec![TargetKind::ComboBox, TargetKind::Tab, TargetKind::ListItem],
+                    )
+                } else {
+                    (
+                        option.as_str(),
+                        vec![
+                            TargetKind::ListItem,
+                            TargetKind::RadioButton,
+                            TargetKind::Tab,
+                            TargetKind::ComboBox,
+                        ],
+                    )
+                };
+                let res = self
+                    .dispatch_unified_interaction(
+                        InteractionOperation::Select {
+                            option: option.clone(),
+                        },
+                        parse_unified_target_hint(query, preferred_kinds),
+                        expected_app_id.clone(),
+                        pinned_target.as_deref().and_then(|s| s.as_ref()),
+                        workflow_id,
+                        token,
+                        workflow_auth,
+                        registry,
+                    )
+                    .await?;
+                record.timestamps.native_api_returned_at = Some(Instant::now());
+                Ok((
+                    res.detail.clone(),
+                    VerificationStatus::Verified { detail: res.detail },
+                ))
+            }
 
             ActionKind::ExpandCollapseControl {
-                target, desired, ..
-            } => Err(ExecutionError::Interaction(
-                crate::interaction::InteractionError::Backend(format!(
-                    "unified expand/collapse '{target}' ({desired:?}) awaits Wave 1-2 backend integration"
-                )),
-            )),
+                target,
+                desired,
+                expected_app_id,
+            } => {
+                let res = self
+                    .dispatch_unified_interaction(
+                        InteractionOperation::ExpandCollapse { desired: *desired },
+                        parse_unified_target_hint(
+                            target,
+                            vec![
+                                TargetKind::ComboBox,
+                                TargetKind::Group,
+                                TargetKind::MenuItem,
+                            ],
+                        ),
+                        expected_app_id.clone(),
+                        pinned_target.as_deref().and_then(|s| s.as_ref()),
+                        workflow_id,
+                        token,
+                        workflow_auth,
+                        registry,
+                    )
+                    .await?;
+                record.timestamps.native_api_returned_at = Some(Instant::now());
+                Ok((
+                    res.detail.clone(),
+                    VerificationStatus::Verified { detail: res.detail },
+                ))
+            }
 
             ActionKind::Scroll { direction, amount } => {
-                let bc = self.require_browser_controller()?;
-                let res = bc
-                    .scroll(*direction, *amount, token)
-                    .await
-                    .map_err(map_browser_err)?;
+                let desktop_in_foreground = self
+                    .platform
+                    .foreground_window()
+                    .ok()
+                    .flatten()
+                    .is_some_and(|fg| {
+                        let p = fg.process_name.to_ascii_lowercase();
+                        !p.contains("chrome") && !p.contains("msedge") && !p.contains("firefox")
+                    });
+                if !desktop_in_foreground
+                    && let Some(ref bc) = self.browser
+                    && bc.is_active_session_for(None).await
+                {
+                    let res = bc
+                        .scroll(*direction, *amount, token)
+                        .await
+                        .map_err(map_browser_err)?;
+                    record.timestamps.native_api_returned_at = Some(Instant::now());
+                    return Ok((
+                        res.detail.clone(),
+                        VerificationStatus::Verified { detail: res.detail },
+                    ));
+                }
+                let res = self
+                    .dispatch_unified_interaction(
+                        InteractionOperation::Scroll {
+                            direction: *direction,
+                            amount: *amount,
+                        },
+                        TargetHint::for_query("")
+                            .with_kinds(vec![TargetKind::ScrollContainer, TargetKind::ListItem]),
+                        pinned_target
+                            .as_deref()
+                            .and_then(|s| s.as_ref())
+                            .and_then(|p| p.app_id.clone()),
+                        pinned_target.as_deref().and_then(|s| s.as_ref()),
+                        workflow_id,
+                        token,
+                        workflow_auth,
+                        registry,
+                    )
+                    .await?;
                 record.timestamps.native_api_returned_at = Some(Instant::now());
                 Ok((
                     res.detail.clone(),
@@ -1321,6 +1534,76 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
         Ok(Vec::new())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn dispatch_unified_interaction(
+        &self,
+        op: InteractionOperation,
+        hint: TargetHint,
+        expected_app_id: Option<String>,
+        pinned: Option<&PinnedWindowTarget>,
+        workflow_id: WorkflowId,
+        token: &TaskToken,
+        workflow_auth: Option<&WorkflowExecutionAuth>,
+        registry: &ApplicationRegistry,
+    ) -> Result<crate::interaction::InteractionResult, ExecutionError> {
+        let mut expected_window_hwnd = pinned.map(|p| p.window.hwnd);
+        let mut expected_pid = pinned.map(|p| p.window.pid);
+        if expected_window_hwnd.is_none()
+            && let Some(ref app_id) = expected_app_id
+            && let Ok(Some(fg)) = self.platform.foreground_window()
+            && let Some(app) = registry.resolve_app(app_id)
+            && app.to_window_query(None).matches(&fg)
+        {
+            expected_window_hwnd = Some(fg.hwnd);
+            expected_pid = Some(fg.pid);
+        }
+
+        let coordinator =
+            InteractionCoordinator::new(Arc::clone(&self.platform), self.browser.clone());
+        let request = InteractionRequest {
+            operation: op.clone(),
+            target_hint: hint,
+            context: InteractionContext {
+                expected_app_id,
+                expected_window_hwnd,
+                expected_pid,
+                expected_tab_id: None,
+                task_id: TaskId(workflow_id.0),
+                workflow_id,
+                generation: token.generation,
+                authorization: InteractionAuthorization::NotRequired,
+                timeout_ms: self.general.window_wait_timeout_ms.max(4000),
+                token: token.clone(),
+            },
+        };
+
+        coordinator
+            .execute_request_with_auth_upgrade(
+                &request,
+                &self.safety,
+                registry,
+                |target: &TargetDescriptor| {
+                    let auth = workflow_auth?;
+                    let expected_summary =
+                        format!("{} '{}'", op.short_name(), target.redacted_label());
+                    if auth.matches_confirmation(workflow_id, token, &expected_summary) {
+                        Some(InteractionAuthorization::AuthorizedForWorkflow {
+                            workflow_id,
+                            generation: token.generation,
+                            action_signature: SafetyPolicy::interaction_signature(&op, target),
+                        })
+                    } else {
+                        None
+                    }
+                },
+            )
+            .await
+            .map_err(|err| match err {
+                InteractionError::Cancelled(msg) => ExecutionError::Cancelled(msg),
+                other => ExecutionError::Interaction(other),
+            })
+    }
+
     async fn verify_browser_foreground_guard(
         &self,
         bc: &BrowserController,
@@ -1363,6 +1646,51 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
             None => Ok(()),
         }
     }
+}
+
+fn infer_preferred_kinds_from_query(raw: &str) -> Vec<TargetKind> {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.ends_with(" radio button") {
+        return vec![TargetKind::RadioButton];
+    }
+    if lower.ends_with(" button") {
+        return vec![TargetKind::Button];
+    }
+    if lower.ends_with(" checkbox") || lower.ends_with(" check box") {
+        return vec![TargetKind::Checkbox];
+    }
+    if lower.ends_with(" combo box") || lower.ends_with(" combobox") || lower.ends_with(" dropdown")
+    {
+        return vec![TargetKind::ComboBox];
+    }
+    if lower.ends_with(" menu item") {
+        return vec![TargetKind::MenuItem];
+    }
+    if lower.ends_with(" link") {
+        return vec![TargetKind::Link];
+    }
+    if lower.ends_with(" tab") {
+        return vec![TargetKind::Tab];
+    }
+    Vec::new()
+}
+
+fn parse_unified_target_hint(raw: &str, preferred_kinds: Vec<TargetKind>) -> TargetHint {
+    let parsed = crate::browser::parse_browser_element_hint(raw);
+    let inferred_kinds = if preferred_kinds.is_empty() && parsed.result_index.is_none() {
+        infer_preferred_kinds_from_query(&parsed.query)
+    } else {
+        preferred_kinds
+    };
+    let mut hint = if let Some(idx) = parsed.result_index {
+        TargetHint::for_query("").with_result_index(idx)
+    } else {
+        TargetHint::for_query(parsed.query)
+    };
+    if !inferred_kinds.is_empty() {
+        hint = hint.with_kinds(inferred_kinds);
+    }
+    hint
 }
 
 fn map_browser_err(err: BrowserError) -> ExecutionError {

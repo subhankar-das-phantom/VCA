@@ -272,7 +272,7 @@ impl<P: PlatformAutomation> NativeUiaBackend<P> {
     }
 }
 
-impl<P: PlatformAutomation + 'static> InteractionBackend for NativeUiaBackend<P> {
+impl<P: PlatformAutomation> InteractionBackend for NativeUiaBackend<P> {
     fn backend_kind(&self) -> BackendKind {
         BackendKind::NativeUia
     }

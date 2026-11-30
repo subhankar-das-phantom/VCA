@@ -58,16 +58,18 @@ impl TargetResolver {
         }
 
         if let Some(ordinal_1based) = hint.result_index {
-            let links_or_items: Vec<TargetDescriptor> = compatible
+            let mut links_or_items: Vec<TargetDescriptor> = compatible
                 .iter()
-                .filter(|c| {
-                    matches!(
-                        c.kind,
-                        TargetKind::Link | TargetKind::ListItem | TargetKind::Button
-                    )
-                })
+                .filter(|c| c.kind == TargetKind::Link)
                 .cloned()
                 .collect();
+            if links_or_items.is_empty() {
+                links_or_items = compatible
+                    .iter()
+                    .filter(|c| matches!(c.kind, TargetKind::ListItem | TargetKind::Button))
+                    .cloned()
+                    .collect();
+            }
             if ordinal_1based == 0 || ordinal_1based > links_or_items.len() {
                 return TargetResolution::NotFound {
                     reason: format!(

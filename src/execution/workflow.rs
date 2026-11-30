@@ -4,7 +4,7 @@ use crate::execution::action::{
     ActionId, ActionKind, ActionRecord, ExecutionLifecycle, TaskId, VerificationStatus,
 };
 use crate::execution::cancellation::{CancellationController, TaskToken};
-use crate::execution::engine::{ExecutionEngine, PinnedWindowTarget};
+use crate::execution::engine::{ExecutionEngine, PinnedWindowTarget, WorkflowExecutionAuth};
 use crate::execution::result::{ActionOutcome, TaskReport};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -190,6 +190,8 @@ pub struct WorkflowDispatchEnv<'a, P: PlatformAutomation> {
     pub engine: &'a ExecutionEngine<P>,
     pub registry: &'a ApplicationRegistry,
     pub cancellation: &'a CancellationController,
+    pub workflow_id: Option<WorkflowId>,
+    pub authorization: Option<WorkflowExecutionAuth>,
 }
 
 impl<'a, P: PlatformAutomation> WorkflowDispatchEnv<'a, P> {
@@ -202,7 +204,19 @@ impl<'a, P: PlatformAutomation> WorkflowDispatchEnv<'a, P> {
             engine,
             registry,
             cancellation,
+            workflow_id: None,
+            authorization: None,
         }
+    }
+
+    pub fn with_authorization(
+        mut self,
+        workflow_id: WorkflowId,
+        authorization: WorkflowExecutionAuth,
+    ) -> Self {
+        self.workflow_id = Some(workflow_id);
+        self.authorization = Some(authorization);
+        self
     }
 }
 
@@ -550,17 +564,21 @@ impl WorkflowCoordinator {
                 };
 
                 let action = plan.steps[step_idx].action.clone();
+                let eff_wf_id = env.workflow_id.unwrap_or(plan.id);
+                let wf_auth = env.authorization.as_ref();
                 let outcome = match effective_timeout {
                     Some(limit) => {
                         match tokio::time::timeout(
                             limit,
-                            engine.execute_single_with_pinned(
+                            engine.execute_single_with_pinned_and_auth(
                                 task_id,
                                 action.clone(),
                                 registry,
                                 cancellation,
                                 token,
                                 Some(&mut pinned_target),
+                                Some(eff_wf_id),
+                                wf_auth,
                             ),
                         )
                         .await
@@ -596,13 +614,15 @@ impl WorkflowCoordinator {
                     }
                     None => {
                         engine
-                            .execute_single_with_pinned(
+                            .execute_single_with_pinned_and_auth(
                                 task_id,
                                 action,
                                 registry,
                                 cancellation,
                                 token,
                                 Some(&mut pinned_target),
+                                Some(eff_wf_id),
+                                wf_auth,
                             )
                             .await
                     }

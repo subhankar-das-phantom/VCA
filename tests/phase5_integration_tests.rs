@@ -1473,13 +1473,14 @@ async fn scenario5_safety_policy_blocks_dangerous_urls_and_gates_close_tab() {
             .any(|(_, m, _)| m == "Target.closeTarget")
     );
 
-    // Unrecognized reply while waiting for close confirmation fails cleanly without Target.closeTarget.
+    // Explicit "no" while waiting for close confirmation cancels cleanly without Target.closeTarget.
     let _ = session.handle_utterance("Close tab").await.unwrap();
-    let decline_err = session
+    let decline_rep = session
         .handle_utterance("no")
         .await
-        .expect_err("declining close tab should fail without executing");
-    assert!(!decline_err.is_empty());
+        .expect("declining close tab returns a cancelled report cleanly");
+    assert!(decline_rep.cancelled);
+    assert!(!session.has_pending_confirmation());
     assert!(
         !browser
             .take_commands()

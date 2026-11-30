@@ -9,10 +9,11 @@ use crate::conversation::{
 };
 use crate::execution::action::{ActionKind, TaskId};
 use crate::execution::cancellation::{CancellationController, TaskToken};
-use crate::execution::engine::{ExecutionEngine, PinnedWindowTarget};
+use crate::execution::engine::{ExecutionEngine, PinnedWindowTarget, WorkflowExecutionAuth};
 use crate::execution::result::TaskReport;
 use crate::execution::workflow::{
-    WorkflowCoordinator, WorkflowDispatchEnv, WorkflowId, WorkflowReport, WorkflowStepState,
+    WorkflowCoordinator, WorkflowDispatchEnv, WorkflowId, WorkflowPlan, WorkflowReport,
+    WorkflowStepState,
 };
 use crate::intent::{DeterministicParser, ParsedIntent};
 use crate::resolver::{ReferenceResolver, ResolutionResult};
@@ -715,17 +716,38 @@ impl<P: PlatformAutomation> VcaSession<P> {
         self.last_authorized_workflow = Some((
             pending.origin_workflow_id,
             pending.origin_generation,
-            pending.summary,
+            pending.summary.clone(),
         ));
-        self.state_machine.transition(ConversationState::Idle);
-        Ok(TaskReport {
-            task_id,
+
+        let plan = WorkflowPlan::from_actions(
+            pending.origin_workflow_id,
+            pending.origin_generation,
+            format!("confirmed: {}", pending.summary),
+            pending.pending_actions.clone(),
+            false,
+        );
+        let auth = WorkflowExecutionAuth {
+            workflow_id: pending.origin_workflow_id,
             generation: pending.origin_generation,
-            outcomes: Vec::new(),
-            cancelled: false,
-            blocked_reason: None,
-            confirmation_prompt: None,
-        })
+            approved_summary: pending.summary,
+        };
+        let options = self.workflows.execution_options();
+        self.state_machine.transition(ConversationState::Executing);
+        let wf_report = self
+            .workflows
+            .execute_plan_with_pinned_options(
+                WorkflowDispatchEnv::new(&self.engine, &self.registry, &self.cancellation)
+                    .with_authorization(pending.origin_workflow_id, auth),
+                task_id,
+                plan,
+                &pending.origin_token,
+                options,
+                pending.pinned_target,
+            )
+            .await;
+        self.context.clear_active_workflow();
+
+        Ok(self.finalize_workflow_report(wf_report, false, false, Some(pending.origin_token)))
     }
 
     async fn validate_clarification_window(

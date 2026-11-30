@@ -4,7 +4,8 @@ use crate::browser::BrowserController;
 use crate::config::SafetyConfig;
 use crate::interaction::browser_cdp::BrowserCdpBackend;
 use crate::interaction::contracts::{
-    InteractionBackend, InteractionError, InteractionRequest, InteractionResult, TargetDescriptor,
+    InteractionAuthorization, InteractionBackend, InteractionError, InteractionRequest,
+    InteractionResult, TargetDescriptor,
 };
 use crate::interaction::native_uia::NativeUiaBackend;
 use crate::interaction::resolver::TargetResolver;
@@ -18,7 +19,7 @@ pub struct InteractionCoordinator<P: PlatformAutomation> {
     browser: Option<Arc<BrowserController>>,
 }
 
-impl<P: PlatformAutomation + 'static> InteractionCoordinator<P> {
+impl<P: PlatformAutomation> InteractionCoordinator<P> {
     pub fn new(platform: Arc<P>, browser: Option<Arc<BrowserController>>) -> Self {
         Self { platform, browser }
     }
@@ -29,6 +30,22 @@ impl<P: PlatformAutomation + 'static> InteractionCoordinator<P> {
         safety: &SafetyConfig,
         registry: &ApplicationRegistry,
     ) -> Result<InteractionResult, InteractionError> {
+        self.execute_request_with_auth_upgrade(request, safety, registry, |_| None)
+            .await
+    }
+
+    /// Executes an `InteractionRequest`, allowing a caller with a verified workflow-bound confirmation
+    /// to upgrade `context.authorization` specifically for the resolved target descriptor.
+    pub async fn execute_request_with_auth_upgrade<F>(
+        &self,
+        request: &InteractionRequest,
+        safety: &SafetyConfig,
+        registry: &ApplicationRegistry,
+        upgrade_auth: F,
+    ) -> Result<InteractionResult, InteractionError>
+    where
+        F: FnOnce(&TargetDescriptor) -> Option<InteractionAuthorization>,
+    {
         if request.context.token.is_stale() {
             return Err(InteractionError::Cancelled(
                 "stale task token before interaction discovery".to_string(),
@@ -42,7 +59,12 @@ impl<P: PlatformAutomation + 'static> InteractionCoordinator<P> {
             &request.target_hint.query,
         )?;
 
-        match SafetyPolicy::evaluate_interaction(request, &target, safety, registry) {
+        let mut evaluated_request = request.clone();
+        if let Some(auth) = upgrade_auth(&target) {
+            evaluated_request.context.authorization = auth;
+        }
+
+        match SafetyPolicy::evaluate_interaction(&evaluated_request, &target, safety, registry) {
             SafetyVerdict::Allowed => {}
             SafetyVerdict::Blocked { reason } => {
                 return Err(InteractionError::UnsafeOrUnauthorized(format!(
@@ -56,29 +78,67 @@ impl<P: PlatformAutomation + 'static> InteractionCoordinator<P> {
             }
         }
 
-        if request.context.token.is_stale() {
+        if evaluated_request.context.token.is_stale() {
             return Err(InteractionError::Cancelled(
                 "task cancelled after policy evaluation".to_string(),
             ));
         }
 
-        let live_target = backend.revalidate_target(&target, &request.context).await?;
+        let live_target = backend
+            .revalidate_target(&target, &evaluated_request.context)
+            .await?;
         backend
-            .execute(&live_target, &request.operation, &request.context)
+            .execute(
+                &live_target,
+                &evaluated_request.operation,
+                &evaluated_request.context,
+            )
             .await
-        // Revalidation + pattern execution run atomically on the verified target.
     }
 
-    async fn select_backend(&self, request: &InteractionRequest) -> Box<dyn InteractionBackend> {
-        let prefer_browser = match (&self.browser, &request.context.expected_app_id) {
-            (Some(bc), Some(app)) => bc.is_active_session_for(Some(app)).await,
-            (Some(bc), None) => bc.is_active_session_for(None).await,
-            (None, _) => false,
+    async fn select_backend<'a>(
+        &'a self,
+        request: &InteractionRequest,
+    ) -> Box<dyn InteractionBackend + 'a> {
+        let Some(ref bc) = self.browser else {
+            return Box::new(NativeUiaBackend::new(Arc::clone(&self.platform)));
         };
-        if prefer_browser && let Some(ref bc) = self.browser {
+
+        if let Some(ref app) = request.context.expected_app_id {
+            if is_browser_app_id(app) && bc.is_active_session_for(Some(app)).await {
+                return Box::new(BrowserCdpBackend::new(Arc::clone(bc)));
+            }
+            return Box::new(NativeUiaBackend::new(Arc::clone(&self.platform)));
+        }
+
+        // With no explicit expected_app_id, inspect the active OS foreground window:
+        // if a non-browser desktop app or modal dialog (e.g. Notepad Save dialog) is focused,
+        // never route desktop interactions to CDP.
+        if let Ok(Some(fg)) = self.platform.foreground_window()
+            && !is_browser_process(&fg.process_name)
+        {
+            return Box::new(NativeUiaBackend::new(Arc::clone(&self.platform)));
+        }
+
+        if bc.is_active_session_for(None).await {
             Box::new(BrowserCdpBackend::new(Arc::clone(bc)))
         } else {
             Box::new(NativeUiaBackend::new(Arc::clone(&self.platform)))
         }
     }
+}
+
+fn is_browser_app_id(app_id: &str) -> bool {
+    matches!(
+        app_id.trim().to_ascii_lowercase().as_str(),
+        "chrome" | "edge" | "msedge" | "firefox" | "brave"
+    )
+}
+
+fn is_browser_process(process_name: &str) -> bool {
+    let lower = process_name.trim().to_ascii_lowercase();
+    lower.contains("chrome")
+        || lower.contains("msedge")
+        || lower.contains("firefox")
+        || lower.contains("brave")
 }
