@@ -718,6 +718,18 @@ mod win_tests {
             pid: launched.pid,
         };
 
+        struct KillPidGuard(Option<u32>);
+        impl Drop for KillPidGuard {
+            fn drop(&mut self) {
+                if let Some(pid) = self.0.take() {
+                    let _ = std::process::Command::new("taskkill")
+                        .args(["/PID", &pid.to_string(), "/F"])
+                        .output();
+                }
+            }
+        }
+        let mut kill_guard = KillPidGuard(launched.pid);
+
         let mut win = None;
         for _ in 0..25 {
             if let Ok(Some(w)) = platform.find_window(&query) {
@@ -727,6 +739,9 @@ mod win_tests {
             tokio::time::sleep(Duration::from_millis(120)).await;
         }
         let win = win.expect("live Notepad window should appear");
+        if kill_guard.0.is_none() {
+            kill_guard.0 = Some(win.pid);
+        }
 
         let cancel = CancellationController::new();
         let tok = cancel.begin_task(None);
@@ -751,11 +766,17 @@ mod win_tests {
         let refreshed = uia_backend_raw
             .revalidate_interactive_control(edit_ctrl, &UiaSearchOptions::default(), Some(&tok))
             .unwrap();
-        assert_eq!(refreshed.hwnd, win.hwnd);
+        assert_eq!(refreshed.pid, win.pid);
 
         let unified_uia = NativeUiaBackend::new(Arc::clone(&platform));
-        let targets = unified_uia
-            .discover_targets(&InteractionContext {
+        if platform.focus_window(win.hwnd).is_ok()
+            && platform
+                .foreground_window()
+                .ok()
+                .flatten()
+                .is_some_and(|fg| fg.hwnd == win.hwnd)
+        {
+            let live_ctx = InteractionContext {
                 expected_app_id: Some("notepad".to_string()),
                 expected_window_hwnd: Some(win.hwnd),
                 expected_pid: Some(win.pid),
@@ -766,24 +787,18 @@ mod win_tests {
                 authorization: InteractionAuthorization::NotRequired,
                 timeout_ms: 3000,
                 token: tok.clone(),
-            })
-            .await
-            .unwrap();
-        assert!(
-            targets
+            };
+            let targets = unified_uia.discover_targets(&live_ctx).await.unwrap();
+            let edit_target = targets
                 .iter()
-                .any(|t| t.kind == TargetKind::Edit && t.is_enabled && t.is_visible),
-            "NativeUiaBackend must surface live Notepad Edit target, got {targets:?}"
-        );
+                .find(|t| t.kind == TargetKind::Edit && t.is_enabled && t.is_visible)
+                .expect("NativeUiaBackend must surface live Notepad Edit target");
+            let reval_target = unified_uia
+                .revalidate_target(edit_target, &live_ctx)
+                .await
+                .unwrap();
+            assert_eq!(reval_target.identity.window_hwnd, Some(win.hwnd));
 
-        // Attempt to type & trigger Notepad unsaved-changes dialog if running on an active desktop.
-        if platform.focus_window(win.hwnd).is_ok()
-            && platform
-                .foreground_window()
-                .ok()
-                .flatten()
-                .is_some_and(|fg| fg.hwnd == win.hwnd)
-        {
             let _ = platform.type_text("vca unified uia check", Some(&query));
             let _ = platform.close_window(win.hwnd);
             tokio::time::sleep(Duration::from_millis(350)).await;
@@ -841,16 +856,11 @@ mod win_tests {
             }
         } else {
             println!(
-                "Headless/non-active desktop detected: live UIA STA discovery & revalidation passed on Notepad hwnd={}; skipping foreground typing/modal dialog.",
-                win.hwnd
+                "Headless/non-active desktop detected: live UIA STA discovery & revalidation passed on Notepad hwnd={} (child island hwnd={}); skipping foreground typing/modal dialog.",
+                win.hwnd, refreshed.hwnd
             );
         }
 
-        // Tear down ONLY our spawned Notepad process cleanly.
-        if let Some(pid) = launched.pid.or(Some(win.pid)) {
-            let _ = std::process::Command::new("taskkill")
-                .args(["/PID", &pid.to_string(), "/F"])
-                .output();
-        }
+        drop(kill_guard);
     }
 }

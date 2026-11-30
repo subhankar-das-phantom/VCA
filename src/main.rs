@@ -1897,34 +1897,36 @@ async fn run_unified_benchmark<P: PlatformAutomation + 'static>(
                 tokio::time::sleep(Duration::from_millis(120)).await;
             }
             if let Some(win) = found_win {
-                let live_uia = NativeUiaBackend::new(Arc::clone(&live_platform));
-                let live_ctx = InteractionContext {
-                    expected_app_id: Some("notepad".to_string()),
-                    expected_window_hwnd: Some(win.hwnd),
-                    expected_pid: Some(win.pid),
-                    expected_tab_id: None,
-                    task_id: TaskId(4),
-                    workflow_id: WorkflowId(4),
-                    generation: 1,
-                    authorization: InteractionAuthorization::NotRequired,
-                    timeout_ms: 3000,
-                    token: tok_live,
-                };
+                let _ = live_platform.focus_window(win.hwnd);
                 let live_n = n.min(20);
                 let mut l_disc = Vec::with_capacity(live_n);
                 let mut l_reval = Vec::with_capacity(live_n);
-                let mut first_target = None;
-                for _ in 0..live_n {
-                    let td = Instant::now();
-                    if let Ok(cands) = live_uia.discover_targets(&live_ctx).await {
-                        l_disc.push(td.elapsed().as_secs_f64() * 1000.0);
-                        if first_target.is_none() {
-                            first_target = cands.into_iter().find(|c| c.is_enabled && c.is_visible);
-                        }
-                        if let Some(ref target) = first_target {
-                            let tr = Instant::now();
-                            if live_uia.revalidate_target(target, &live_ctx).await.is_ok() {
-                                l_reval.push(tr.elapsed().as_secs_f64() * 1000.0);
+                if let Some(uia_raw) = live_platform.uia_backend() {
+                    let mut first_ctrl = None;
+                    for _ in 0..live_n {
+                        let td = Instant::now();
+                        if let Ok(cands) = uia_raw.discover_interactive_controls(
+                            win.hwnd,
+                            &UiaSearchOptions::default(),
+                            Some(&tok_live),
+                        ) {
+                            l_disc.push(td.elapsed().as_secs_f64() * 1000.0);
+                            if first_ctrl.is_none() {
+                                first_ctrl =
+                                    cands.into_iter().find(|c| c.is_enabled && !c.is_offscreen);
+                            }
+                            if let Some(ref ctrl) = first_ctrl {
+                                let tr = Instant::now();
+                                if uia_raw
+                                    .revalidate_interactive_control(
+                                        ctrl,
+                                        &UiaSearchOptions::default(),
+                                        Some(&tok_live),
+                                    )
+                                    .is_ok()
+                                {
+                                    l_reval.push(tr.elapsed().as_secs_f64() * 1000.0);
+                                }
                             }
                         }
                     }
@@ -1941,7 +1943,13 @@ async fn run_unified_benchmark<P: PlatformAutomation + 'static>(
                         st.p50_ms, st.p95_ms, st.max_ms, st.count
                     );
                 }
-                let _ = live_platform.close_window(win.hwnd);
+                if let Some(pid) = launched.pid.or(Some(win.pid)) {
+                    let _ = std::process::Command::new("taskkill")
+                        .args(["/PID", &pid.to_string(), "/F"])
+                        .output();
+                } else {
+                    let _ = live_platform.close_window(win.hwnd);
+                }
             } else {
                 println!("Live Windows UIA bench skipped: Notepad window did not appear in time");
             }
