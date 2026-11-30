@@ -1,7 +1,9 @@
 use crate::automation::application::{ApplicationRegistry, RegisteredApp, RegisteredFolder};
 use crate::config::DictationConfig;
 use crate::conversation::{AiDestination, TaskContext};
-use crate::execution::action::{ActionKind, KeyChord, ScrollDirection};
+use crate::execution::action::{
+    ActionKind, ExpandDesiredState, KeyChord, ScrollDirection, ToggleDesiredState,
+};
 
 /// Contextual reference or correction shape detected by the deterministic parser.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -466,11 +468,18 @@ fn parse_single_clause(
         clean_raw.trim(),
         &["click on ", "click ", "press button ", "tap "],
     ) {
-        let target = trim_trailing_sentence_punct(click_target)
-            .trim()
-            .to_string();
+        let target = strip_leading_the_article(trim_trailing_sentence_punct(click_target));
         if !target.is_empty() {
             return Some(vec![ActionKind::ClickElement { target }]);
+        }
+    }
+    if let Some(press_rest) = strip_any_prefix(clean_raw.trim(), &["press "]) {
+        let trimmed_rest = trim_trailing_sentence_punct(press_rest).trim();
+        if trimmed_rest.to_ascii_lowercase().ends_with(" button") {
+            let target = strip_leading_the_article(trimmed_rest);
+            if !target.is_empty() {
+                return Some(vec![ActionKind::ClickElement { target }]);
+            }
         }
     }
     if let Some(open_target) =
@@ -480,6 +489,59 @@ fn parse_single_clause(
         return Some(vec![ActionKind::ClickElement {
             target: open_target.trim().to_string(),
         }]);
+    }
+
+    // Unified interactive control selection, toggle, and expand/collapse intents.
+    if let Some(select_rest) = strip_any_prefix(clean_raw.trim(), &["select ", "choose ", "pick "])
+    {
+        let trimmed_rest = trim_trailing_sentence_punct(select_rest).trim();
+        if !trimmed_rest.is_empty() {
+            let (option, control) = split_option_and_control(trimmed_rest);
+            if !option.is_empty() {
+                return Some(vec![ActionKind::SelectOption {
+                    control,
+                    option,
+                    expected_app_id: active_app.map(str::to_string),
+                }]);
+            }
+        }
+    }
+
+    for (prefix, desired) in [
+        ("check ", ToggleDesiredState::Check),
+        ("uncheck ", ToggleDesiredState::Uncheck),
+        ("toggle ", ToggleDesiredState::Toggle),
+    ] {
+        if let Some(raw_target) = strip_any_prefix(clean_raw.trim(), &[prefix]) {
+            let target = strip_leading_the_article(trim_trailing_sentence_punct(raw_target));
+            let target_norm = normalize_command(&target);
+            if !target.is_empty()
+                && !(desired == ToggleDesiredState::Check
+                    && matches!(target_norm.as_str(), "models" | "speech models"))
+            {
+                return Some(vec![ActionKind::ToggleControl {
+                    target,
+                    desired,
+                    expected_app_id: active_app.map(str::to_string),
+                }]);
+            }
+        }
+    }
+
+    for (prefix, desired) in [
+        ("expand ", ExpandDesiredState::Expand),
+        ("collapse ", ExpandDesiredState::Collapse),
+    ] {
+        if let Some(raw_target) = strip_any_prefix(clean_raw.trim(), &[prefix]) {
+            let target = strip_leading_the_article(trim_trailing_sentence_punct(raw_target));
+            if !target.is_empty() {
+                return Some(vec![ActionKind::ExpandCollapseControl {
+                    target,
+                    desired,
+                    expected_app_id: active_app.map(str::to_string),
+                }]);
+            }
+        }
     }
 
     // Browser semantic element locate/focus before SearchWeb's "find " ("find the search box").
@@ -1400,6 +1462,15 @@ fn ensure_readiness_before_input_actions(actions: Vec<ActionKind>) -> Vec<Action
             | ActionKind::FocusControl {
                 expected_app_id, ..
             }
+            | ActionKind::ToggleControl {
+                expected_app_id, ..
+            }
+            | ActionKind::SelectOption {
+                expected_app_id, ..
+            }
+            | ActionKind::ExpandCollapseControl {
+                expected_app_id, ..
+            }
             | ActionKind::PressKey {
                 expected_app_id, ..
             }
@@ -1486,8 +1557,39 @@ fn is_configured_finish_phrase(norm: &str, phrases: &[String]) -> bool {
 fn is_cancel_phrase(norm: &str) -> bool {
     matches!(
         norm,
-        "stop" | "cancel" | "cancel that" | "abort" | "stop execution" | "nevermind" | "never mind"
+        "stop"
+            | "cancel"
+            | "cancel that"
+            | "cancel task"
+            | "cancel workflow"
+            | "abort"
+            | "stop execution"
+            | "nevermind"
+            | "never mind"
     )
+}
+
+fn strip_leading_the_article(raw: &str) -> String {
+    let mut cur = raw.trim();
+    if let Some(rest) = strip_any_prefix(cur, &["the "]) {
+        cur = rest.trim();
+    }
+    cur.to_string()
+}
+
+fn split_option_and_control(raw: &str) -> (String, Option<String>) {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(idx) = lower.rfind(" in ") {
+        let opt_raw = trimmed[..idx].trim();
+        let ctrl_raw = trimmed[idx + 4..].trim();
+        let option = strip_leading_the_article(opt_raw);
+        let control = strip_leading_the_article(ctrl_raw);
+        if !option.is_empty() && !control.is_empty() {
+            return (option, Some(control));
+        }
+    }
+    (strip_leading_the_article(trimmed), None)
 }
 
 fn normalize_command(raw: &str) -> String {
@@ -2465,5 +2567,251 @@ mod tests {
             "deterministic parse latency exceeded 5ms: {:?}",
             per_call
         );
+    }
+
+    #[test]
+    fn cancel_phrases_vs_click_element_targets() {
+        let reg = test_registry();
+        let ctx = TaskContext::default();
+
+        for cancel_phrase in ["Cancel", "Cancel task", "Cancel workflow", "Stop", "Abort"] {
+            assert!(
+                matches!(
+                    DeterministicParser::parse(cancel_phrase, false, &ctx, &reg, "chrome"),
+                    ParsedIntent::Actions {
+                        actions,
+                        supersedes_active: true,
+                    } if matches!(actions.as_slice(), [ActionKind::CancelTask { .. }])
+                ),
+                "expected CancelTask for '{cancel_phrase}'"
+            );
+        }
+
+        for (utterance, expected_target) in [
+            ("Click Cancel", "Cancel"),
+            ("Click the Cancel button", "Cancel button"),
+            ("Click Save", "Save"),
+            ("Click the Save button", "Save button"),
+            ("Click Don't Save", "Don't Save"),
+            ("Click the Don't Save button", "Don't Save button"),
+            ("Click Stop", "Stop"),
+            ("Click the search button", "search button"),
+            ("Press cancel button", "cancel button"),
+            ("Press the cancel button", "cancel button"),
+        ] {
+            assert_eq!(
+                DeterministicParser::parse(utterance, false, &ctx, &reg, "chrome"),
+                ParsedIntent::Actions {
+                    actions: vec![ActionKind::ClickElement {
+                        target: expected_target.to_string(),
+                    }],
+                    supersedes_active: false,
+                },
+                "expected ClickElement for '{utterance}'"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_select_toggle_expand_collapse_and_preserves_address_bar_focus() {
+        let reg = test_registry();
+        let mut ctx = TaskContext::default();
+        ctx.active_app = Some("notepad".to_string());
+
+        assert_eq!(
+            DeterministicParser::parse("Select Dark", false, &ctx, &reg, "chrome"),
+            ParsedIntent::Actions {
+                actions: vec![ActionKind::SelectOption {
+                    control: None,
+                    option: "Dark".to_string(),
+                    expected_app_id: Some("notepad".to_string()),
+                }],
+                supersedes_active: false,
+            }
+        );
+        assert_eq!(
+            DeterministicParser::parse("Select Dark in Theme", false, &ctx, &reg, "chrome"),
+            ParsedIntent::Actions {
+                actions: vec![ActionKind::SelectOption {
+                    control: Some("Theme".to_string()),
+                    option: "Dark".to_string(),
+                    expected_app_id: Some("notepad".to_string()),
+                }],
+                supersedes_active: false,
+            }
+        );
+        assert_eq!(
+            DeterministicParser::parse(
+                "Select English in the Language dropdown",
+                false,
+                &ctx,
+                &reg,
+                "chrome"
+            ),
+            ParsedIntent::Actions {
+                actions: vec![ActionKind::SelectOption {
+                    control: Some("Language dropdown".to_string()),
+                    option: "English".to_string(),
+                    expected_app_id: Some("notepad".to_string()),
+                }],
+                supersedes_active: false,
+            }
+        );
+        assert_eq!(
+            DeterministicParser::parse("Choose Option B", false, &ctx, &reg, "chrome"),
+            ParsedIntent::Actions {
+                actions: vec![ActionKind::SelectOption {
+                    control: None,
+                    option: "Option B".to_string(),
+                    expected_app_id: Some("notepad".to_string()),
+                }],
+                supersedes_active: false,
+            }
+        );
+        assert_eq!(
+            DeterministicParser::parse("Pick Rust", false, &ctx, &reg, "chrome"),
+            ParsedIntent::Actions {
+                actions: vec![ActionKind::SelectOption {
+                    control: None,
+                    option: "Rust".to_string(),
+                    expected_app_id: Some("notepad".to_string()),
+                }],
+                supersedes_active: false,
+            }
+        );
+
+        assert_eq!(
+            DeterministicParser::parse("Check Remember me", false, &ctx, &reg, "chrome"),
+            ParsedIntent::Actions {
+                actions: vec![ActionKind::ToggleControl {
+                    target: "Remember me".to_string(),
+                    desired: ToggleDesiredState::Check,
+                    expected_app_id: Some("notepad".to_string()),
+                }],
+                supersedes_active: false,
+            }
+        );
+        assert_eq!(
+            DeterministicParser::parse("Uncheck Auto-save", false, &ctx, &reg, "chrome"),
+            ParsedIntent::Actions {
+                actions: vec![ActionKind::ToggleControl {
+                    target: "Auto-save".to_string(),
+                    desired: ToggleDesiredState::Uncheck,
+                    expected_app_id: Some("notepad".to_string()),
+                }],
+                supersedes_active: false,
+            }
+        );
+        assert_eq!(
+            DeterministicParser::parse(
+                "Toggle the Dark Mode checkbox",
+                false,
+                &ctx,
+                &reg,
+                "chrome"
+            ),
+            ParsedIntent::Actions {
+                actions: vec![ActionKind::ToggleControl {
+                    target: "Dark Mode checkbox".to_string(),
+                    desired: ToggleDesiredState::Toggle,
+                    expected_app_id: Some("notepad".to_string()),
+                }],
+                supersedes_active: false,
+            }
+        );
+        assert!(
+            matches!(
+                DeterministicParser::parse("check models", false, &ctx, &reg, "chrome"),
+                ParsedIntent::Unresolved { .. }
+            ),
+            "'check models' must not be stolen as ToggleControl"
+        );
+
+        assert_eq!(
+            DeterministicParser::parse("Expand Advanced settings", false, &ctx, &reg, "chrome"),
+            ParsedIntent::Actions {
+                actions: vec![ActionKind::ExpandCollapseControl {
+                    target: "Advanced settings".to_string(),
+                    desired: ExpandDesiredState::Expand,
+                    expected_app_id: Some("notepad".to_string()),
+                }],
+                supersedes_active: false,
+            }
+        );
+        assert_eq!(
+            DeterministicParser::parse("Collapse the sidebar", false, &ctx, &reg, "chrome"),
+            ParsedIntent::Actions {
+                actions: vec![ActionKind::ExpandCollapseControl {
+                    target: "sidebar".to_string(),
+                    desired: ExpandDesiredState::Collapse,
+                    expected_app_id: Some("notepad".to_string()),
+                }],
+                supersedes_active: false,
+            }
+        );
+
+        // Address bar focus in Chrome chain keeps FocusControl routing cleanly.
+        let empty_ctx = TaskContext::default();
+        assert_eq!(
+            DeterministicParser::parse(
+                "Open Chrome then focus the address bar then type rust lang then press enter",
+                false,
+                &empty_ctx,
+                &reg,
+                "chrome"
+            ),
+            ParsedIntent::Actions {
+                actions: vec![
+                    ActionKind::OpenApplication {
+                        app_id: "chrome".to_string(),
+                        args: vec![],
+                    },
+                    ActionKind::WaitForWindow {
+                        app_id: "chrome".to_string(),
+                        timeout_ms: 0,
+                    },
+                    ActionKind::FocusApplication {
+                        app_id: "chrome".to_string(),
+                    },
+                    ActionKind::FocusControl {
+                        label_hint: "address bar".to_string(),
+                        expected_app_id: Some("chrome".to_string()),
+                    },
+                    ActionKind::TypeText {
+                        text: "rust lang".to_string(),
+                        expected_app_id: Some("chrome".to_string()),
+                    },
+                    ActionKind::PressKey {
+                        chord: KeyChord::parse("Enter").unwrap(),
+                        expected_app_id: Some("chrome".to_string()),
+                    },
+                ],
+                supersedes_active: false,
+            }
+        );
+    }
+
+    #[test]
+    fn dictation_mode_isolates_click_toggle_select_and_dialog_labels() {
+        let reg = test_registry();
+        let ctx = TaskContext::default();
+        let cfg = DictationConfig::default();
+
+        for literal in [
+            "click save",
+            "don't save",
+            "check option",
+            "click cancel",
+            "select dark",
+            "expand settings",
+        ] {
+            assert_eq!(
+                DeterministicParser::parse_with_dictation(
+                    literal, true, &cfg, &ctx, &reg, "chrome"
+                ),
+                ParsedIntent::DictationText(literal.to_string()),
+                "DictationMode must keep '{literal}' literal"
+            );
+        }
     }
 }

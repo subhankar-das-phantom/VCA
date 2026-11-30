@@ -20,6 +20,17 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Debug, Clone)]
+pub struct PendingConfirmation {
+    pub origin_workflow_id: WorkflowId,
+    pub origin_generation: u64,
+    pub origin_token: TaskToken,
+    pub expected_app_id: Option<String>,
+    pub pinned_target: Option<PinnedWindowTarget>,
+    pub pending_actions: Vec<ActionKind>,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone)]
 struct PendingTargetClarification {
     origin_workflow_id: WorkflowId,
     origin_token: TaskToken,
@@ -46,6 +57,8 @@ pub struct VcaSession<P: PlatformAutomation> {
     pub engine: ExecutionEngine<P>,
     pub workflows: WorkflowCoordinator,
     pending_target_clarification: Option<PendingTargetClarification>,
+    pending_confirmation: Option<PendingConfirmation>,
+    last_authorized_workflow: Option<(WorkflowId, u64, String)>,
     next_task_id: AtomicU64,
 }
 
@@ -61,6 +74,8 @@ impl<P: PlatformAutomation> VcaSession<P> {
             engine,
             workflows: WorkflowCoordinator::new(),
             pending_target_clarification: None,
+            pending_confirmation: None,
+            last_authorized_workflow: None,
             next_task_id: AtomicU64::new(1),
         }
     }
@@ -86,6 +101,8 @@ impl<P: PlatformAutomation> VcaSession<P> {
             engine,
             workflows: WorkflowCoordinator::new(),
             pending_target_clarification: None,
+            pending_confirmation: None,
+            last_authorized_workflow: None,
             next_task_id: AtomicU64::new(1),
         }
     }
@@ -100,6 +117,98 @@ impl<P: PlatformAutomation> VcaSession<P> {
         self.pending_target_clarification
             .as_ref()
             .map(|p| p.origin_token.clone())
+    }
+
+    /// Returns true if a confirmation-gated action is currently awaiting explicit user approval.
+    pub fn has_pending_confirmation(&self) -> bool {
+        self.pending_confirmation.is_some()
+    }
+
+    /// Returns the confirmation prompt/summary bound to the pending confirmation, if any.
+    pub fn pending_confirmation_summary(&self) -> Option<&str> {
+        self.pending_confirmation
+            .as_ref()
+            .map(|p| p.summary.as_str())
+    }
+
+    /// Returns the original `TaskToken` bound to the pending confirmation, if any.
+    pub fn pending_confirmation_token(&self) -> Option<TaskToken> {
+        self.pending_confirmation
+            .as_ref()
+            .map(|p| p.origin_token.clone())
+    }
+
+    /// Returns `(origin_workflow_id, origin_generation)` bound to the pending confirmation, if any.
+    pub fn pending_confirmation_generation(&self) -> Option<(WorkflowId, u64)> {
+        self.pending_confirmation
+            .as_ref()
+            .map(|p| (p.origin_workflow_id, p.origin_generation))
+    }
+
+    /// Returns the most recently authorized `(workflow_id, generation, summary)` confirmation binding.
+    pub fn last_authorized_workflow(&self) -> Option<(WorkflowId, u64, &str)> {
+        self.last_authorized_workflow
+            .as_ref()
+            .map(|(id, generation, summary)| (*id, *generation, summary.as_str()))
+    }
+
+    /// Explicitly authorizes (or rejects) a pending confirmation bound to `caller_token`.
+    /// Rejects stale, superseded, or wrong-generation tokens immediately without executing.
+    pub async fn authorize_confirmation_with_token(
+        &mut self,
+        utterance: &str,
+        caller_token: &TaskToken,
+    ) -> Result<TaskReport, String> {
+        if caller_token.is_stale() {
+            if let Some(pending) = self.pending_confirmation.take() {
+                self.workflows.mark_superseded(pending.origin_workflow_id);
+            }
+            self.last_authorized_workflow = None;
+            self.state_machine.cancel();
+            return Err(
+                "cannot authorize confirmation with a stale or cancelled task token".to_string(),
+            );
+        }
+
+        let Some(pending) = self.pending_confirmation.take() else {
+            return Err("no pending confirmation available to authorize".to_string());
+        };
+
+        if pending.origin_token.is_stale()
+            || self
+                .workflows
+                .is_superseded(pending.origin_workflow_id, pending.origin_generation)
+        {
+            self.workflows.mark_superseded(pending.origin_workflow_id);
+            self.last_authorized_workflow = None;
+            self.state_machine.cancel();
+            return Err("pending confirmation workflow is stale or superseded".to_string());
+        }
+
+        if caller_token.generation != pending.origin_generation
+            || self.cancellation.current_generation() != pending.origin_generation
+        {
+            self.pending_confirmation = Some(pending);
+            return Err(
+                "caller token generation does not match pending confirmation workflow generation"
+                    .to_string(),
+            );
+        }
+
+        let task_id = TaskId(self.next_task_id.fetch_add(1, Ordering::Relaxed));
+        let norm = normalize_confirmation_reply(utterance);
+        if is_confirmation_reject_phrase(&norm) {
+            return Ok(self.reject_pending_confirmation(task_id, pending));
+        }
+        if !is_confirmation_accept_phrase(&norm) {
+            self.pending_confirmation = Some(pending);
+            return Err(format!(
+                "expected explicit confirmation phrase ('yes', 'confirm', 'proceed') or 'cancel', got '{utterance}'"
+            ));
+        }
+
+        self.authorize_confirmation_internal(task_id, pending, Some(caller_token))
+            .await
     }
 
     /// Attempts to resume a pending target clarification explicitly bound to `caller_token`.
@@ -135,15 +244,24 @@ impl<P: PlatformAutomation> VcaSession<P> {
     /// Processes a resolved text utterance (from Phase 1 CLI/tests or Phase 2 STT).
     pub async fn handle_utterance(&mut self, utterance: &str) -> Result<TaskReport, String> {
         let is_dictating = self.state_machine.is_dictating();
-        let pending_clarification = if !is_dictating
+        let waiting_for_user = !is_dictating
             && matches!(
                 self.state_machine.state(),
                 ConversationState::WaitingForUser
-            ) {
+            );
+        let pending_clarification = if waiting_for_user {
             self.pending_target_clarification.take()
         } else {
             if !is_dictating {
                 self.pending_target_clarification = None;
+            }
+            None
+        };
+        let pending_confirmation = if waiting_for_user {
+            self.pending_confirmation.take()
+        } else {
+            if !is_dictating {
+                self.pending_confirmation = None;
             }
             None
         };
@@ -164,6 +282,26 @@ impl<P: PlatformAutomation> VcaSession<P> {
         );
 
         let task_id = TaskId(self.next_task_id.fetch_add(1, Ordering::Relaxed));
+
+        if let Some(pending) = pending_confirmation {
+            let conf_norm = normalize_confirmation_reply(utterance);
+            if is_confirmation_reject_phrase(&conf_norm) {
+                return Ok(self.reject_pending_confirmation(task_id, pending));
+            }
+            if is_confirmation_accept_phrase(&conf_norm) {
+                return self
+                    .authorize_confirmation_internal(task_id, pending, None)
+                    .await;
+            }
+
+            // Any new unrelated/superseding command invalidates the pending confirmation token.
+            self.workflows.mark_superseded(pending.origin_workflow_id);
+            let _ = self
+                .cancellation
+                .begin_task(Some("superseded pending confirmation"));
+            self.context.clear_active_workflow();
+            self.last_authorized_workflow = None;
+        }
 
         if let Some(pending) = pending_clarification {
             if let ParsedIntent::Actions { ref actions, .. } = parsed
@@ -336,30 +474,39 @@ impl<P: PlatformAutomation> VcaSession<P> {
         let report = wf_report.task_report;
         if report.cancelled {
             self.pending_target_clarification = None;
+            self.pending_confirmation = None;
             self.state_machine.cancel();
         } else if let Some(ref prompt) = report.confirmation_prompt {
             self.pending_target_clarification = None;
+            if let Some(tok) = token {
+                self.capture_pending_confirmation(tok, prompt);
+            }
             self.state_machine
                 .transition(ConversationState::WaitingForUser);
-            let _ = prompt;
         } else if let Some(ref blocked) = report.blocked_reason {
             self.pending_target_clarification = None;
+            self.pending_confirmation = None;
             self.state_machine.fail(blocked.clone());
         } else if exits_dictation && report.outcomes.iter().all(|o| o.is_completed()) {
             self.pending_target_clarification = None;
+            self.pending_confirmation = None;
             self.state_machine.exit_dictation();
         } else if wants_dictation && report.outcomes.iter().all(|o| o.is_completed()) {
             self.pending_target_clarification = None;
+            self.pending_confirmation = None;
             self.state_machine.enter_dictation();
         } else if report.outcomes.iter().all(|o| o.is_completed()) {
             self.pending_target_clarification = None;
+            self.pending_confirmation = None;
             self.state_machine.transition(ConversationState::Idle);
         } else if let Some(last) = report.outcomes.last() {
+            self.pending_confirmation = None;
+            let is_unified_control_ambiguity = last.message.contains("multiple plausible controls");
             let is_uia_ambiguity = last
                 .message
                 .contains("multiple plausible editable controls");
             let is_browser_ambiguity = last.message.contains("multiple plausible browser controls");
-            if is_uia_ambiguity || is_browser_ambiguity {
+            if is_unified_control_ambiguity || is_uia_ambiguity || is_browser_ambiguity {
                 if let Some(tok) = token {
                     self.capture_pending_target_clarification(tok, is_browser_ambiguity);
                 }
@@ -381,6 +528,7 @@ impl<P: PlatformAutomation> VcaSession<P> {
         supersedes_active: bool,
         initial_pinned: Option<PinnedWindowTarget>,
     ) -> TaskReport {
+        self.last_authorized_workflow = None;
         let (plan, token) = self.workflows.begin_workflow(
             utterance,
             actions.clone(),
@@ -461,24 +609,32 @@ impl<P: PlatformAutomation> VcaSession<P> {
         }
 
         let mut resumed_actions = Vec::with_capacity(pending.remaining_actions.len() + 1);
-        if pending.is_browser_clarification {
-            let mut rem = pending.remaining_actions;
-            if let Some(ActionKind::ClickElement { target }) = rem.first_mut() {
+        let mut rem = pending.remaining_actions;
+        match rem.first_mut() {
+            Some(ActionKind::ClickElement { target })
+            | Some(ActionKind::ToggleControl { target, .. })
+            | Some(ActionKind::ExpandCollapseControl { target, .. }) => {
                 *target = hint;
                 resumed_actions.extend(rem);
-            } else {
+            }
+            Some(ActionKind::SelectOption { control, .. }) => {
+                *control = Some(hint);
+                resumed_actions.extend(rem);
+            }
+            _ if pending.is_browser_clarification => {
                 resumed_actions.push(ActionKind::BrowserFocusElement {
                     hint,
                     browser_id: pending.expected_app_id,
                 });
                 resumed_actions.extend(rem);
             }
-        } else {
-            resumed_actions.push(ActionKind::FocusControl {
-                label_hint: hint,
-                expected_app_id: pending.expected_app_id,
-            });
-            resumed_actions.extend(pending.remaining_actions);
+            _ => {
+                resumed_actions.push(ActionKind::FocusControl {
+                    label_hint: hint,
+                    expected_app_id: pending.expected_app_id,
+                });
+                resumed_actions.extend(rem);
+            }
         }
 
         Ok(self
@@ -492,13 +648,146 @@ impl<P: PlatformAutomation> VcaSession<P> {
             .await)
     }
 
+    fn reject_pending_confirmation(
+        &mut self,
+        task_id: TaskId,
+        pending: PendingConfirmation,
+    ) -> TaskReport {
+        self.workflows.mark_superseded(pending.origin_workflow_id);
+        let new_gen = self
+            .workflows
+            .cancel_active(&self.cancellation, "user rejected pending confirmation");
+        self.context.clear_active_workflow();
+        self.last_authorized_workflow = None;
+        self.state_machine.cancel();
+        TaskReport {
+            task_id,
+            generation: new_gen,
+            outcomes: Vec::new(),
+            cancelled: true,
+            blocked_reason: None,
+            confirmation_prompt: None,
+        }
+    }
+
+    async fn authorize_confirmation_internal(
+        &mut self,
+        task_id: TaskId,
+        pending: PendingConfirmation,
+        caller_token: Option<&TaskToken>,
+    ) -> Result<TaskReport, String> {
+        if pending.origin_token.is_stale()
+            || caller_token
+                .is_some_and(|t| t.is_stale() || t.generation != pending.origin_generation)
+            || self
+                .workflows
+                .is_superseded(pending.origin_workflow_id, pending.origin_generation)
+            || self.cancellation.current_generation() != pending.origin_generation
+        {
+            self.workflows.mark_superseded(pending.origin_workflow_id);
+            self.last_authorized_workflow = None;
+            self.state_machine.cancel();
+            return Err(
+                "pending confirmation workflow is stale, superseded, or mismatched generation"
+                    .to_string(),
+            );
+        }
+
+        match self.validate_window_before_confirmation(&pending).await {
+            ClarificationWindowStatus::Ready => {}
+            ClarificationWindowStatus::Closed(reason) => {
+                self.workflows.mark_superseded(pending.origin_workflow_id);
+                let _ = self
+                    .cancellation
+                    .cancel_active("confirmation target window closed");
+                self.last_authorized_workflow = None;
+                self.state_machine.fail(reason.clone());
+                return Err(reason);
+            }
+            ClarificationWindowStatus::ForegroundSwitched(reason) => {
+                self.pending_confirmation = Some(pending);
+                self.state_machine
+                    .transition(ConversationState::WaitingForUser);
+                return Err(reason);
+            }
+        }
+
+        self.last_authorized_workflow = Some((
+            pending.origin_workflow_id,
+            pending.origin_generation,
+            pending.summary,
+        ));
+        self.state_machine.transition(ConversationState::Idle);
+        Ok(TaskReport {
+            task_id,
+            generation: pending.origin_generation,
+            outcomes: Vec::new(),
+            cancelled: false,
+            blocked_reason: None,
+            confirmation_prompt: None,
+        })
+    }
+
     async fn validate_clarification_window(
         &self,
         pending: &PendingTargetClarification,
     ) -> ClarificationWindowStatus {
+        self.validate_window_identity(
+            pending.pinned_target.as_ref(),
+            pending.expected_app_id.as_deref(),
+            pending.is_browser_clarification,
+            false,
+            "clarification",
+        )
+        .await
+    }
+
+    async fn validate_window_before_confirmation(
+        &self,
+        pending: &PendingConfirmation,
+    ) -> ClarificationWindowStatus {
+        let is_browser = pending.pending_actions.iter().any(|a| {
+            matches!(
+                a,
+                ActionKind::BrowserNewTab { .. }
+                    | ActionKind::BrowserSwitchTab { .. }
+                    | ActionKind::BrowserCloseTab { .. }
+                    | ActionKind::BrowserNavigateBack { .. }
+                    | ActionKind::BrowserNavigateForward { .. }
+                    | ActionKind::BrowserReload { .. }
+                    | ActionKind::BrowserFocusElement { .. }
+                    | ActionKind::NavigateBrowser { .. }
+                    | ActionKind::SearchWeb { .. }
+            )
+        });
+        let allow_windowless = !pending.pending_actions.is_empty()
+            && pending.pending_actions.iter().all(|a| {
+                matches!(
+                    a,
+                    ActionKind::DeletePath { .. } | ActionKind::RunShellCommand { .. }
+                )
+            });
+        self.validate_window_identity(
+            pending.pinned_target.as_ref(),
+            pending.expected_app_id.as_deref(),
+            is_browser,
+            allow_windowless,
+            "confirmation",
+        )
+        .await
+    }
+
+    async fn validate_window_identity(
+        &self,
+        pinned_target: Option<&PinnedWindowTarget>,
+        expected_app_id: Option<&str>,
+        is_browser: bool,
+        allow_windowless: bool,
+        context_label: &str,
+    ) -> ClarificationWindowStatus {
         let platform = self.engine.platform();
-        if let Some(ref pinned) = pending.pinned_target {
-            if let Some(ref app_id) = pending.expected_app_id
+        if let Some(pinned) = pinned_target {
+            if let Some(app_id) = expected_app_id
                 && let Some(app) = self.registry.resolve_app(app_id)
                 && !app
                     .to_window_query(Some(pinned.window.pid))
@@ -528,7 +817,7 @@ impl<P: PlatformAutomation> VcaSession<P> {
             });
             if !still_open {
                 return ClarificationWindowStatus::Closed(format!(
-                    "target window '{}' (hwnd {}, pid {}) was closed before clarification",
+                    "target window '{}' (hwnd {}, pid {}) was closed before {context_label}",
                     pinned.window.title, pinned.window.hwnd, pinned.window.pid
                 ));
             }
@@ -552,25 +841,22 @@ impl<P: PlatformAutomation> VcaSession<P> {
                     pinned.window.title, pinned.window.pid
                 )),
                 Err(e) => ClarificationWindowStatus::Closed(format!(
-                    "failed to inspect foreground window before clarification: {e}"
+                    "failed to inspect foreground window before {context_label}: {e}"
                 )),
             }
-        } else if pending.is_browser_clarification {
+        } else if is_browser {
             let Some(bc) = self.engine.browser() else {
                 return ClarificationWindowStatus::Closed(
                     "browser CDP controller is not configured".to_string(),
                 );
             };
-            if !bc
-                .is_active_session_for(pending.expected_app_id.as_deref())
-                .await
-            {
-                return ClarificationWindowStatus::Closed(
-                    "browser CDP session closed before clarification".to_string(),
-                );
+            if !bc.is_active_session_for(expected_app_id).await {
+                return ClarificationWindowStatus::Closed(format!(
+                    "browser CDP session closed before {context_label}"
+                ));
             }
             if let Ok(Some(fg)) = platform.foreground_window()
-                && let Some(ref app_id) = pending.expected_app_id
+                && let Some(app_id) = expected_app_id
                 && let Some(query) = self
                     .registry
                     .resolve_app(app_id)
@@ -583,7 +869,7 @@ impl<P: PlatformAutomation> VcaSession<P> {
                 ));
             }
             ClarificationWindowStatus::Ready
-        } else if let Some(ref app_id) = pending.expected_app_id {
+        } else if let Some(app_id) = expected_app_id {
             let expected = self
                 .registry
                 .resolve_app(app_id)
@@ -592,11 +878,131 @@ impl<P: PlatformAutomation> VcaSession<P> {
                 Ok(_) => ClarificationWindowStatus::Ready,
                 Err(e) => ClarificationWindowStatus::ForegroundSwitched(e.to_string()),
             }
+        } else if allow_windowless {
+            match platform.foreground_window() {
+                Ok(None) => ClarificationWindowStatus::Ready,
+                Ok(Some(fg)) => ClarificationWindowStatus::ForegroundSwitched(format!(
+                    "foreground window '{}' ({}, pid {}) appeared while {context_label} was pending; say 'cancel' or refocus and confirm",
+                    fg.title, fg.process_name, fg.pid
+                )),
+                Err(e) => ClarificationWindowStatus::Closed(format!(
+                    "failed to inspect foreground window before {context_label}: {e}"
+                )),
+            }
         } else {
-            ClarificationWindowStatus::ForegroundSwitched(
-                "missing verified target window identity for clarification".to_string(),
-            )
+            ClarificationWindowStatus::ForegroundSwitched(format!(
+                "missing verified target window identity for {context_label}"
+            ))
         }
+    }
+
+    fn infer_expected_app_id(
+        &self,
+        actions: &[ActionKind],
+        is_browser_fallback: bool,
+    ) -> Option<String> {
+        actions
+            .iter()
+            .find_map(|a| match a {
+                ActionKind::TypeText {
+                    expected_app_id, ..
+                }
+                | ActionKind::SubmitPrompt { expected_app_id }
+                | ActionKind::FocusControl {
+                    expected_app_id, ..
+                }
+                | ActionKind::ToggleControl {
+                    expected_app_id, ..
+                }
+                | ActionKind::SelectOption {
+                    expected_app_id, ..
+                }
+                | ActionKind::ExpandCollapseControl {
+                    expected_app_id, ..
+                }
+                | ActionKind::PressKey {
+                    expected_app_id, ..
+                } => expected_app_id.clone(),
+                ActionKind::OpenApplication { app_id, .. }
+                | ActionKind::FocusApplication { app_id }
+                | ActionKind::CloseApplication { app_id } => Some(app_id.clone()),
+                ActionKind::BrowserFocusElement { browser_id, .. } => browser_id.clone(),
+                ActionKind::NavigateBrowser { browser_id, .. }
+                | ActionKind::SearchWeb { browser_id, .. }
+                | ActionKind::BrowserNewTab { browser_id, .. }
+                | ActionKind::BrowserSwitchTab { browser_id, .. }
+                | ActionKind::BrowserCloseTab { browser_id, .. }
+                | ActionKind::BrowserNavigateBack { browser_id }
+                | ActionKind::BrowserNavigateForward { browser_id }
+                | ActionKind::BrowserReload { browser_id } => Some(browser_id.clone()),
+                ActionKind::EnterDictation { target_app_id } => target_app_id.clone(),
+                _ => None,
+            })
+            .or_else(|| {
+                if is_browser_fallback {
+                    self.context.active_browser.clone()
+                } else {
+                    None
+                }
+            })
+            .or_else(|| self.context.active_app.clone())
+    }
+
+    fn capture_pinned_target_for_actions(
+        &self,
+        expected_app_id: Option<&str>,
+    ) -> Option<PinnedWindowTarget> {
+        self.workflows
+            .last_failed_pinned_target()
+            .cloned()
+            .filter(|pin| pin.matches_expected_app(expected_app_id))
+            .map(|pin| pin.with_strict_hwnd(true))
+            .or_else(|| {
+                let fg = self.engine.platform().foreground_window().ok().flatten()?;
+                if let Some(app_id) = expected_app_id {
+                    let query = self.registry.resolve_app(app_id)?.to_window_query(None);
+                    if !query.matches(&fg) {
+                        return None;
+                    }
+                }
+                Some(
+                    PinnedWindowTarget::new(expected_app_id.map(str::to_string), fg)
+                        .with_strict_hwnd(true),
+                )
+            })
+    }
+
+    fn capture_pending_confirmation(&mut self, origin_token: TaskToken, summary: &str) {
+        let Some(failed_plan) = self.workflows.last_failed_plan().cloned() else {
+            return;
+        };
+        let Some(failed_idx) = failed_plan
+            .steps
+            .iter()
+            .position(|s| s.state == WorkflowStepState::Failed)
+        else {
+            return;
+        };
+        let pending_actions: Vec<ActionKind> = failed_plan.steps[failed_idx..]
+            .iter()
+            .map(|s| s.action.clone())
+            .collect();
+        if pending_actions.is_empty() {
+            return;
+        }
+        let expected_app_id = self.infer_expected_app_id(&pending_actions, false);
+        let pinned_target = self.capture_pinned_target_for_actions(expected_app_id.as_deref());
+        let origin_generation = origin_token.generation;
+
+        self.pending_confirmation = Some(PendingConfirmation {
+            origin_workflow_id: failed_plan.id,
+            origin_generation,
+            origin_token,
+            expected_app_id,
+            pinned_target,
+            pending_actions,
+            summary: summary.to_string(),
+        });
     }
 
     fn capture_pending_target_clarification(
@@ -627,52 +1033,8 @@ impl<P: PlatformAutomation> VcaSession<P> {
         if remaining.is_empty() && !is_browser_clarification {
             return;
         }
-        let expected_app_id = remaining
-            .iter()
-            .find_map(|a| match a {
-                ActionKind::TypeText {
-                    expected_app_id, ..
-                }
-                | ActionKind::SubmitPrompt { expected_app_id }
-                | ActionKind::FocusControl {
-                    expected_app_id, ..
-                }
-                | ActionKind::PressKey {
-                    expected_app_id, ..
-                } => expected_app_id.clone(),
-                ActionKind::BrowserFocusElement { browser_id, .. } => browser_id.clone(),
-                ActionKind::NavigateBrowser { browser_id, .. }
-                | ActionKind::SearchWeb { browser_id, .. }
-                | ActionKind::BrowserNewTab { browser_id, .. }
-                | ActionKind::BrowserSwitchTab { browser_id, .. } => Some(browser_id.clone()),
-                ActionKind::EnterDictation { target_app_id } => target_app_id.clone(),
-                _ => None,
-            })
-            .or_else(|| {
-                if is_browser_clarification {
-                    self.context.active_browser.clone()
-                } else {
-                    None
-                }
-            })
-            .or_else(|| self.context.active_app.clone());
-
-        let pinned_target = self
-            .workflows
-            .last_failed_pinned_target()
-            .cloned()
-            .filter(|pin| pin.matches_expected_app(expected_app_id.as_deref()))
-            .map(|pin| pin.with_strict_hwnd(true))
-            .or_else(|| {
-                let fg = self.engine.platform().foreground_window().ok().flatten()?;
-                if let Some(ref app_id) = expected_app_id {
-                    let query = self.registry.resolve_app(app_id)?.to_window_query(None);
-                    if !query.matches(&fg) {
-                        return None;
-                    }
-                }
-                Some(PinnedWindowTarget::new(expected_app_id.clone(), fg).with_strict_hwnd(true))
-            });
+        let expected_app_id = self.infer_expected_app_id(&remaining, is_browser_clarification);
+        let pinned_target = self.capture_pinned_target_for_actions(expected_app_id.as_deref());
 
         self.pending_target_clarification = Some(PendingTargetClarification {
             origin_workflow_id: failed_plan.id,
@@ -764,6 +1126,37 @@ impl<P: PlatformAutomation> VcaSession<P> {
                     self.context.active_browser = Some(browser_id.clone());
                     self.context.active_app = Some(browser_id.clone());
                     entry.browser_id = Some(browser_id.clone());
+                }
+                ActionKind::ToggleControl {
+                    expected_app_id: Some(app_id),
+                    ..
+                }
+                | ActionKind::SelectOption {
+                    expected_app_id: Some(app_id),
+                    ..
+                }
+                | ActionKind::ExpandCollapseControl {
+                    expected_app_id: Some(app_id),
+                    ..
+                } => {
+                    self.context.active_app = Some(app_id.clone());
+                    if self
+                        .context
+                        .active_input_target
+                        .as_ref()
+                        .is_none_or(|t| t.app_id != *app_id)
+                    {
+                        self.context.active_input_target = Some(InputTargetHint {
+                            app_id: app_id.clone(),
+                            window_title_hint: None,
+                            hwnd_raw: None,
+                        });
+                    }
+                    entry.app_id = Some(app_id.clone());
+                    if matches!(app_id.as_str(), "chrome" | "edge" | "firefox") {
+                        self.context.active_browser = Some(app_id.clone());
+                        entry.browser_id = Some(app_id.clone());
+                    }
                 }
                 _ => {}
             }
@@ -895,4 +1288,579 @@ fn clean_target_clarification_hint(utterance: &str) -> String {
         }
     }
     words.join(" ")
+}
+
+fn normalize_confirmation_reply(utterance: &str) -> String {
+    utterance
+        .trim()
+        .to_ascii_lowercase()
+        .replace(',', " ")
+        .trim_end_matches(['.', '!', '?'])
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn is_confirmation_reject_phrase(norm: &str) -> bool {
+    matches!(
+        norm,
+        "cancel"
+            | "cancel task"
+            | "cancel workflow"
+            | "no"
+            | "deny"
+            | "don't"
+            | "dont"
+            | "stop"
+            | "abort"
+            | "nevermind"
+            | "never mind"
+    )
+}
+
+fn is_confirmation_accept_phrase(norm: &str) -> bool {
+    matches!(
+        norm,
+        "yes" | "confirm" | "proceed" | "yes confirm" | "go ahead" | "do it"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::automation::application::ApplicationRegistry;
+    use crate::automation::platform::{
+        AutomationError, EditableControlInfo, LaunchResult, PlatformCapabilities,
+        UiAutomationBackend, UiaSearchOptions, WindowInfo, WindowQuery,
+    };
+    use crate::config::{ApplicationsConfig, VcaConfig, built_in_app_defaults};
+    use crate::execution::action::{ExecutionLifecycle, KeyChord, VerificationStatus};
+    use crate::execution::result::ActionOutcome;
+    use crate::execution::workflow::WorkflowPlan;
+    use std::collections::BTreeMap;
+    use std::path::Path;
+    use std::sync::Mutex;
+
+    struct TestMockUia {
+        controls: Mutex<Vec<EditableControlInfo>>,
+    }
+
+    impl TestMockUia {
+        fn with_controls(controls: Vec<EditableControlInfo>) -> Self {
+            Self {
+                controls: Mutex::new(controls),
+            }
+        }
+    }
+
+    impl UiAutomationBackend for TestMockUia {
+        fn discover_editable_controls(
+            &self,
+            _hwnd: isize,
+            _options: &UiaSearchOptions,
+            _token: Option<&TaskToken>,
+        ) -> Result<Vec<EditableControlInfo>, AutomationError> {
+            Ok(self.controls.lock().unwrap().clone())
+        }
+
+        fn focused_control(
+            &self,
+            _hwnd: isize,
+            _options: &UiaSearchOptions,
+            _token: Option<&TaskToken>,
+        ) -> Result<Option<EditableControlInfo>, AutomationError> {
+            Ok(self
+                .controls
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|c| c.has_keyboard_focus)
+                .cloned())
+        }
+
+        fn focus_control(
+            &self,
+            control: &EditableControlInfo,
+            _options: &UiaSearchOptions,
+            _token: Option<&TaskToken>,
+        ) -> Result<EditableControlInfo, AutomationError> {
+            let mut guard = self.controls.lock().unwrap();
+            for item in guard.iter_mut() {
+                item.has_keyboard_focus = item.runtime_id == control.runtime_id;
+            }
+            let mut updated = control.clone();
+            updated.has_keyboard_focus = true;
+            Ok(updated)
+        }
+    }
+
+    struct TestMockPlatform {
+        windows: Mutex<Vec<WindowInfo>>,
+        foreground_hwnd: Mutex<Option<isize>>,
+        typed: Mutex<Vec<String>>,
+        closed_hwnds: Mutex<Vec<isize>>,
+        uia: Option<TestMockUia>,
+    }
+
+    impl TestMockPlatform {
+        fn new(
+            windows: Vec<WindowInfo>,
+            fg_hwnd: Option<isize>,
+            uia: Option<TestMockUia>,
+        ) -> Arc<Self> {
+            Arc::new(Self {
+                windows: Mutex::new(windows),
+                foreground_hwnd: Mutex::new(fg_hwnd),
+                typed: Mutex::new(Vec::new()),
+                closed_hwnds: Mutex::new(Vec::new()),
+                uia,
+            })
+        }
+
+        fn set_foreground(&self, hwnd: Option<isize>) {
+            *self.foreground_hwnd.lock().unwrap() = hwnd;
+        }
+
+        fn close_mock_window(&self, hwnd: isize) {
+            self.windows.lock().unwrap().retain(|w| w.hwnd != hwnd);
+            let mut fg = self.foreground_hwnd.lock().unwrap();
+            if *fg == Some(hwnd) {
+                *fg = None;
+            }
+        }
+    }
+
+    impl PlatformAutomation for TestMockPlatform {
+        fn capabilities(&self) -> PlatformCapabilities {
+            PlatformCapabilities {
+                platform_name: "windows-test-mock",
+                can_launch_apps: true,
+                can_enumerate_windows: true,
+                can_focus_windows: true,
+                can_inject_input: true,
+                can_read_accessibility_tree: self.uia.is_some(),
+                can_capture_global_ptt: false,
+                notes: "test mock",
+            }
+        }
+
+        fn uia_backend(&self) -> Option<&dyn UiAutomationBackend> {
+            self.uia.as_ref().map(|u| u as &dyn UiAutomationBackend)
+        }
+
+        fn launch_application(
+            &self,
+            executable: &Path,
+            _args: &[String],
+        ) -> Result<LaunchResult, AutomationError> {
+            Ok(LaunchResult {
+                pid: Some(4200),
+                launched_target: executable.to_path_buf(),
+            })
+        }
+
+        fn open_folder(&self, _path: &Path) -> Result<(), AutomationError> {
+            Ok(())
+        }
+
+        fn open_file(&self, _path: &Path) -> Result<(), AutomationError> {
+            Ok(())
+        }
+
+        fn enumerate_windows(&self) -> Result<Vec<WindowInfo>, AutomationError> {
+            Ok(self.windows.lock().unwrap().clone())
+        }
+
+        fn foreground_window(&self) -> Result<Option<WindowInfo>, AutomationError> {
+            let fg_hwnd = *self.foreground_hwnd.lock().unwrap();
+            Ok(fg_hwnd.and_then(|h| {
+                self.windows
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|w| w.hwnd == h)
+                    .cloned()
+            }))
+        }
+
+        fn focus_window(&self, hwnd: isize) -> Result<WindowInfo, AutomationError> {
+            let win = self
+                .windows
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|w| w.hwnd == hwnd)
+                .cloned()
+                .ok_or_else(|| AutomationError::WindowNotFound(format!("hwnd {hwnd}")))?;
+            *self.foreground_hwnd.lock().unwrap() = Some(hwnd);
+            Ok(win)
+        }
+
+        fn close_window(&self, hwnd: isize) -> Result<(), AutomationError> {
+            self.closed_hwnds.lock().unwrap().push(hwnd);
+            self.close_mock_window(hwnd);
+            Ok(())
+        }
+
+        fn type_text(
+            &self,
+            text: &str,
+            _expected_target: Option<&WindowQuery>,
+        ) -> Result<(), AutomationError> {
+            self.typed.lock().unwrap().push(text.to_string());
+            Ok(())
+        }
+
+        fn press_key(
+            &self,
+            _chord: &KeyChord,
+            _expected_target: Option<&WindowQuery>,
+        ) -> Result<(), AutomationError> {
+            Ok(())
+        }
+    }
+
+    fn make_window(hwnd: isize, pid: u32, proc_name: &str, title: &str) -> WindowInfo {
+        WindowInfo {
+            hwnd,
+            pid,
+            process_name: proc_name.to_string(),
+            exe_path: None,
+            title: title.to_string(),
+            class_name: "TestWin".to_string(),
+            is_visible: true,
+            is_minimized: false,
+            is_elevated: false,
+        }
+    }
+
+    fn make_edit(name: &str, id: &str, hwnd: isize, pid: u32, rt: i32) -> EditableControlInfo {
+        EditableControlInfo {
+            name: name.to_string(),
+            automation_id: id.to_string(),
+            control_type: "Edit".to_string(),
+            class_name: "Edit".to_string(),
+            is_enabled: true,
+            is_offscreen: false,
+            is_keyboard_focusable: true,
+            has_keyboard_focus: false,
+            is_read_only: false,
+            is_password: false,
+            supports_text_or_value: true,
+            hwnd,
+            pid,
+            runtime_id: vec![42, rt],
+        }
+    }
+
+    fn test_registry() -> ApplicationRegistry {
+        let mut cfg = ApplicationsConfig {
+            applications: built_in_app_defaults(),
+            folders: BTreeMap::new(),
+        };
+        if let Some(notepad) = cfg.applications.get_mut("notepad") {
+            notepad.executable =
+                Some(std::env::current_exe().unwrap_or_else(|_| "notepad.exe".into()));
+        }
+        if let Some(chrome) = cfg.applications.get_mut("chrome") {
+            chrome.executable =
+                Some(std::env::current_exe().unwrap_or_else(|_| "chrome.exe".into()));
+        }
+        ApplicationRegistry::from_config(&cfg, &BTreeMap::new())
+    }
+
+    fn test_config() -> VcaConfig {
+        let mut cfg = VcaConfig::default();
+        cfg.safety.require_confirm_for_close = true;
+        cfg
+    }
+
+    #[tokio::test]
+    async fn confirmation_capture_and_rejection_clears_and_supersedes_without_closing() {
+        let notepad_win = make_window(101, 5001, "notepad.exe", "Untitled - Notepad");
+        let platform = TestMockPlatform::new(vec![notepad_win.clone()], Some(101), None);
+        let mut session = VcaSession::new(platform.clone(), test_config(), test_registry());
+
+        let rep = session.handle_utterance("Close Notepad").await.unwrap();
+        assert!(rep.confirmation_prompt.is_some());
+        assert_eq!(
+            session.state_machine.state(),
+            ConversationState::WaitingForUser
+        );
+        assert!(session.has_pending_confirmation());
+        assert!(session.pending_confirmation_summary().is_some());
+        let tok = session
+            .pending_confirmation_token()
+            .expect("confirmation token bound");
+        let (wf_id, origin_gen) = session
+            .pending_confirmation_generation()
+            .expect("workflow generation bound");
+        assert_eq!(tok.generation, origin_gen);
+        assert!(!tok.is_stale());
+        assert!(platform.closed_hwnds.lock().unwrap().is_empty());
+
+        for reject_phrase in ["no", "cancel", "cancel task", "deny", "don't", "stop"] {
+            let platform_i = TestMockPlatform::new(vec![notepad_win.clone()], Some(101), None);
+            let mut sess_i = VcaSession::new(platform_i.clone(), test_config(), test_registry());
+            let _ = sess_i.handle_utterance("Close Notepad").await.unwrap();
+            let tok_i = sess_i.pending_confirmation_token().unwrap();
+            let (wf_i, gen_i) = sess_i.pending_confirmation_generation().unwrap();
+
+            let rej_rep = sess_i.handle_utterance(reject_phrase).await.unwrap();
+            assert!(
+                rej_rep.cancelled,
+                "expected cancelled report for '{reject_phrase}'"
+            );
+            assert!(
+                rej_rep.generation > gen_i,
+                "generation must increment on rejection '{reject_phrase}'"
+            );
+            assert!(!sess_i.has_pending_confirmation());
+            assert!(
+                tok_i.is_stale(),
+                "origin token must be stale after '{reject_phrase}'"
+            );
+            assert!(sess_i.workflows.is_superseded(wf_i, gen_i));
+            assert_eq!(sess_i.state_machine.state(), ConversationState::Cancelled);
+            assert!(
+                platform_i.closed_hwnds.lock().unwrap().is_empty(),
+                "must never execute destructive close on '{reject_phrase}'"
+            );
+            assert!(sess_i.last_authorized_workflow().is_none());
+        }
+
+        // Verify original session wasn't authorized either.
+        assert_eq!(wf_id.0, 1);
+        assert!(session.last_authorized_workflow().is_none());
+    }
+
+    #[tokio::test]
+    async fn confirmation_invalidated_by_superseding_command() {
+        let notepad_win = make_window(101, 5001, "notepad.exe", "Untitled - Notepad");
+        let platform = TestMockPlatform::new(vec![notepad_win], Some(101), None);
+        let mut session = VcaSession::new(platform.clone(), test_config(), test_registry());
+
+        let _ = session.handle_utterance("Close Notepad").await.unwrap();
+        let old_tok = session.pending_confirmation_token().unwrap();
+        let (old_wf, old_gen) = session.pending_confirmation_generation().unwrap();
+
+        let new_rep = session.handle_utterance("Focus Notepad").await.unwrap();
+        assert!(new_rep.outcomes.iter().all(|o| o.is_completed()));
+        assert!(!session.has_pending_confirmation());
+        assert!(old_tok.is_stale());
+        assert!(session.workflows.is_superseded(old_wf, old_gen));
+        assert!(platform.closed_hwnds.lock().unwrap().is_empty());
+        assert!(session.last_authorized_workflow().is_none());
+
+        // Attempting to authorize later with the stale token must fail immediately.
+        let err = session
+            .authorize_confirmation_with_token("yes", &old_tok)
+            .await
+            .expect_err("stale token must be rejected");
+        assert!(err.contains("stale"));
+    }
+
+    #[tokio::test]
+    async fn confirmation_explicit_approval_and_token_generation_checks() {
+        let notepad_win = make_window(101, 5001, "notepad.exe", "Untitled - Notepad");
+        for accept_phrase in [
+            "yes",
+            "confirm",
+            "proceed",
+            "yes confirm",
+            "go ahead",
+            "do it",
+        ] {
+            let platform = TestMockPlatform::new(vec![notepad_win.clone()], Some(101), None);
+            let mut session = VcaSession::new(platform.clone(), test_config(), test_registry());
+
+            let _ = session.handle_utterance("Close Notepad").await.unwrap();
+            let (wf_id, generation) = session.pending_confirmation_generation().unwrap();
+
+            let auth_rep = session.handle_utterance(accept_phrase).await.unwrap();
+            assert!(!auth_rep.cancelled);
+            assert!(!session.has_pending_confirmation());
+            assert_eq!(session.state_machine.state(), ConversationState::Idle);
+            let bound = session
+                .last_authorized_workflow()
+                .expect("expected bound authorization");
+            assert_eq!(bound.0, wf_id);
+            assert_eq!(bound.1, generation);
+        }
+
+        // Wrong-generation non-stale token is rejected without clearing or authorizing.
+        let platform = TestMockPlatform::new(vec![notepad_win], Some(101), None);
+        let mut session = VcaSession::new(platform, test_config(), test_registry());
+        let _ = session.handle_utterance("Close Notepad").await.unwrap();
+        let valid_tok = session.pending_confirmation_token().unwrap();
+        let other_ctrl = CancellationController::new();
+        let _ = other_ctrl.begin_task(None);
+        let wrong_gen_tok = other_ctrl.begin_task(None);
+        assert!(!wrong_gen_tok.is_stale());
+        assert_ne!(wrong_gen_tok.generation, valid_tok.generation);
+        let wrong_err = session
+            .authorize_confirmation_with_token("yes", &wrong_gen_tok)
+            .await
+            .expect_err("wrong generation token must be rejected");
+        assert!(wrong_err.contains("generation"));
+        assert!(session.last_authorized_workflow().is_none());
+        assert!(session.has_pending_confirmation());
+
+        // Matching live token authorizes cleanly.
+        let ok_rep = session
+            .authorize_confirmation_with_token("confirm", &valid_tok)
+            .await
+            .unwrap();
+        assert!(!ok_rep.cancelled);
+        assert!(session.last_authorized_workflow().is_some());
+        assert!(!session.has_pending_confirmation());
+    }
+
+    #[tokio::test]
+    async fn confirmation_blocks_on_foreground_switch_and_window_close() {
+        let notepad_win = make_window(101, 5001, "notepad.exe", "Untitled - Notepad");
+        let chrome_win = make_window(202, 6002, "chrome.exe", "New Tab - Google Chrome");
+        let platform =
+            TestMockPlatform::new(vec![notepad_win.clone(), chrome_win], Some(101), None);
+        let mut session = VcaSession::new(platform.clone(), test_config(), test_registry());
+
+        let _ = session.handle_utterance("Close Notepad").await.unwrap();
+        assert!(session.has_pending_confirmation());
+
+        // 1. Foreground switched to Chrome -> blocked, stays WaitingForUser, not authorized.
+        platform.set_foreground(Some(202));
+        let fg_err = session
+            .handle_utterance("yes")
+            .await
+            .expect_err("foreground switch must block confirmation");
+        assert!(fg_err.contains("foreground switched"));
+        assert!(session.has_pending_confirmation());
+        assert_eq!(
+            session.state_machine.state(),
+            ConversationState::WaitingForUser
+        );
+        assert!(session.last_authorized_workflow().is_none());
+
+        // Switch back and close original window -> blocked with Closed & fails cleanly.
+        platform.set_foreground(Some(101));
+        platform.close_mock_window(101);
+        let close_err = session
+            .handle_utterance("confirm")
+            .await
+            .expect_err("closed window must block confirmation");
+        assert!(close_err.contains("closed"));
+        assert!(!session.has_pending_confirmation());
+        assert_eq!(session.state_machine.state(), ConversationState::Error);
+        assert!(session.last_authorized_workflow().is_none());
+    }
+
+    #[tokio::test]
+    async fn ambiguity_clarification_handles_editable_and_unified_multiple_plausible_controls() {
+        // 1. UIA "multiple plausible editable controls" capture & resume.
+        let chrome_win = make_window(301, 7001, "chrome.exe", "New Tab - Google Chrome");
+        let uia = TestMockUia::with_controls(vec![
+            make_edit("Address and search bar", "omnibox", 301, 7001, 1),
+            make_edit("Search the web", "ntp_search", 301, 7001, 2),
+        ]);
+        let platform = TestMockPlatform::new(vec![chrome_win.clone()], Some(301), Some(uia));
+        let mut session = VcaSession::new(platform.clone(), test_config(), test_registry());
+
+        let amb = session
+            .handle_utterance("Open Chrome then type rust lang")
+            .await
+            .unwrap();
+        assert!(
+            amb.outcomes
+                .last()
+                .unwrap()
+                .message
+                .contains("multiple plausible editable controls")
+        );
+        assert!(session.has_pending_clarification());
+        assert_eq!(
+            session.state_machine.state(),
+            ConversationState::WaitingForUser
+        );
+
+        let resumed = session.handle_utterance("address bar").await.unwrap();
+        assert!(resumed.outcomes.iter().all(|o| o.is_completed()));
+        assert!(!session.has_pending_clarification());
+        assert_eq!(platform.typed.lock().unwrap().as_slice(), &["rust lang"]);
+
+        // 2. Unified "multiple plausible controls" capture (e.g. ToggleControl / ClickElement) & resume.
+        let notepad_win = make_window(401, 8001, "notepad.exe", "Settings - Notepad");
+        let platform2 = TestMockPlatform::new(vec![notepad_win], Some(401), None);
+        let mut session2 = VcaSession::new(platform2, test_config(), test_registry());
+        let tok = session2.cancellation.begin_task(None);
+        let mut plan = WorkflowPlan::from_actions(
+            session2.workflows.allocate_id(),
+            tok.generation,
+            "Check Remember me",
+            vec![ActionKind::ToggleControl {
+                target: "Remember".to_string(),
+                desired: crate::execution::action::ToggleDesiredState::Check,
+                expected_app_id: Some("notepad".to_string()),
+            }],
+            false,
+        );
+        plan.steps[0].state = WorkflowStepState::Failed;
+        let msg = "multiple plausible controls match 'Remember': CheckBox 'Remember email', CheckBox 'Remember session'".to_string();
+        let mut failed_record = crate::execution::action::ActionRecord::new(
+            crate::execution::action::ActionId(1),
+            TaskId(1),
+            tok.generation,
+            plan.steps[0].action.clone(),
+        );
+        failed_record.transition(ExecutionLifecycle::Failed { error: msg.clone() });
+        failed_record.verification = VerificationStatus::Failed {
+            reason: msg.clone(),
+        };
+        let failed_outcome = ActionOutcome {
+            latencies: failed_record.timestamps.breakdown(),
+            record: failed_record,
+            message: msg,
+        };
+        let wf_report = WorkflowReport {
+            workflow_id: plan.id,
+            plan: plan.clone(),
+            task_report: TaskReport {
+                task_id: TaskId(1),
+                generation: tok.generation,
+                outcomes: vec![failed_outcome],
+                cancelled: false,
+                blocked_reason: None,
+                confirmation_prompt: None,
+            },
+            resumable_from_step: None,
+        };
+        // Seed last_failed_plan via a failed workflow execution on session2.
+        let seed_report = session2
+            .execute_planned_workflow_with_pinned(
+                TaskId(1),
+                "Check Remember me",
+                vec![ActionKind::ToggleControl {
+                    target: "Remember".to_string(),
+                    desired: crate::execution::action::ToggleDesiredState::Check,
+                    expected_app_id: Some("notepad".to_string()),
+                }],
+                false,
+                None,
+            )
+            .await;
+        assert!(!seed_report.outcomes.is_empty());
+
+        let finalized = session2.finalize_workflow_report(wf_report, false, false, Some(tok));
+        assert!(!finalized.cancelled);
+        assert!(session2.has_pending_clarification());
+        assert_eq!(
+            session2.state_machine.state(),
+            ConversationState::WaitingForUser
+        );
+        let pending = session2.pending_target_clarification.as_ref().unwrap();
+        assert_eq!(pending.expected_app_id.as_deref(), Some("notepad"));
+        assert!(matches!(
+            pending.remaining_actions.as_slice(),
+            [ActionKind::ToggleControl { .. }]
+        ));
+    }
 }
