@@ -255,7 +255,15 @@ impl BrowserController {
         let navigator = BrowserNavigator::new(Arc::clone(&transport), self.op_timeout);
 
         let existing_targets = targets.list_targets(Some(token), self.op_timeout).await?;
-        let (tab, cdp_session_id) = if let Some(first) = existing_targets.into_iter().next() {
+        let preferred_target = existing_targets
+            .iter()
+            .find(|t| {
+                let url_l = t.identity.url.to_ascii_lowercase();
+                url_l.starts_with("http://") || url_l.starts_with("https://")
+            })
+            .cloned()
+            .or_else(|| existing_targets.into_iter().next());
+        let (tab, cdp_session_id) = if let Some(first) = preferred_target {
             let sid = targets
                 .attach_to_target(&first.identity.target_id, Some(token), self.op_timeout)
                 .await?;
@@ -388,7 +396,15 @@ impl BrowserController {
         let navigator = BrowserNavigator::new(Arc::clone(&transport), self.op_timeout);
 
         let existing_targets = targets.list_targets(Some(token), self.op_timeout).await?;
-        let (tab, cdp_session_id) = if let Some(first) = existing_targets.into_iter().next() {
+        let preferred_target = existing_targets
+            .iter()
+            .find(|t| {
+                let url_l = t.identity.url.to_ascii_lowercase();
+                url_l.starts_with("http://") || url_l.starts_with("https://")
+            })
+            .cloned()
+            .or_else(|| existing_targets.into_iter().next());
+        let (tab, cdp_session_id) = if let Some(first) = preferred_target {
             let sid = targets
                 .attach_to_target(&first.identity.target_id, Some(token), self.op_timeout)
                 .await?;
@@ -691,6 +707,10 @@ impl BrowserController {
             },
             quarantined,
         ))
+    }
+
+    pub async fn clear_active_element_hint(&self) {
+        self.state.lock().await.active_element_hint = None;
     }
 
     pub async fn focus_element(

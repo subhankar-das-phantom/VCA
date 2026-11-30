@@ -1481,6 +1481,9 @@ fn split_implicit_launch_action_boundary<'a>(
         "open ",
         "launch ",
         "start ",
+        "go to ",
+        "navigate to ",
+        "visit ",
         "focus ",
         "focus on ",
         "switch to ",
@@ -1491,13 +1494,41 @@ fn split_implicit_launch_action_boundary<'a>(
         return None;
     }
 
-    for marker in [" type ", " insert ", " press ", " hit "] {
-        if let Some(idx) = lower.find(marker) {
-            let left = clean[..idx].trim();
-            let right = clean[idx + 1..].trim();
-            if !left.is_empty() && !right.is_empty() {
-                return Some((left, right));
-            }
+    const BOUNDARIES: &[&str] = &[
+        " click on ",
+        " click ",
+        " tap ",
+        " select ",
+        " choose ",
+        " check ",
+        " uncheck ",
+        " toggle ",
+        " expand ",
+        " collapse ",
+        " scroll ",
+        " type ",
+        " insert ",
+        " press ",
+        " hit ",
+    ];
+
+    let mut earliest: Option<usize> = None;
+    for marker in BOUNDARIES {
+        if let Some(idx) = lower.find(marker)
+            && idx > 0
+        {
+            earliest = Some(match earliest {
+                Some(cur) => cur.min(idx),
+                None => idx,
+            });
+        }
+    }
+
+    if let Some(idx) = earliest {
+        let left = clean[..idx].trim();
+        let right = clean[idx + 1..].trim();
+        if !left.is_empty() && !right.is_empty() {
+            return Some((left, right));
         }
     }
     None
@@ -1816,7 +1847,12 @@ fn is_ordinal_browser_result_phrase(norm_tail: &str) -> bool {
 fn is_browser_ui_element_phrase(raw: &str) -> bool {
     let lower = raw.trim().to_ascii_lowercase();
     let tail = lower.strip_prefix("the ").unwrap_or(&lower).trim();
-    if tail.is_empty() {
+    if tail.is_empty()
+        || tail.contains(" click")
+        || tail.contains(" type ")
+        || tail.contains(" press ")
+        || tail.contains(" open ")
+    {
         return false;
     }
     [
@@ -2691,43 +2727,43 @@ mod tests {
             );
         }
 
-        // Known site shorthand + inline "type <text>" chain without "then"
-        assert_eq!(
-            DeterministicParser::parse(
-                "Open chrome then open github then click on the search bar type rust",
-                false,
-                &ctx,
-                &reg,
-                "chrome"
-            ),
-            ParsedIntent::Actions {
-                actions: vec![
-                    ActionKind::OpenApplication {
-                        app_id: "chrome".to_string(),
-                        args: Vec::new(),
-                    },
-                    ActionKind::NavigateBrowser {
-                        url: "https://github.com/".to_string(),
-                        browser_id: "chrome".to_string(),
-                    },
-                    ActionKind::WaitForWindow {
-                        app_id: "chrome".to_string(),
-                        timeout_ms: 0,
-                    },
-                    ActionKind::FocusApplication {
-                        app_id: "chrome".to_string(),
-                    },
-                    ActionKind::ClickElement {
-                        target: "search bar".to_string(),
-                    },
-                    ActionKind::TypeText {
-                        text: "rust".to_string(),
-                        expected_app_id: Some("chrome".to_string()),
-                    },
-                ],
-                supersedes_active: false,
-            }
-        );
+        // Known site shorthand + inline "type <text>" chain without "then" (with or without explicit "then" before click)
+        for phrasing in [
+            "Open chrome then open github then click on the search bar type rust",
+            "Open chrome then open github click on the search bar type rust",
+        ] {
+            assert_eq!(
+                DeterministicParser::parse(phrasing, false, &ctx, &reg, "chrome"),
+                ParsedIntent::Actions {
+                    actions: vec![
+                        ActionKind::OpenApplication {
+                            app_id: "chrome".to_string(),
+                            args: Vec::new(),
+                        },
+                        ActionKind::NavigateBrowser {
+                            url: "https://github.com/".to_string(),
+                            browser_id: "chrome".to_string(),
+                        },
+                        ActionKind::WaitForWindow {
+                            app_id: "chrome".to_string(),
+                            timeout_ms: 0,
+                        },
+                        ActionKind::FocusApplication {
+                            app_id: "chrome".to_string(),
+                        },
+                        ActionKind::ClickElement {
+                            target: "search bar".to_string(),
+                        },
+                        ActionKind::TypeText {
+                            text: "rust".to_string(),
+                            expected_app_id: Some("chrome".to_string()),
+                        },
+                    ],
+                    supersedes_active: false,
+                },
+                "failed for phrasing: {phrasing}"
+            );
+        }
     }
 
     #[test]

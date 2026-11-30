@@ -1186,6 +1186,19 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                             registry,
                         )
                         .await?;
+                    if let Some(ref bc) = self.browser {
+                        bc.clear_active_element_hint().await;
+                    }
+                    if !token.is_stale() {
+                        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                    }
+                } else if editable_hint
+                    && let Some(ref bc) = self.browser
+                    && res.target.as_ref().is_some_and(|t| {
+                        t.identity.backend == Some(crate::interaction::BackendKind::BrowserCdp)
+                    })
+                {
+                    bc.clear_active_element_hint().await;
                 }
                 record.timestamps.native_api_returned_at = Some(Instant::now());
                 Ok((

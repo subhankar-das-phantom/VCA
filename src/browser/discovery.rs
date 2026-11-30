@@ -219,7 +219,7 @@ pub(crate) async fn discover_elements_with_transport(
                 continue;
             }
 
-            if dom_meta.is_none() {
+            if dom_meta.is_none() && !ax.ignored && !ax.hidden {
                 check_token(token, "before DOM.describeNode during discovery")?;
                 let desc = transport
                     .send_command(
@@ -247,8 +247,8 @@ pub(crate) async fn discover_elements_with_transport(
         }
 
         let mut box_rect: Option<(f64, f64, f64, f64)> = None;
-        let mut box_visible = true;
-        if let Some(backend_id) = ax.backend_node_id.filter(|id| *id > 0) {
+        let mut box_visible = !ax.ignored && !ax.hidden;
+        if box_visible && let Some(backend_id) = ax.backend_node_id.filter(|id| *id > 0) {
             check_token(token, "before DOM.getBoxModel during discovery")?;
             match transport
                 .send_command(
@@ -376,6 +376,29 @@ pub fn resolve_elements(
 
     if let Some(resolved) = match_tiered(&interactable_pool, &query_spec, &hint.query)? {
         return Ok(resolved);
+    }
+
+    if query_spec.raw_normalized.is_empty() && hint.role.is_none() {
+        let editable_pool: Vec<BrowserElement> = interactable_pool
+            .iter()
+            .filter(|e| e.editable && e.enabled && e.visible)
+            .cloned()
+            .collect();
+        let focused_editable: Vec<BrowserElement> = editable_pool
+            .iter()
+            .filter(|e| e.focused)
+            .cloned()
+            .collect();
+        if focused_editable.len() == 1 {
+            return Ok(focused_editable.into_iter().next().unwrap());
+        }
+        if editable_pool.len() == 1 {
+            return Ok(editable_pool.into_iter().next().unwrap());
+        }
+        if editable_pool.len() > 1 {
+            return evaluate_tier(editable_pool, &hint.query)
+                .map(|opt| opt.expect("editable_pool len > 1 returns AmbiguousElement"));
+        }
     }
 
     if let Some(cross) = cross_origin_matches.first() {
@@ -1401,6 +1424,7 @@ fn classify_role(
             | "emailfield"
             | "messagefield"
     ) || tag == "textarea"
+        || (role_lower == "combobox" && (ax.editable || tag == "input"))
         || (tag == "input"
             && !matches!(
                 input_type,
