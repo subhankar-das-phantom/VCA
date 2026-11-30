@@ -89,6 +89,11 @@ impl BrowserController {
         }
     }
 
+    /// Returns false when pinned strictly to an injected transport (e.g. `for_transport`).
+    pub fn allows_managed_launch(&self) -> bool {
+        self.allow_managed_launch
+    }
+
     /// Returns true if a live CDP transport is connected (optionally scoped to `app_id`).
     pub async fn is_active_session_for(&self, app_id: Option<&str>) -> bool {
         let guard = self.state.lock().await;
@@ -163,6 +168,120 @@ impl BrowserController {
         let browser = guard.browser;
         let (transport, session_id, target) = snapshot_session(&mut guard)?;
         Ok((transport, session_id, target, browser, self.op_timeout))
+    }
+
+    /// Probes and attaches to an already-running loopback CDP session (either VCA's persistent
+    /// profile or the user's running Chrome/Edge if `chrome://inspect/#remote-debugging` / port
+    /// `9222` is enabled) WITHOUT spawning any new browser process.
+    pub async fn try_connect_existing(
+        &self,
+        browser: BrowserKind,
+        token: &TaskToken,
+    ) -> Result<Option<BrowserTab>, BrowserError> {
+        if token.is_stale() {
+            return Err(BrowserError::Cancelled(
+                "browser attach cancelled".to_string(),
+            ));
+        }
+
+        let mut guard = self.state.lock().await;
+        let same_browser = guard.browser == Some(browser);
+        let already_connected = same_browser
+            && guard
+                .transport
+                .as_ref()
+                .is_some_and(|t| t.connection_state() == BrowserConnectionState::Connected);
+
+        if already_connected
+            && let (Some(transport), Some(target)) = (&guard.transport, &guard.active_target)
+        {
+            let targets = BrowserTargetManager::new(Arc::clone(transport));
+            if let Ok(live) = targets
+                .verify_target_live(target, Some(token), self.op_timeout)
+                .await
+            {
+                guard.active_target = Some(live.clone());
+                return Ok(Some(BrowserTab {
+                    tab_id: live.target_id,
+                    session_id: live.session_id.or_else(|| guard.cdp_session_id.clone()),
+                    title: live.title,
+                    url: live.url,
+                    origin: live.origin,
+                    active: true,
+                }));
+            }
+        }
+
+        if !self.allow_managed_launch {
+            return Ok(None);
+        }
+
+        let mut probe_cfg = BrowserLaunchConfig::new(browser, None);
+        probe_cfg.connect_timeout_ms = 350;
+        probe_cfg.op_timeout_ms = self.op_timeout.as_millis() as u64;
+        probe_cfg.search_url_template = self.search_url_template.clone();
+        let mut mgr = BrowserManager::new(probe_cfg)?;
+
+        let Some(session) = mgr.try_attach_existing_loopback_cdp(Some(token)).await? else {
+            return Ok(None);
+        };
+
+        let Ok(client) = CdpClient::connect(
+            &session.ws_endpoint,
+            Duration::from_millis(800),
+            self.op_timeout,
+        )
+        .await
+        else {
+            return Ok(None);
+        };
+        let transport: Arc<dyn CdpTransport> = Arc::new(client);
+        let targets = BrowserTargetManager::new(Arc::clone(&transport));
+        let navigator = BrowserNavigator::new(Arc::clone(&transport), self.op_timeout);
+
+        let existing_targets = targets.list_targets(Some(token), self.op_timeout).await?;
+        let (tab, cdp_session_id) = if let Some(first) = existing_targets.into_iter().next() {
+            let sid = targets
+                .attach_to_target(&first.identity.target_id, Some(token), self.op_timeout)
+                .await?;
+            let _ = transport
+                .send_command(
+                    Some(&sid),
+                    "Page.enable",
+                    serde_json::json!({}),
+                    Some(token),
+                    self.op_timeout,
+                )
+                .await;
+            (
+                BrowserTab {
+                    tab_id: first.identity.target_id,
+                    session_id: Some(sid.clone()),
+                    title: first.identity.title,
+                    url: first.identity.url,
+                    origin: first.identity.origin,
+                    active: true,
+                },
+                sid,
+            )
+        } else {
+            navigator.new_tab(None, 2_000, token).await?
+        };
+
+        let mut identity = identity_from_tab(&tab, Some(cdp_session_id.clone()));
+        if identity.origin.is_empty() && !identity.url.is_empty() {
+            identity.origin = extract_origin(&identity.url);
+        }
+
+        if session.managed_by_vca {
+            guard.manager = Some(mgr);
+        }
+        guard.transport = Some(transport);
+        guard.browser = Some(browser);
+        guard.cdp_session_id = Some(cdp_session_id);
+        guard.active_target = Some(identity);
+
+        Ok(Some(tab))
     }
 
     /// Ensures a managed CDP session is launched, connected, and attached to an active page tab.
@@ -287,7 +406,9 @@ impl BrowserController {
             identity.origin = extract_origin(&identity.url);
         }
 
-        guard.manager = Some(mgr);
+        if session.managed_by_vca {
+            guard.manager = Some(mgr);
+        }
         guard.transport = Some(transport);
         guard.browser = Some(browser);
         guard.cdp_session_id = Some(cdp_session_id);

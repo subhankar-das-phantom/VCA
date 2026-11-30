@@ -309,7 +309,8 @@ impl BrowserManager {
         Ok(Some(session))
     }
 
-    /// Reconnects to an existing VCA-managed session if alive, or launches a fresh managed instance.
+    /// Reconnects to an existing VCA-managed session if alive, or attaches to an already-running
+    /// loopback CDP endpoint (`DevToolsActivePort` / `127.0.0.1:9222`), or launches a fresh managed instance.
     pub async fn launch_or_reconnect(
         &mut self,
         token: Option<&TaskToken>,
@@ -317,7 +318,73 @@ impl BrowserManager {
         if let Some(session) = self.try_reconnect(token).await? {
             return Ok(session);
         }
+        if let Some(session) = self.try_attach_existing_loopback_cdp(token).await? {
+            return Ok(session);
+        }
         self.launch(token).await
+    }
+
+    /// Attempts read-only attachment to an already-running browser's loopback CDP endpoint
+    /// (`DevToolsActivePort` in the browser's user data directory or `127.0.0.1:9222`),
+    /// returning `managed_by_vca = false` so `shutdown()` never terminates the user's browser.
+    pub async fn try_attach_existing_loopback_cdp(
+        &mut self,
+        token: Option<&TaskToken>,
+    ) -> Result<Option<BrowserSession>, BrowserError> {
+        check_token(token, "try_attach_existing_loopback_cdp")?;
+
+        if let Some(session) = self.try_reconnect(token).await? {
+            return Ok(Some(session));
+        }
+
+        let probe_timeout = Duration::from_millis(self.config.connect_timeout_ms.clamp(120, 350));
+
+        if let Some(daily_dir) = daily_user_data_dir(self.config.browser)
+            && let Ok(Some((port, dt_ws_url))) = read_devtools_active_port(&daily_dir)
+        {
+            let verified_ws =
+                wait_for_cdp_endpoint(&self.http_client, port, probe_timeout, token, None)
+                    .await
+                    .ok()
+                    .or(Some(dt_ws_url));
+
+            if let Some(ws_endpoint) = verified_ws
+                && validate_loopback_ws_url(&ws_endpoint).is_ok()
+            {
+                let session_id = self.allocate_session_id();
+                return Ok(Some(BrowserSession {
+                    session_id,
+                    browser: self.config.browser,
+                    pid: None,
+                    debug_port: port,
+                    ws_endpoint,
+                    profile_dir: daily_dir,
+                    state: BrowserConnectionState::Disconnected,
+                    active_tab_id: None,
+                    managed_by_vca: false,
+                }));
+            }
+        }
+
+        if let Ok(ws_endpoint) =
+            wait_for_cdp_endpoint(&self.http_client, 9222, probe_timeout, token, None).await
+            && validate_loopback_ws_url(&ws_endpoint).is_ok()
+        {
+            let session_id = self.allocate_session_id();
+            return Ok(Some(BrowserSession {
+                session_id,
+                browser: self.config.browser,
+                pid: None,
+                debug_port: 9222,
+                ws_endpoint,
+                profile_dir: self.config.profile_dir.clone(),
+                state: BrowserConnectionState::Disconnected,
+                active_tab_id: None,
+                managed_by_vca: false,
+            }));
+        }
+
+        Ok(None)
     }
 
     /// Launches a dedicated local Chromium instance with strict loopback CDP flags and persistent `profile_dir`.
@@ -594,6 +661,16 @@ fn is_daily_browser_profile_path(norm: &str) -> bool {
     FORBIDDEN_MARKERS
         .iter()
         .any(|marker| norm.ends_with(marker) || norm.contains(&format!("{marker}/")))
+}
+
+/// Returns the OS default personal User Data directory path (read-only lookup ONLY for
+/// discovering an already-running browser's loopback `DevToolsActivePort`).
+pub fn daily_user_data_dir(browser: BrowserKind) -> Option<PathBuf> {
+    let base = PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
+    Some(match browser {
+        BrowserKind::Chrome => base.join("Google").join("Chrome").join("User Data"),
+        BrowserKind::Edge => base.join("Microsoft").join("Edge").join("User Data"),
+    })
 }
 
 /// Allocates an ephemeral loopback port cleanly via `TcpListener::bind("127.0.0.1:0")`.

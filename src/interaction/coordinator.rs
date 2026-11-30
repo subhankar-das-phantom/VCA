@@ -1,6 +1,6 @@
 use crate::automation::application::ApplicationRegistry;
 use crate::automation::platform::PlatformAutomation;
-use crate::browser::BrowserController;
+use crate::browser::{BrowserController, BrowserKind};
 use crate::config::SafetyConfig;
 use crate::interaction::browser_cdp::BrowserCdpBackend;
 use crate::interaction::contracts::{
@@ -105,8 +105,18 @@ impl<P: PlatformAutomation> InteractionCoordinator<P> {
         };
 
         if let Some(ref app) = request.context.expected_app_id {
-            if is_browser_app_id(app) && bc.is_active_session_for(Some(app)).await {
-                return Box::new(BrowserCdpBackend::new(Arc::clone(bc)));
+            if is_browser_app_id(app) {
+                if bc.is_active_session_for(Some(app)).await {
+                    return Box::new(BrowserCdpBackend::new(Arc::clone(bc)));
+                }
+                if let Some(kind) = BrowserKind::from_app_id(app)
+                    && matches!(
+                        bc.try_connect_existing(kind, &request.context.token).await,
+                        Ok(Some(_))
+                    )
+                {
+                    return Box::new(BrowserCdpBackend::new(Arc::clone(bc)));
+                }
             }
             return Box::new(NativeUiaBackend::new(Arc::clone(&self.platform)));
         }
@@ -114,10 +124,19 @@ impl<P: PlatformAutomation> InteractionCoordinator<P> {
         // With no explicit expected_app_id, inspect the active OS foreground window:
         // if a non-browser desktop app or modal dialog (e.g. Notepad Save dialog) is focused,
         // never route desktop interactions to CDP.
-        if let Ok(Some(fg)) = self.platform.foreground_window()
-            && !is_browser_process(&fg.process_name)
-        {
-            return Box::new(NativeUiaBackend::new(Arc::clone(&self.platform)));
+        if let Ok(Some(fg)) = self.platform.foreground_window() {
+            if !is_browser_process(&fg.process_name) {
+                return Box::new(NativeUiaBackend::new(Arc::clone(&self.platform)));
+            }
+            if !bc.is_active_session_for(None).await
+                && let Some(kind) = browser_kind_from_process(&fg.process_name)
+                && matches!(
+                    bc.try_connect_existing(kind, &request.context.token).await,
+                    Ok(Some(_))
+                )
+            {
+                return Box::new(BrowserCdpBackend::new(Arc::clone(bc)));
+            }
         }
 
         if bc.is_active_session_for(None).await {
@@ -125,6 +144,17 @@ impl<P: PlatformAutomation> InteractionCoordinator<P> {
         } else {
             Box::new(NativeUiaBackend::new(Arc::clone(&self.platform)))
         }
+    }
+}
+
+fn browser_kind_from_process(process_name: &str) -> Option<BrowserKind> {
+    let lower = process_name.trim().to_ascii_lowercase();
+    if lower.contains("chrome") {
+        Some(BrowserKind::Chrome)
+    } else if lower.contains("msedge") || lower.contains("edge") {
+        Some(BrowserKind::Edge)
+    } else {
+        None
     }
 }
 

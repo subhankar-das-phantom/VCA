@@ -467,40 +467,81 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                     && args.is_empty()
                     && let Some(kind) = BrowserKind::from_app_id(app_id)
                 {
-                    match bc.ensure_connected(kind, registry, token).await {
-                        Ok(tab) => {
-                            let now = Instant::now();
-                            record.timestamps.native_api_returned_at = Some(now);
-                            record.timestamps.app_ready_at = Some(now);
-                            if let Some(slot) = pinned_target.as_deref_mut() {
-                                *slot = None;
+                    let attach_existing = !bc.allows_managed_launch()
+                        || bc.is_active_session_for(Some(app_id)).await
+                        || matches!(bc.try_connect_existing(kind, token).await, Ok(Some(_)));
+                    if attach_existing {
+                        match bc.ensure_connected(kind, registry, token).await {
+                            Ok(tab) => {
+                                let now = Instant::now();
+                                record.timestamps.native_api_returned_at = Some(now);
+                                record.timestamps.app_ready_at = Some(now);
+                                if let Some(slot) = pinned_target.as_deref_mut() {
+                                    *slot = None;
+                                }
+                                let pid = bc.session_snapshot().await.and_then(|s| s.pid);
+                                let pid_note =
+                                    pid.map(|p| format!(" (pid {p})")).unwrap_or_default();
+                                return Ok((
+                                    format!("Connected {} CDP{pid_note}", kind.display_name()),
+                                    VerificationStatus::Verified {
+                                        detail: format!(
+                                            "CDP attached to tab '{}' ({})",
+                                            tab.title, tab.url
+                                        ),
+                                    },
+                                ));
                             }
-                            let pid = bc.session_snapshot().await.and_then(|s| s.pid);
-                            let pid_note = pid.map(|p| format!(" (pid {p})")).unwrap_or_default();
-                            return Ok((
-                                format!("Connected managed {} CDP{pid_note}", kind.display_name()),
-                                VerificationStatus::Verified {
-                                    detail: format!(
-                                        "CDP attached to tab '{}' ({})",
-                                        tab.title, tab.url
-                                    ),
-                                },
-                            ));
+                            Err(err) if is_cdp_fallback_eligible(&err) => {
+                                tracing::warn!(
+                                    app_id = %app_id,
+                                    error = %err,
+                                    "CDP attach unavailable; falling back to normal browser launch"
+                                );
+                            }
+                            Err(err) => return Err(map_browser_err(err)),
                         }
-                        Err(err) if is_cdp_fallback_eligible(&err) => {
-                            tracing::warn!(
-                                app_id = %app_id,
-                                error = %err,
-                                "managed CDP startup unavailable; falling back to native launch"
-                            );
-                        }
-                        Err(err) => return Err(map_browser_err(err)),
                     }
                 }
 
                 let app = registry
                     .resolve_app(app_id)
                     .ok_or_else(|| AutomationError::ApplicationNotFound(app_id.clone()))?;
+                if args.is_empty()
+                    && BrowserKind::from_app_id(app_id).is_some()
+                    && let Ok(Some(existing)) =
+                        self.platform.find_window(&app.to_window_query(None))
+                {
+                    match self.platform.focus_window(existing.hwnd) {
+                        Ok(focused) => {
+                            let now = Instant::now();
+                            record.timestamps.native_api_returned_at = Some(now);
+                            record.timestamps.app_ready_at = Some(now);
+                            if let Some(slot) = pinned_target.as_deref_mut() {
+                                *slot = Some(PinnedWindowTarget::new(
+                                    Some(app_id.clone()),
+                                    focused.clone(),
+                                ));
+                            }
+                            return Ok((
+                                format!("Focused existing {} window", app.display_name),
+                                VerificationStatus::Verified {
+                                    detail: format!(
+                                        "focused '{}' (hwnd {}, pid {}) in your logged-in profile",
+                                        focused.title, focused.hwnd, focused.pid
+                                    ),
+                                },
+                            ));
+                        }
+                        Err(err) => {
+                            tracing::debug!(
+                                app_id = %app_id,
+                                error = %err,
+                                "could not focus existing browser window; falling back to native launch"
+                            );
+                        }
+                    }
+                }
                 let exe = app.executable.as_ref().ok_or_else(|| {
                     AutomationError::ApplicationNotFound(app.display_name.clone())
                 })?;
@@ -636,20 +677,31 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                 if let Some(ref bc) = self.browser
                     && let Some(kind) = BrowserKind::from_app_id(browser_id)
                 {
-                    match bc.search(kind, query, registry, token).await {
-                        Ok(res) => {
-                            let now = Instant::now();
-                            record.timestamps.native_api_returned_at = Some(now);
-                            record.timestamps.app_ready_at = Some(now);
-                            return Ok((
-                                format!("Searched '{query}' in {} via CDP", kind.display_name()),
-                                VerificationStatus::Verified { detail: res.detail },
-                            ));
+                    let attach_existing = !bc.allows_managed_launch()
+                        || bc.is_active_session_for(Some(browser_id)).await
+                        || matches!(bc.try_connect_existing(kind, token).await, Ok(Some(_)));
+                    if attach_existing {
+                        match bc.search(kind, query, registry, token).await {
+                            Ok(res) => {
+                                let now = Instant::now();
+                                record.timestamps.native_api_returned_at = Some(now);
+                                record.timestamps.app_ready_at = Some(now);
+                                return Ok((
+                                    format!(
+                                        "Searched '{query}' in {} via CDP",
+                                        kind.display_name()
+                                    ),
+                                    VerificationStatus::Verified { detail: res.detail },
+                                ));
+                            }
+                            Err(err) if is_cdp_fallback_eligible(&err) => {
+                                tracing::warn!(
+                                    error = %err,
+                                    "CDP search fallback to native URL launch"
+                                );
+                            }
+                            Err(err) => return Err(map_browser_err(err)),
                         }
-                        Err(err) if is_cdp_fallback_eligible(&err) => {
-                            tracing::warn!(error = %err, "CDP search fallback to native URL launch");
-                        }
-                        Err(err) => return Err(map_browser_err(err)),
                     }
                 }
                 let url = AiDestination::SearchEngine.url_for_query(Some(query));
@@ -668,23 +720,31 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                 if let Some(ref bc) = self.browser
                     && let Some(kind) = BrowserKind::from_app_id(browser_id)
                 {
-                    match bc.navigate_url(kind, &validated_url, registry, token).await {
-                        Ok(res) => {
-                            let now = Instant::now();
-                            record.timestamps.native_api_returned_at = Some(now);
-                            record.timestamps.app_ready_at = Some(now);
-                            return Ok((
-                                format!(
-                                    "Navigated {} to {validated_url} via CDP",
-                                    kind.display_name()
-                                ),
-                                VerificationStatus::Verified { detail: res.detail },
-                            ));
+                    let attach_existing = !bc.allows_managed_launch()
+                        || bc.is_active_session_for(Some(browser_id)).await
+                        || matches!(bc.try_connect_existing(kind, token).await, Ok(Some(_)));
+                    if attach_existing {
+                        match bc.navigate_url(kind, &validated_url, registry, token).await {
+                            Ok(res) => {
+                                let now = Instant::now();
+                                record.timestamps.native_api_returned_at = Some(now);
+                                record.timestamps.app_ready_at = Some(now);
+                                return Ok((
+                                    format!(
+                                        "Navigated {} to {validated_url} via CDP",
+                                        kind.display_name()
+                                    ),
+                                    VerificationStatus::Verified { detail: res.detail },
+                                ));
+                            }
+                            Err(err) if is_cdp_fallback_eligible(&err) => {
+                                tracing::warn!(
+                                    error = %err,
+                                    "CDP navigation fallback to native URL launch"
+                                );
+                            }
+                            Err(err) => return Err(map_browser_err(err)),
                         }
-                        Err(err) if is_cdp_fallback_eligible(&err) => {
-                            tracing::warn!(error = %err, "CDP navigation fallback to native URL launch");
-                        }
-                        Err(err) => return Err(map_browser_err(err)),
                     }
                 }
                 let app_name = self.launch_browser_url(browser_id, &validated_url, registry)?;
@@ -701,6 +761,23 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                 let bc = self.require_browser_controller()?;
                 let kind = BrowserKind::from_app_id(browser_id)
                     .ok_or_else(|| AutomationError::ApplicationNotFound(browser_id.clone()))?;
+                if bc.allows_managed_launch()
+                    && !bc.is_active_session_for(Some(browser_id)).await
+                    && !matches!(bc.try_connect_existing(kind, token).await, Ok(Some(_)))
+                    && let Some(u) = url.as_deref()
+                {
+                    let validated_url = validate_navigation_url(u).map_err(map_browser_err)?;
+                    let app_name = self.launch_browser_url(browser_id, &validated_url, registry)?;
+                    record.timestamps.native_api_returned_at = Some(Instant::now());
+                    return Ok((
+                        format!("Opened new tab '{validated_url}' in {app_name}"),
+                        VerificationStatus::DispatchedOnly {
+                            detail: format!("opened {validated_url} in {app_name}"),
+                        },
+                    ));
+                }
+                self.ensure_cdp_or_refuse_duplicate_browser(bc, kind, registry, token)
+                    .await?;
                 let res = bc
                     .new_tab(kind, url.as_deref(), registry, token)
                     .await
@@ -716,6 +793,8 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                 let bc = self.require_browser_controller()?;
                 let kind = BrowserKind::from_app_id(browser_id)
                     .ok_or_else(|| AutomationError::ApplicationNotFound(browser_id.clone()))?;
+                self.ensure_cdp_or_refuse_duplicate_browser(bc, kind, registry, token)
+                    .await?;
                 let res = bc
                     .switch_tab(kind, query, registry, token)
                     .await
@@ -743,6 +822,10 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
             ActionKind::BrowserNavigateBack { browser_id } => {
                 let bc = self.require_browser_controller()?;
                 let kind = BrowserKind::from_app_id(browser_id);
+                if let Some(k) = kind {
+                    self.ensure_cdp_or_refuse_duplicate_browser(bc, k, registry, token)
+                        .await?;
+                }
                 let res = bc
                     .go_back(kind, registry, token)
                     .await
@@ -757,6 +840,10 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
             ActionKind::BrowserNavigateForward { browser_id } => {
                 let bc = self.require_browser_controller()?;
                 let kind = BrowserKind::from_app_id(browser_id);
+                if let Some(k) = kind {
+                    self.ensure_cdp_or_refuse_duplicate_browser(bc, k, registry, token)
+                        .await?;
+                }
                 let res = bc
                     .go_forward(kind, registry, token)
                     .await
@@ -771,6 +858,10 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
             ActionKind::BrowserReload { browser_id } => {
                 let bc = self.require_browser_controller()?;
                 let kind = BrowserKind::from_app_id(browser_id);
+                if let Some(k) = kind {
+                    self.ensure_cdp_or_refuse_duplicate_browser(bc, k, registry, token)
+                        .await?;
+                }
                 let res = bc
                     .reload(kind, registry, token)
                     .await
@@ -1645,6 +1736,39 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
             .map_err(ExecutionError::Automation),
             None => Ok(()),
         }
+    }
+
+    async fn ensure_cdp_or_refuse_duplicate_browser(
+        &self,
+        bc: &BrowserController,
+        kind: BrowserKind,
+        registry: &ApplicationRegistry,
+        token: &TaskToken,
+    ) -> Result<(), ExecutionError> {
+        if !bc.allows_managed_launch() || bc.is_active_session_for(Some(kind.app_id())).await {
+            return Ok(());
+        }
+        if matches!(bc.try_connect_existing(kind, token).await, Ok(Some(_))) {
+            return Ok(());
+        }
+        if let Some(app) = registry.resolve_app(kind.app_id())
+            && self
+                .platform
+                .find_window(&app.to_window_query(None))?
+                .is_some()
+        {
+            let scheme = if kind == BrowserKind::Edge {
+                "edge"
+            } else {
+                "chrome"
+            };
+            return Err(map_browser_err(BrowserError::Disconnected(format!(
+                "your running {} window does not have local CDP debugging enabled. Open {scheme}://inspect/#remote-debugging to enable live page control in your logged-in profile (or close {} to use VCA's persistent automation profile)",
+                kind.display_name(),
+                kind.display_name()
+            ))));
+        }
+        Ok(())
     }
 }
 
