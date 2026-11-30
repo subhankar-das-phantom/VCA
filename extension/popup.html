@@ -1,0 +1,201 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>VCA Browser Bridge</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #0f172a;
+      --surface: #1e293b;
+      --border: #334155;
+      --text: #f8fafc;
+      --muted: #94a3b8;
+      --ok: #22c55e;
+      --err: #ef4444;
+      --accent: #38bdf8;
+    }
+    @media (prefers-color-scheme: light) {
+      :root {
+        --bg: #f8fafc;
+        --surface: #ffffff;
+        --border: #e2e8f0;
+        --text: #0f172a;
+        --muted: #475569;
+        --ok: #16a34a;
+        --err: #dc2626;
+        --accent: #0284c7;
+      }
+    }
+    * {
+      box-sizing: border-box;
+    }
+    body {
+      margin: 0;
+      padding: 14px;
+      width: 340px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      font-size: 13px;
+      line-height: 1.45;
+      background: var(--bg);
+      color: var(--text);
+    }
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 12px;
+    }
+    h1 {
+      font-size: 15px;
+      margin: 0;
+      font-weight: 600;
+    }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      border: 1px solid var(--border);
+      background: var(--surface);
+    }
+    .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--err);
+    }
+    .dot.connected {
+      background: var(--ok);
+    }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+      margin-bottom: 10px;
+    }
+    .row {
+      display: flex;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 6px;
+    }
+    .row:last-child {
+      margin-bottom: 0;
+    }
+    .label {
+      color: var(--muted);
+    }
+    .value {
+      font-weight: 500;
+      text-align: right;
+      word-break: break-all;
+    }
+    .mono {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 11px;
+    }
+    .error-box {
+      margin-top: 8px;
+      padding: 6px 8px;
+      border-radius: 6px;
+      border: 1px solid var(--err);
+      color: var(--err);
+      font-size: 11px;
+      word-break: break-word;
+      display: none;
+    }
+    .error-box.visible {
+      display: block;
+    }
+    .actions {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+    button {
+      cursor: pointer;
+      padding: 7px 10px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      font-size: 12px;
+      font-weight: 600;
+    }
+    button.primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #ffffff;
+    }
+    button:disabled {
+      opacity: 0.6;
+      cursor: not-allowed;
+    }
+    .disclosure {
+      font-size: 11px;
+      color: var(--muted);
+    }
+    .disclosure strong {
+      color: var(--text);
+    }
+    .disclosure ul {
+      margin: 6px 0 0 16px;
+      padding: 0;
+    }
+    .disclosure li {
+      margin-bottom: 4px;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>VCA Browser Bridge</h1>
+    <span class="badge">
+      <span id="statusDot" class="dot"></span>
+      <span id="statusText">Disconnected</span>
+    </span>
+  </header>
+
+  <section class="card">
+    <div class="row">
+      <span class="label">Native Host</span>
+      <span id="hostName" class="value mono">com.vca.bridge</span>
+    </div>
+    <div class="row">
+      <span class="label">Extension ID</span>
+      <span id="extensionId" class="value mono">-</span>
+    </div>
+    <div class="row">
+      <span class="label">Attached Tabs</span>
+      <span id="attachedCount" class="value">0</span>
+    </div>
+    <div id="errorBox" class="error-box"></div>
+  </section>
+
+  <div class="actions">
+    <button id="reconnectBtn" class="primary" type="button">Reconnect Bridge</button>
+    <button id="detachAllBtn" type="button">Detach All</button>
+  </div>
+
+  <section class="card disclosure">
+    <strong>Permissions &amp; Chrome Notice</strong>
+    <ul>
+      <li><code>nativeMessaging</code>: talks only to local VCA host (<code>com.vca.bridge</code>).</li>
+      <li><code>tabs</code>: lists open web tabs for voice-command targeting.</li>
+      <li><code>debugger</code>: sends bounded CDP actions to attached web tabs (internal <code>chrome://</code> pages and arbitrary JS eval are blocked).</li>
+    </ul>
+    <p style="margin: 6px 0 0;">
+      Chrome shows a yellow <em>&ldquo;started debugging this browser&rdquo;</em> banner whenever a tab is attached.
+    </p>
+  </section>
+
+  <script src="popup.js"></script>
+</body>
+</html>

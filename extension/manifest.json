@@ -1,0 +1,19 @@
+{
+  "manifest_version": 3,
+  "name": "VCA Browser Bridge",
+  "version": "0.1.0",
+  "description": "Local Native Messaging + chrome.debugger bridge for VCA voice automation inside your normal Chrome profile.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAu1WbLU/TAohfIi8Jivc/nrQh6dW5LWxqwg8n7cMWTij0MUx0KhRlqL1b9Ezf0bpv+13HgWnVV6mIlPsAHnEQLDMtmD+0RzecVBeQjDuGxk021s8KStut9s4LWk8GLNP8LGYrIg2wui5VxhnP9rSntDBxC4buaGLbvVC7UVm/Yp5fhHS8EXF4jtfoqZkrV1ArNJJ0h2WmnC6KjNc9ZMcS8SLiOaGbFsEWDKwkeM1psexg5H3gQ6unSWDfNPhud0y89B4rWNkV0ST6XJiGcnFCNE+LsZDj8Bm47KDNXQbrjKmd91h9vKuaq039m9ud+LIs1Aa8XfyzCjcOPjBu4Fj4pQIDAQAB",
+  "permissions": [
+    "debugger",
+    "nativeMessaging",
+    "tabs"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "VCA Browser Bridge"
+  }
+}
