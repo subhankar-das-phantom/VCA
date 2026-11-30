@@ -226,12 +226,19 @@ impl BrowserController {
             return Ok(None);
         };
 
-        let client = match CdpClient::connect(
-            &session.ws_endpoint,
-            Duration::from_millis(3_000),
-            self.op_timeout,
-        )
-        .await
+        if !session.managed_by_vca {
+            tracing::info!(
+                ws_endpoint = %session.ws_endpoint,
+                "connecting to running browser loopback CDP; approve Chrome's 'Allow' prompt if shown"
+            );
+        }
+        let ws_timeout = if session.managed_by_vca {
+            Duration::from_millis(2_000)
+        } else {
+            Duration::from_millis(12_000)
+        };
+        let client = match CdpClient::connect(&session.ws_endpoint, ws_timeout, self.op_timeout)
+            .await
         {
             Ok(c) => c,
             Err(err) => {
