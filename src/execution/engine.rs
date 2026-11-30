@@ -1116,10 +1116,21 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                     .as_deref()
                     .and_then(|s| s.as_ref())
                     .and_then(|p| p.app_id.clone());
-                let res = self
-                    .dispatch_unified_interaction(
+                let (op, hint) = if is_editable_target_hint(target) {
+                    (
+                        InteractionOperation::Focus,
+                        parse_unified_target_hint(target, vec![TargetKind::Edit]),
+                    )
+                } else {
+                    (
                         InteractionOperation::Click,
                         parse_unified_target_hint(target, Vec::new()),
+                    )
+                };
+                let res = self
+                    .dispatch_unified_interaction(
+                        op,
+                        hint,
                         expected_app,
                         pinned_target.as_deref().and_then(|s| s.as_ref()),
                         workflow_id,
@@ -1774,6 +1785,15 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
         }
         Ok(())
     }
+}
+
+fn is_editable_target_hint(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    lower.ends_with(" bar")
+        || lower.ends_with(" box")
+        || lower.ends_with(" field")
+        || lower.ends_with(" input")
+        || lower.ends_with(" editor")
 }
 
 fn infer_preferred_kinds_from_query(raw: &str) -> Vec<TargetKind> {

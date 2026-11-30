@@ -57,7 +57,23 @@ impl<P: PlatformAutomation> InteractionCoordinator<P> {
         let target: TargetDescriptor = TargetResolver::into_result(
             TargetResolver::resolve(&candidates, &request.target_hint, &request.operation),
             &request.target_hint.query,
-        )?;
+        )
+        .map_err(|err| match err {
+            InteractionError::NotFound(reason)
+                if backend.backend_kind() == crate::interaction::contracts::BackendKind::NativeUia
+                    && self
+                        .platform
+                        .foreground_window()
+                        .ok()
+                        .flatten()
+                        .is_some_and(|fg| is_browser_process(&fg.process_name)) =>
+            {
+                InteractionError::NotFound(format!(
+                    "{reason} (webpage elements inside Chrome/Edge are hidden from Windows UIA without local CDP—open chrome://inspect/#remote-debugging once in Chrome to enable live page interaction inside your logged-in tabs)"
+                ))
+            }
+            other => other,
+        })?;
 
         let mut evaluated_request = request.clone();
         if let Some(auth) = upgrade_auth(&target) {

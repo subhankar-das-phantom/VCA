@@ -490,6 +490,14 @@ fn parse_single_clause(
             target: open_target.trim().to_string(),
         }]);
     }
+    if let Some(open_elem_raw) = strip_any_prefix(clean_raw.trim(), &["open the ", "open "]) {
+        let open_elem = trim_trailing_sentence_punct(open_elem_raw).trim();
+        if is_browser_ui_element_phrase(open_elem) {
+            return Some(vec![ActionKind::ClickElement {
+                target: strip_leading_the_article(open_elem),
+            }]);
+        }
+    }
 
     // Unified interactive control selection, toggle, and expand/collapse intents.
     if let Some(select_rest) = strip_any_prefix(clean_raw.trim(), &["select ", "choose ", "pick "])
