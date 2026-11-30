@@ -507,10 +507,14 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                 let app = registry
                     .resolve_app(app_id)
                     .ok_or_else(|| AutomationError::ApplicationNotFound(app_id.clone()))?;
-                if args.is_empty()
+                if self.browser.is_some()
+                    && args.is_empty()
                     && BrowserKind::from_app_id(app_id).is_some()
-                    && let Ok(Some(existing)) =
-                        self.platform.find_window(&app.to_window_query(None))
+                    && let Ok(windows) = self.platform.enumerate_windows()
+                    && let Some(existing) = {
+                        let query = app.to_window_query(None);
+                        windows.into_iter().find(|w| query.matches(w))
+                    }
                 {
                     match self.platform.focus_window(existing.hwnd) {
                         Ok(focused) => {
