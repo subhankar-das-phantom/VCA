@@ -21,4 +21,6 @@ Run `vca models download` explicitly to fetch the default MIT-licensed speech mo
 | **Silero VAD v4 ONNX** | Local speech endpoint detection (`480` samples / 30 ms @ 16 kHz) | ~1.72 MB | **MIT** | Preloaded once on dedicated speech worker (`1` intra-op thread). |
 | **Moonshine Tiny INT8 ONNX** | Default fast local English STT | ~30.4 MB | **MIT** | Variable-length CPU inference (0.1s–64s bounds, no 30s padding); warmed once on worker startup. |
 | **Parakeet-TDT 0.6B INT8 ONNX (optional)** | High-accuracy offline dictation | ~600–670 MB | **CC-BY-4.0** (v2) / **NVIDIA Open Model** (v3) | Optional user download; preserve upstream attribution/license terms. |
-| **Phase 6 GGUF Small Models (optional)** | Ambiguous command fallback only | ~250–900 MB | Upstream model license (e.g., Gemma / Apache-2.0 / LFM) | Optional user download; never bundled into VCA binary. |
+| **Phase 6 `llama-server.exe` (`ggml-org/llama.cpp`)** | Local loopback HTTP GGUF runtime (`models/llama/`) | ~25 MB zip | **MIT** | CPU AVX2 Windows x64 binary (`b12859`); loopback `127.0.0.1` only. |
+| **Phase 6 Qwen3-1.7B `Q4_K_M` GGUF (`unsloth/Qwen3-1.7B-GGUF`)** | Initial small reasoning candidate (`models/llm/`) | 1,107,409,472 bytes (~1.03 GiB) | **Apache-2.0** | Tested first candidate (`5/10` accuracy; ~1.06 GB private RAM). |
+| **Phase 6 Qwen3-4B `Q4_K_M` GGUF (`unsloth/Qwen3-4B-GGUF`)** | Larger 4B reasoning candidate (`models/llm/`) | ~2.32 GiB | **Apache-2.0** | Evaluated because 1.7B did not meet target intent accuracy. |

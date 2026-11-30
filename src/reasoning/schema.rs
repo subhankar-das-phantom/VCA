@@ -29,7 +29,7 @@ pub const ACTION_PROPOSAL_JSON_SCHEMA: &str = r#"{
       "items": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["kind"],
+        "required": ["kind", "arguments"],
         "properties": {
           "kind": {
             "type": "string",

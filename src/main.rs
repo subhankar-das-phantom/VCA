@@ -130,6 +130,8 @@ enum Commands {
         threads: Option<u32>,
         #[arg(long)]
         ctx_size: Option<u32>,
+        #[arg(long)]
+        timeout_ms: Option<u64>,
     },
     /// Verify Phase 6 Chrome Extension + Native Messaging bridge against a running Chrome profile.
     ChromeBridgeTest {
@@ -698,9 +700,12 @@ async fn main() -> Result<()> {
             model,
             threads,
             ctx_size,
+            timeout_ms,
         } => {
-            run_reasoning_benchmark(&config, &registry, iterations, model, threads, ctx_size)
-                .await?;
+            run_reasoning_benchmark(
+                &config, &registry, iterations, model, threads, ctx_size, timeout_ms,
+            )
+            .await?;
         }
 
         Commands::ChromeBridgeTest { live, pipe } => {
@@ -2209,6 +2214,7 @@ async fn run_reasoning_benchmark(
     model_override: Option<PathBuf>,
     threads_override: Option<u32>,
     ctx_override: Option<u32>,
+    timeout_override: Option<u64>,
 ) -> Result<()> {
     use std::time::{Duration, Instant};
     use vca::conversation::TaskContext;
@@ -2257,6 +2263,9 @@ async fn run_reasoning_benchmark(
     }
     if let Some(c) = ctx_override {
         r_cfg.ctx_size = c;
+    }
+    if let Some(ms) = timeout_override {
+        r_cfg.request_timeout_ms = ms;
     }
 
     println!(
@@ -2477,7 +2486,7 @@ async fn run_reasoning_benchmark(
                     passed_cases += 1;
                 }
                 println!(
-                    "  [case {}/{}] {:22} | status={:?} (expect={:?}) | valid={} | ttft={:.1} ms | total={:.1} ms | actions={}",
+                    "  [case {}/{}] {:22} | status={:?} (expect={:?}) | valid={} | ttft={:.1} ms | total={:.1} ms | actions={} | raw={}",
                     idx + 1,
                     total_cases,
                     case.name,
@@ -2486,7 +2495,16 @@ async fn run_reasoning_benchmark(
                     valid_ok,
                     resp.telemetry.first_token_ms.unwrap_or(0.0),
                     resp.telemetry.total_ms,
-                    resp.candidate.proposal.actions.len()
+                    resp.candidate.proposal.actions.len(),
+                    if valid_ok && status_ok {
+                        "<ok>".to_string()
+                    } else {
+                        format!(
+                            "{} (val_err={:?})",
+                            resp.candidate.raw_output,
+                            val_res.err()
+                        )
+                    }
                 );
             }
             Err(err) => {

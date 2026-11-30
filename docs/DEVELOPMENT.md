@@ -71,13 +71,22 @@ cargo run --release -- speech-bench --iterations 5
 # Benchmark Unified Desktop UIA + Chrome CDP Interaction Architecture (p50/p95/max)
 cargo run --release -- unified-bench --iterations 100 --live-desktop --live-chrome
 
+# Phase 6: Inspect reasoning config/model health and benchmark local GGUF reasoning
+cargo run -- reasoning-status
+cargo run --release -- reasoning-bench --iterations 5
+
+# Phase 6: Install Chrome Native Messaging host (HKCU) and verify Chrome Extension bridge
+cargo run --release -- install-nm-host
+cargo run --release -- chrome-bridge-test --live
+
 # Run live push-to-talk desktop voice agent loop (requires connected microphone)
 cargo run --release -- listen
 ```
 
 ---
 
-## 4. Phase 2–5 & Unified Interaction Deployment Notes
+## 4. Phase 2–6 & Unified Interaction Deployment Notes
 
 - **ONNX Runtime Deployment (Phase 2):** Release distributions place `onnxruntime.dll` (`MIT`) alongside `vca.exe` (via `ort`'s `load-dynamic` or `download-binaries`), keeping models optional in `%LOCALAPPDATA%\VCA\models\` or `./models/` with SHA-256 verification.
-- **Browser Session & Logged-In Chrome Attach:** Basic actions (*"Open Chrome"*, *"Search ..."*, *"Go to ..."*) prefer your active/default logged-in Chrome rather than launching a second empty profile. To let VCA run full DOM-level CDP interactions (*Click*, *ReadPage*, *SwitchTab*) inside your logged-in Chrome tabs, enable `chrome://inspect/#remote-debugging` (writes loopback `DevToolsActivePort`) or pass `--remote-debugging-port=9222` on loopback. Otherwise, when Chrome is closed, VCA uses `%LOCALAPPDATA%\VCA\browser-profiles\<browser>` with `--remote-debugging-address=127.0.0.1` so logins persist safely.
+- **Browser Session & Logged-In Chrome Attach:** Basic actions (*"Open Chrome"*, *"Search ..."*, *"Go to ..."*) prefer your active/default logged-in Chrome rather than launching a second empty profile. For full DOM/tab automation inside your normal logged-in Chrome without repeated external CDP approval dialogs, load `extension/` once in `chrome://extensions` (Developer mode -> Load unpacked) and run `vca install-nm-host`. Alternatively, VCA still supports loopback CDP via `chrome://inspect/#remote-debugging` (`DevToolsActivePort` / `127.0.0.1:9222`), or its dedicated persistent profile `%LOCALAPPDATA%\VCA\browser-profiles\<browser>`.
+- **Optional Local Reasoning Runtime (Phase 6):** Place `llama-server.exe` (`MIT`, `ggml-org/llama.cpp`) in `models/llama/` and a local Qwen3 GGUF model in `models/llm/`, then set `enabled = true` and `model_path` under `[reasoning]` in `config/default.toml`. Reasoning remains disabled by default and never runs on deterministic commands or during dictation.

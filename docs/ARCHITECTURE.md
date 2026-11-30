@@ -148,3 +148,43 @@ To support buttons, checkboxes, radios, combo boxes, list/menu items, links, tab
    - Dispatches pattern-aware `InvokePattern`, `ValuePattern`, `SelectionItemPattern`, `SelectionPattern`, `TogglePattern`, `ExpandCollapsePattern`, and `ScrollPattern` only after live element revalidation—with zero blind coordinate mouse clicks. Top-level window identity (`window_hwnd`) stays bound to the parent window even when Windows 11 WinUI 3 controls (e.g., Notepad `RichEditD2DPT`) live inside a child island HWND.
 3. **Browser CDP Backend (`src/interaction/browser_cdp.rs`):**
    - Implements the exact same `InteractionBackend` trait over local loopback CDP without Windows UIA dependencies or arbitrary JS evaluation, preserving `Click`, `Focus`, `TypeText`, `SetValue`, `Select`, `Toggle`, `ExpandCollapse`, `Scroll`, and `PressKey` parity.
+
+---
+
+## 8. Phase 6 — Optional Local AI Reasoning (`src/reasoning/`)
+
+When `DeterministicParser` and `ReferenceResolver` cannot resolve a non-dictation utterance, VCA can optionally invoke a local CPU reasoning model over loopback HTTP (`127.0.0.1`)—never on the deterministic fast path and never during `DictationMode`:
+
+```text
+Voice transcript
+  → DeterministicParser (src/intent/parser.rs)
+  → ReferenceResolver (src/resolver/reference.rs)
+  → [Optional Phase 6] LlamaServerManager (127.0.0.1 loopback llama-server, non-thinking mode)
+  → Strict JSON schema + entity validator (src/reasoning/{schema.rs, validator.rs})
+  → ReferenceResolver + SafetyPolicy (src/safety/policy.rs)
+  → WorkflowCoordinator + ExecutionEngine (src/execution/)
+```
+
+1. **Managed Loopback Subprocess (`src/reasoning/llama_server.rs`):** `LlamaServerManager` implements `ReasoningProvider`, lazily spawns `llama-server.exe` bound strictly to `127.0.0.1` (trying port `18080`, falling back to `127.0.0.1:0`), caps CPU threads (`n_threads = 4`, `--parallel 1`, `--no-webui`, `ctx_size = 2048`), disables thinking mode (`--reasoning off --reasoning-budget 0`, `enable_thinking: false`), enforces `GET /health` readiness + warm-up, streams SSE for TTFT telemetry and mid-stream `TaskToken` cancellation, and kills the child cleanly on shutdown/`Drop`.
+2. **Bounded Context (`src/reasoning/context.rs`):** `ReasoningContext` extracts only `active_app`, `active_browser`, `active_destination`, `active_query`, up to 3 `recent_apps`, active/resumable workflow summary, `pending_clarification`, `recent_user_command`, `reference_info`, and bounded `known_apps` / `known_folders`—never unlimited conversation history—keeping the system prompt strictly `<= 1024` estimated tokens.
+3. **Strict Schema & Entity Validation (`src/reasoning/{action_proposal.rs, schema.rs, validator.rs}`):** `ActionProposal` uses `#[serde(deny_unknown_fields)]` and a finite `ProposedActionKind` enum matching only supported `ActionKind` variants (excluding `RunShellCommand`, `DeletePath`, `OverwriteFile`, `ModifySecuritySetting`, `ExternalPurchaseOrSend`, `OpenFile`, and arbitrary JS). Every target is validated against `ApplicationRegistry` and `validate_navigation_url` before reaching `SafetyPolicy` and `ExecutionEngine`.
+
+---
+
+## 9. Phase 6 — Chrome Extension + Native Messaging Transport (`extension/`, `src/native_messaging/`, `src/browser/transport.rs`)
+
+Because Chrome 136+ restricts `--remote-debugging-port` on the default `User Data` directory and newer Chrome builds prompt repeatedly for external CDP approval, VCA prototypes an extension-backed `BrowserTransport` alongside the existing `ExternalCdpTransport`:
+
+```text
+VCA Rust application (NativeMessagingCdpTransport)
+  ↕ Local Windows Named Pipe (\\.\pipe\vca-chrome-bridge)
+VCA Native Messaging Host (vca.exe nm-host, stdio 4-byte LE JSON)
+  ↕ Chrome Native Messaging (HKCU\...\NativeMessagingHosts\com.vca.bridge)
+VCA Chrome Extension (MV3: debugger + nativeMessaging + tabs)
+  ↕ chrome.debugger API (1.3)
+User's normal authenticated Chrome tabs
+```
+
+- `BrowserTransport` (`src/browser/transport.rs`) abstracts `ExternalCdpTransport` (existing loopback CDP) and `NativeMessagingCdpTransport` (extension-backed CDP). `BrowserController::try_connect_existing` probes the Native Messaging bridge first for Chrome so normal-profile automation works without external CDP consent dialogs, falling back cleanly to `ExternalCdpTransport`.
+- Chrome internal pages (`chrome://`, `chrome-extension://`, `devtools://`, `edge://`, `about:`) and arbitrary JS CDP methods (`Runtime.evaluate`, `Runtime.callFunctionOn`, `Runtime.compileScript`, `Runtime.runScript`, `Page.addScriptToEvaluateOnNewDocument`) are blocked in both Rust (`protocol.rs`, `host.rs`, `transport.rs`) and JavaScript (`extension/background.js`).
+- Native UIA (`WindowsUiaWorker`) remains responsible for browser chrome and desktop controls.

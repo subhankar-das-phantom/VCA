@@ -103,3 +103,19 @@ Measured on Windows 11 (`AMD Ryzen 5 4600G`, `16 GB RAM`) in `--release` via `ta
 
 - **Benchmark Process Memory:** `WorkingSet = 17.68 MB -> 31.53 MB`, `PrivateBytes = 3.07 MB -> 7.16 MB`.
 - Audio capture and Moonshine/Silero speech workers remain completely independent of UIA COM STA and Tokio CDP execution.
+
+---
+
+## 9. Measured Phase 6 Local Reasoning Benchmarks (`vca reasoning-bench --release`)
+
+Measured on Windows 11 (`AMD Ryzen 5 4600G` 6c/12t, `16 GB DDR4`, CPU-only, `n_threads = 4`, `max_tokens = 512`, `non_thinking_mode = true`) via `target\release\vca.exe reasoning-bench`:
+
+| Model & Quantization | Context (`-c`) | Cold Start + Warm-up | TTFT p50 / p95 (ms) | Full JSON p50 / p95 / max (ms) | `llama-server` WorkingSet / Private | System CPU (`-t 4`) | Accuracy |
+|---|---|---|---|---|---|---|---|
+| `Qwen3-1.7B-Q4_K_M.gguf` (`1.03 GiB`) | `1024` | `6891.0 ms` | `502.5 / 1114.0` | `1618.0 / 3184.8 / 3184.8` | `1947.9 MB / 952.5 MB` | `32.8%` | `5/10` |
+| `Qwen3-1.7B-Q4_K_M.gguf` (`1.03 GiB`) | `2048` | `8972.0 ms` | `611.6 / 1146.0` | `2782.3 / 3737.7 / 3737.7` | `2061.1 MB / 1066.7 MB` | `32.6%` | `6/10` |
+| **`Qwen3-4B-Q4_K_M.gguf` (`2.32 GiB`)** | **`2048`** | **`20863.2 ms`** | **`1336.1 / 3181.2`** | **`6240.4 / 7626.0 / 7626.0`** | **`4514.2 MB / 2217.5 MB`** | **`32.9%`** | **`9/10`** |
+
+- **Deterministic Fast Path Preserved:** `DeterministicParser::parse` measured separately in the same binary: `p50 = 0.0094 ms`, `p95 = 0.0101 ms`, `max = 0.1140 ms` (`n = 100`) — recognized commands never touch `llama-server`.
+- **Context-Size Impact (`Qwen3-1.7B`):** Reducing `-c` from `2048` to `1024` reduced `llama-server` PrivateBytes by `114.2 MB` (`1066.7 -> 952.5 MB`) and WorkingSet by `113.2 MB`, with `1024` still comfortably fitting the `<= 1024`-token system prompt + bounded context + `512`-token reply.
+- **Model Selection Finding:** `Qwen3-1.7B-Q4_K_M` was fast (`2.78 s` p50) and lightweight (`1.07 GB` private) but plateaued at `6/10` on multi-step/contextual intent cases (`ask_gemini_same`, `use_chrome_instead`, `cancel_that`, `ambiguous_editor`). `Qwen3-4B-Q4_K_M` reached `9/10` (`100%` on all 9 single-target/compound/contextual resolution cases) within the `8000 ms` steady-state timeout (`p95 = 7.63 s`) while leaving ~67% of CPU capacity free for audio, UIA, and Chrome. Note that `Qwen3-4B` requires `startup_timeout_ms` (e.g., `30000 ms`) for initial cold prompt prefill + GBNF schema compilation (`~20.9 s` total cold start + warm-up).

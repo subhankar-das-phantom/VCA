@@ -322,6 +322,7 @@ impl LlamaServerManager {
             ],
             "temperature": 0.0,
             "max_tokens": self.config.max_tokens.max(1),
+            "cache_prompt": true,
             "stream": true,
             "stream_options": { "include_usage": true },
             "response_format": {
@@ -575,7 +576,12 @@ impl ReasoningProvider for LlamaServerManager {
             }
 
             let client = self.client()?.clone();
-            let timeout = Duration::from_millis(self.config.request_timeout_ms.max(1));
+            let timeout = Duration::from_millis(
+                self.config
+                    .startup_timeout_ms
+                    .max(self.config.request_timeout_ms)
+                    .max(1),
+            );
             let deadline = tokio::time::Instant::now() + timeout;
 
             let _gate = tokio::select! {
@@ -594,11 +600,27 @@ impl ReasoningProvider for LlamaServerManager {
 
             check_token(Some(token), "warm_up")?;
 
+            let warm_sys = ReasoningContext::build_system_prompt(
+                &crate::reasoning::contracts::ReasoningContextSummary::default(),
+                self.config.non_thinking_mode,
+            );
             let mut payload = json!({
-                "messages": [{ "role": "user", "content": "hi" }],
+                "messages": [
+                    { "role": "system", "content": warm_sys },
+                    { "role": "user", "content": "Context: {}\nUser utterance: ping" }
+                ],
                 "max_tokens": 1,
                 "temperature": 0.0,
-                "stream": false
+                "cache_prompt": true,
+                "stream": false,
+                "response_format": {
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": "action_proposal",
+                        "strict": true,
+                        "schema": action_proposal_schema_value()
+                    }
+                }
             });
             if self.config.non_thinking_mode {
                 payload["chat_template_kwargs"] = json!({ "enable_thinking": false });
