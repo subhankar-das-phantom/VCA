@@ -3,7 +3,7 @@ use anyhow::{Context, Result};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Loads `VcaConfig` from an explicit path, `config/default.toml`, or built-in defaults.
+/// Loads `VcaConfig` from an explicit path, `config/local.toml`, `config/default.toml`, or built-in defaults.
 pub fn load_vca_config(explicit_path: Option<&Path>) -> Result<VcaConfig> {
     if let Some(path) = explicit_path {
         let raw = fs::read_to_string(path)
@@ -12,12 +12,16 @@ pub fn load_vca_config(explicit_path: Option<&Path>) -> Result<VcaConfig> {
             .with_context(|| format!("failed to parse TOML config {}", path.display()));
     }
 
-    let default_path = Path::new("config/default.toml");
-    if default_path.exists() {
-        let raw = fs::read_to_string(default_path)
-            .with_context(|| format!("failed to read {}", default_path.display()))?;
-        return toml::from_str(&raw)
-            .with_context(|| format!("failed to parse {}", default_path.display()));
+    for candidate in [
+        Path::new("config/local.toml"),
+        Path::new("config/default.toml"),
+    ] {
+        if candidate.exists() {
+            let raw = fs::read_to_string(candidate)
+                .with_context(|| format!("failed to read {}", candidate.display()))?;
+            return toml::from_str(&raw)
+                .with_context(|| format!("failed to parse {}", candidate.display()));
+        }
     }
 
     Ok(VcaConfig::default())

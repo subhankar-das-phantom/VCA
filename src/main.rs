@@ -541,6 +541,22 @@ async fn main() -> Result<()> {
                     browser,
                 );
                 attach_optional_reasoning(&mut session, &config);
+                if let Some(provider) = session.reasoning_provider().cloned()
+                    && config.reasoning.warm_up
+                {
+                    tokio::spawn(async move {
+                        let warm_cancel =
+                            vca::execution::cancellation::CancellationController::new();
+                        let warm_tok = warm_cancel.begin_task(None);
+                        if let Err(err) = provider.warm_up(&warm_tok).await {
+                            tracing::warn!(error = %err, "optional reasoning background warm-up failed");
+                        } else {
+                            tracing::info!(
+                                "optional Phase 6 reasoning model warmed up in background"
+                            );
+                        }
+                    });
+                }
                 let audio = Arc::new(CpalAudioCapture::new());
                 let mut coord = VoicePipelineCoordinator::new(session, audio, worker);
 
@@ -561,6 +577,9 @@ async fn main() -> Result<()> {
                                 handle.abort();
                             }
                             let _ = coord.on_cancel("ctrl-c shutdown");
+                            if let Some(provider) = coord.session.reasoning_provider().cloned() {
+                                let _ = provider.shutdown().await;
+                            }
                             println!("Shutting down VCA...");
                             break;
                         }

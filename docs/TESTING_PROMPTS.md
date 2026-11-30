@@ -23,7 +23,7 @@ cargo run --release -- listen
 ```
 
 ### Enable Phase 6 Local AI Reasoning (Optional Fallback)
-Because [`load_vca_config`](../src/config/loader.rs) reads [`config/default.toml`](../config/default.toml) by default (`enabled = false`), pass `--config config/local.toml` (already gitignored) to enable local reasoning:
+[`load_vca_config`](../src/config/loader.rs) checks `config/local.toml` (already gitignored) before [`config/default.toml`](../config/default.toml). When `config/local.toml` exists with `[reasoning] enabled = true`, `vca listen`, `vca interactive`, and `vca run` automatically fall back to local reasoning whenever deterministic parsing/resolution finds no match:
 ```toml
 [reasoning]
 enabled = true
@@ -36,11 +36,11 @@ startup_timeout_ms = 30000
 warm_up = true
 non_thinking_mode = true
 ```
-Run with reasoning enabled:
+Check readiness anytime with:
 ```powershell
-cargo run --release -- --config config/local.toml reasoning-status
-cargo run --release -- --config config/local.toml interactive
-cargo run --release -- --config config/local.toml listen
+cargo run --release -- reasoning-status
+cargo run --release -- interactive
+cargo run --release -- listen
 ```
 
 ### Enable Phase 6 Normal-Profile Chrome Extension Bridge
