@@ -43,6 +43,20 @@ pub enum ScrollDirection {
     Right,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ToggleDesiredState {
+    Toggle,
+    Check,
+    Uncheck,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ExpandDesiredState {
+    Expand,
+    Collapse,
+    Toggle,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Modifier {
     Ctrl,
@@ -207,6 +221,21 @@ pub enum ActionKind {
     },
     ClickElement {
         target: String,
+    },
+    ToggleControl {
+        target: String,
+        desired: ToggleDesiredState,
+        expected_app_id: Option<String>,
+    },
+    SelectOption {
+        control: Option<String>,
+        option: String,
+        expected_app_id: Option<String>,
+    },
+    ExpandCollapseControl {
+        target: String,
+        desired: ExpandDesiredState,
+        expected_app_id: Option<String>,
     },
     TypeText {
         text: String,

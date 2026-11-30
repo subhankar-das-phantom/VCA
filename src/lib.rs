@@ -6,6 +6,7 @@ pub mod conversation;
 pub mod diagnostics;
 pub mod execution;
 pub mod intent;
+pub mod interaction;
 pub mod planner;
 pub mod resolver;
 pub mod safety;

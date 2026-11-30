@@ -1,6 +1,9 @@
 use crate::automation::application::ApplicationRegistry;
 use crate::config::SafetyConfig;
 use crate::execution::action::ActionKind;
+use crate::interaction::contracts::{
+    InteractionOperation, InteractionRequest, InteractionRisk, TargetDescriptor,
+};
 use crate::safety::risk::{
     AuditSeverity, PlanSafetyReport, RiskLevel, SafetyVerdict, SecurityAuditFinding,
 };
@@ -241,6 +244,9 @@ impl SafetyPolicy {
             | ActionKind::FocusControl { .. }
             | ActionKind::SearchWeb { .. }
             | ActionKind::ClickElement { .. }
+            | ActionKind::ToggleControl { .. }
+            | ActionKind::SelectOption { .. }
+            | ActionKind::ExpandCollapseControl { .. }
             | ActionKind::TypeText { .. }
             | ActionKind::PressKey { .. }
             | ActionKind::Scroll { .. }
@@ -362,6 +368,177 @@ impl SafetyPolicy {
             confirmation_count,
         }
     }
+
+    /// Context-aware risk classification combining operation kind, target semantics, and container/dialog context.
+    /// Never classifies risk from label alone.
+    pub fn classify_interaction_risk(
+        op: &InteractionOperation,
+        target: &TargetDescriptor,
+        _config: &SafetyConfig,
+    ) -> InteractionRisk {
+        let label = target.name.trim().to_ascii_lowercase();
+        let dialog_ctx = target
+            .dialog_title
+            .as_deref()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let win_ctx = target.window_title.to_ascii_lowercase();
+        let in_save_or_close_dialog = target.is_dialog_child
+            || dialog_ctx.contains("save")
+            || dialog_ctx.contains("notepad")
+            || dialog_ctx.contains("discard")
+            || dialog_ctx.contains("confirm")
+            || win_ctx.contains("save")
+            || win_ctx.contains("unsaved");
+
+        // Passive inspection/focus/scroll/expand are always low risk unless untrusted.
+        if matches!(
+            op,
+            InteractionOperation::Focus
+                | InteractionOperation::Scroll { .. }
+                | InteractionOperation::ExpandCollapse { .. }
+        ) {
+            return InteractionRisk::Low;
+        }
+
+        // Check irreversible / high-destructive semantics in context:
+        let is_discard_action = matches!(
+            label.as_str(),
+            "don't save" | "dont save" | "do not save" | "discard" | "discard changes"
+        ) || (label.contains("don't save")
+            || label.contains("discard changes"))
+            && in_save_or_close_dialog;
+        let is_destructive_keyword =
+            contains_risk_word(&label, &["delete", "erase", "wipe", "remove permanently"])
+                || contains_risk_word(
+                    &label,
+                    &[
+                        "purchase",
+                        "buy now",
+                        "place order",
+                        "checkout",
+                        "pay now",
+                        "transfer",
+                        "wire",
+                    ],
+                );
+        let is_security_change = matches!(
+            op,
+            InteractionOperation::Click | InteractionOperation::Toggle { .. }
+        ) && contains_risk_word(
+            &label,
+            &[
+                "disable firewall",
+                "turn off defender",
+                "allow all permissions",
+                "security setting",
+            ],
+        );
+
+        if is_discard_action || is_destructive_keyword || is_security_change {
+            return InteractionRisk::HighDestructive;
+        }
+
+        // Context-dependent controls (Save, Cancel, Submit, Send, Close, Confirm):
+        if label == "cancel" && in_save_or_close_dialog {
+            return InteractionRisk::Low; // Dismissing modal dialog without discarding edits is safe!
+        }
+        if matches!(
+            label.as_str(),
+            "save" | "save changes" | "submit" | "send" | "close" | "confirm" | "ok" | "apply"
+        ) || contains_risk_word(&label, &["submit", "send", "save", "close", "confirm"])
+        {
+            return InteractionRisk::ContextDependent;
+        }
+
+        InteractionRisk::Low
+    }
+
+    /// Evaluates an `InteractionRequest` + resolved `TargetDescriptor` against contextual `SafetyPolicy`
+    /// and workflow-bound `InteractionAuthorization`.
+    pub fn evaluate_interaction(
+        request: &InteractionRequest,
+        target: &TargetDescriptor,
+        config: &SafetyConfig,
+        _registry: &ApplicationRegistry,
+    ) -> SafetyVerdict {
+        if let Err(verdict) = UntrustedDataGuard::reject_if_untrusted(&request.target_hint.query) {
+            return verdict;
+        }
+        if let Err(verdict) = UntrustedDataGuard::reject_if_untrusted(&target.name) {
+            return verdict;
+        }
+        match &request.operation {
+            InteractionOperation::TypeText { text, .. }
+            | InteractionOperation::SetValue { value: text, .. } => {
+                if let Err(verdict) = UntrustedDataGuard::reject_if_untrusted(text) {
+                    return verdict;
+                }
+            }
+            _ => {}
+        }
+
+        let risk = Self::classify_interaction_risk(&request.operation, target, config);
+        let signature = format!(
+            "{}:{}:{}",
+            request.operation.short_name(),
+            target.identity.app_id,
+            target.display_label()
+        );
+        let authorized = request.context.authorization.matches_workflow(
+            request.context.workflow_id,
+            request.context.generation,
+            &signature,
+        );
+
+        match risk {
+            InteractionRisk::Low => SafetyVerdict::Allowed,
+            InteractionRisk::ContextDependent => {
+                let label = target.name.trim().to_ascii_lowercase();
+                let needs_confirm = (label.contains("submit") && config.require_confirm_for_submit)
+                    || (label.contains("send") && config.require_confirm_for_submit)
+                    || (label.contains("close") && config.require_confirm_for_close);
+                if needs_confirm && !authorized {
+                    SafetyVerdict::RequiresConfirmation {
+                        reason: format!(
+                            "context-dependent action '{}' in '{}'",
+                            target.redacted_label(),
+                            target.window_title
+                        ),
+                        summary: format!(
+                            "{} '{}'",
+                            request.operation.short_name(),
+                            target.redacted_label()
+                        ),
+                    }
+                } else {
+                    SafetyVerdict::Allowed
+                }
+            }
+            InteractionRisk::HighDestructive => {
+                if authorized {
+                    SafetyVerdict::Allowed
+                } else {
+                    SafetyVerdict::RequiresConfirmation {
+                        reason: format!(
+                            "destructive interaction '{}' in '{}' may discard unsaved changes or trigger an irreversible action",
+                            target.redacted_label(),
+                            target.window_title
+                        ),
+                        summary: format!(
+                            "{} '{}'",
+                            request.operation.short_name(),
+                            target.redacted_label()
+                        ),
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn contains_risk_word(haystack_lower: &str, terms: &[&str]) -> bool {
+    terms.iter().any(|t| haystack_lower.contains(t))
 }
 
 fn action_tag(action: &ActionKind) -> &'static str {
@@ -382,6 +559,9 @@ fn action_tag(action: &ActionKind) -> &'static str {
         ActionKind::BrowserReload { .. } => "BROWSER_RELOAD",
         ActionKind::BrowserFocusElement { .. } => "BROWSER_FOCUS_ELEMENT",
         ActionKind::ClickElement { .. } => "CLICK_ELEMENT",
+        ActionKind::ToggleControl { .. } => "TOGGLE_CONTROL",
+        ActionKind::SelectOption { .. } => "SELECT_OPTION",
+        ActionKind::ExpandCollapseControl { .. } => "EXPAND_COLLAPSE_CONTROL",
         ActionKind::TypeText { .. } => "TYPE_TEXT",
         ActionKind::PressKey { .. } => "PRESS_KEY",
         ActionKind::Scroll { .. } => "SCROLL",

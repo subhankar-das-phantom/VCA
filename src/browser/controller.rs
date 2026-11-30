@@ -145,6 +145,26 @@ impl BrowserController {
         })
     }
 
+    /// Returns a cloned snapshot of the connected CDP transport, attached `sessionId`,
+    /// `BrowserTargetIdentity`, active `BrowserKind`, and configured per-operation timeout.
+    pub async fn active_cdp_binding(
+        &self,
+    ) -> Result<
+        (
+            Arc<dyn CdpTransport>,
+            String,
+            BrowserTargetIdentity,
+            Option<BrowserKind>,
+            Duration,
+        ),
+        BrowserError,
+    > {
+        let mut guard = self.state.lock().await;
+        let browser = guard.browser;
+        let (transport, session_id, target) = snapshot_session(&mut guard)?;
+        Ok((transport, session_id, target, browser, self.op_timeout))
+    }
+
     /// Ensures a managed CDP session is launched, connected, and attached to an active page tab.
     pub async fn ensure_connected(
         &self,

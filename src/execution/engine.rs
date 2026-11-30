@@ -939,6 +939,28 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                 ))
             }
 
+            ActionKind::ToggleControl {
+                target, desired, ..
+            } => Err(ExecutionError::Interaction(
+                crate::interaction::InteractionError::Backend(format!(
+                    "unified toggle '{target}' ({desired:?}) awaits Wave 1-2 backend integration"
+                )),
+            )),
+
+            ActionKind::SelectOption { option, .. } => Err(ExecutionError::Interaction(
+                crate::interaction::InteractionError::Backend(format!(
+                    "unified select '{option}' awaits Wave 1-2 backend integration"
+                )),
+            )),
+
+            ActionKind::ExpandCollapseControl {
+                target, desired, ..
+            } => Err(ExecutionError::Interaction(
+                crate::interaction::InteractionError::Backend(format!(
+                    "unified expand/collapse '{target}' ({desired:?}) awaits Wave 1-2 backend integration"
+                )),
+            )),
+
             ActionKind::Scroll { direction, amount } => {
                 let bc = self.require_browser_controller()?;
                 let res = bc

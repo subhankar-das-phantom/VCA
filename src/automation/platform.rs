@@ -1,4 +1,4 @@
-use crate::execution::action::KeyChord;
+use crate::execution::action::{ExpandDesiredState, KeyChord, ScrollDirection, ToggleDesiredState};
 use crate::execution::cancellation::TaskToken;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
@@ -151,6 +151,103 @@ pub struct UiaSearchOptions {
     pub max_nodes: usize,
 }
 
+/// UIA pattern support bitmap discovered on a native Windows control.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct UiaPatternSupport {
+    pub invoke: bool,
+    pub value: bool,
+    pub text: bool,
+    pub selection_item: bool,
+    pub selection: bool,
+    pub toggle: bool,
+    pub expand_collapse: bool,
+    pub scroll: bool,
+    pub keyboard_focus: bool,
+}
+
+/// Expanded UIA control metadata spanning buttons, edits, checkboxes, radios, combos,
+/// menus, links, tabs, scroll containers, and dialog children.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InteractiveControlInfo {
+    pub name: String,
+    pub automation_id: String,
+    pub control_type: String,
+    pub class_name: String,
+    pub is_enabled: bool,
+    pub is_offscreen: bool,
+    pub is_keyboard_focusable: bool,
+    pub has_keyboard_focus: bool,
+    pub is_read_only: bool,
+    pub is_password: bool,
+    pub supports_text_or_value: bool,
+    pub is_dialog_child: bool,
+    pub dialog_title: Option<String>,
+    pub patterns: UiaPatternSupport,
+    pub selection_state: Option<bool>,
+    pub toggle_state: Option<bool>,
+    pub expand_state: Option<bool>,
+    pub hwnd: isize,
+    pub pid: u32,
+    pub runtime_id: Vec<i32>,
+}
+
+impl InteractiveControlInfo {
+    pub fn from_editable(ctrl: &EditableControlInfo) -> Self {
+        Self {
+            name: ctrl.name.clone(),
+            automation_id: ctrl.automation_id.clone(),
+            control_type: ctrl.control_type.clone(),
+            class_name: ctrl.class_name.clone(),
+            is_enabled: ctrl.is_enabled,
+            is_offscreen: ctrl.is_offscreen,
+            is_keyboard_focusable: ctrl.is_keyboard_focusable,
+            has_keyboard_focus: ctrl.has_keyboard_focus,
+            is_read_only: ctrl.is_read_only,
+            is_password: ctrl.is_password,
+            supports_text_or_value: ctrl.supports_text_or_value,
+            is_dialog_child: false,
+            dialog_title: None,
+            patterns: UiaPatternSupport {
+                value: ctrl.supports_text_or_value,
+                text: ctrl.supports_text_or_value,
+                keyboard_focus: ctrl.is_keyboard_focusable,
+                ..UiaPatternSupport::default()
+            },
+            selection_state: None,
+            toggle_state: None,
+            expand_state: None,
+            hwnd: ctrl.hwnd,
+            pid: ctrl.pid,
+            runtime_id: ctrl.runtime_id.clone(),
+        }
+    }
+}
+
+/// Pattern-level native interaction request executed inside the isolated COM STA UIA worker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UiaPatternAction {
+    Invoke,
+    Focus,
+    SetValue(String),
+    SelectItem {
+        option: Option<String>,
+    },
+    Toggle(ToggleDesiredState),
+    ExpandCollapse(ExpandDesiredState),
+    Scroll {
+        direction: ScrollDirection,
+        amount: i32,
+    },
+}
+
+/// Structured result returned after revalidation and pattern execution on `vca-uia-sta`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UiaPatternOutcome {
+    pub updated_control: InteractiveControlInfo,
+    pub detail: String,
+    pub verified: bool,
+}
+
 impl Default for UiaSearchOptions {
     fn default() -> Self {
         Self {
@@ -194,6 +291,56 @@ pub trait UiAutomationBackend: Send + Sync {
         options: &UiaSearchOptions,
         token: Option<&TaskToken>,
     ) -> Result<EditableControlInfo, AutomationError>;
+
+    /// Discovers general interactive UIA controls (buttons, edits, checkboxes, radios, combos,
+    /// list/menu items, links, tabs, groups, scroll containers) bounded by `options` and `token`.
+    fn discover_interactive_controls(
+        &self,
+        hwnd: isize,
+        options: &UiaSearchOptions,
+        token: Option<&TaskToken>,
+    ) -> Result<Vec<InteractiveControlInfo>, AutomationError> {
+        Ok(self
+            .discover_editable_controls(hwnd, options, token)?
+            .iter()
+            .map(InteractiveControlInfo::from_editable)
+            .collect())
+    }
+
+    /// Revalidates that `control` still exists under `control.hwnd` and refreshes its live metadata.
+    fn revalidate_interactive_control(
+        &self,
+        control: &InteractiveControlInfo,
+        options: &UiaSearchOptions,
+        token: Option<&TaskToken>,
+    ) -> Result<InteractiveControlInfo, AutomationError> {
+        let _ = (options, token);
+        Err(AutomationError::NativeFailure {
+            op: "revalidate_interactive_control",
+            detail: format!(
+                "UIA backend does not implement interactive revalidation for '{}'",
+                control.name
+            ),
+        })
+    }
+
+    /// Executes a pattern-aware UIA operation on a revalidated native control inside the COM STA worker.
+    fn execute_pattern_action(
+        &self,
+        control: &InteractiveControlInfo,
+        action: &UiaPatternAction,
+        options: &UiaSearchOptions,
+        token: Option<&TaskToken>,
+    ) -> Result<UiaPatternOutcome, AutomationError> {
+        let _ = (action, options, token);
+        Err(AutomationError::NativeFailure {
+            op: "execute_pattern_action",
+            detail: format!(
+                "UIA backend does not implement pattern execution for '{}'",
+                control.name
+            ),
+        })
+    }
 }
 
 /// Thin platform interface implemented directly by `WindowsPlatform` on Windows

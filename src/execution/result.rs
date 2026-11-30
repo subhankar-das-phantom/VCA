@@ -2,6 +2,7 @@ use crate::automation::platform::AutomationError;
 use crate::browser::BrowserError;
 use crate::diagnostics::ActionLatencyBreakdown;
 use crate::execution::action::{ActionRecord, ExecutionLifecycle, TaskId, VerificationStatus};
+use crate::interaction::InteractionError;
 use thiserror::Error;
 
 /// Errors returned by the VCA execution engine.
@@ -24,6 +25,9 @@ pub enum ExecutionError {
 
     #[error(transparent)]
     Browser(#[from] BrowserError),
+
+    #[error(transparent)]
+    Interaction(#[from] InteractionError),
 }
 
 /// Result summary for one executed action.
