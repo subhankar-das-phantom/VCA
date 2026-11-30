@@ -341,29 +341,25 @@ impl BrowserManager {
 
         if let Some(daily_dir) = daily_user_data_dir(self.config.browser)
             && let Ok(Some((port, dt_ws_url))) = read_devtools_active_port(&daily_dir)
+            && validate_loopback_ws_url(&dt_ws_url).is_ok()
+            && std::net::TcpStream::connect_timeout(
+                &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+                Duration::from_millis(120),
+            )
+            .is_ok()
         {
-            let verified_ws =
-                wait_for_cdp_endpoint(&self.http_client, port, probe_timeout, token, None)
-                    .await
-                    .ok()
-                    .or(Some(dt_ws_url));
-
-            if let Some(ws_endpoint) = verified_ws
-                && validate_loopback_ws_url(&ws_endpoint).is_ok()
-            {
-                let session_id = self.allocate_session_id();
-                return Ok(Some(BrowserSession {
-                    session_id,
-                    browser: self.config.browser,
-                    pid: None,
-                    debug_port: port,
-                    ws_endpoint,
-                    profile_dir: daily_dir,
-                    state: BrowserConnectionState::Disconnected,
-                    active_tab_id: None,
-                    managed_by_vca: false,
-                }));
-            }
+            let session_id = self.allocate_session_id();
+            return Ok(Some(BrowserSession {
+                session_id,
+                browser: self.config.browser,
+                pid: None,
+                debug_port: port,
+                ws_endpoint: dt_ws_url,
+                profile_dir: daily_dir,
+                state: BrowserConnectionState::Disconnected,
+                active_tab_id: None,
+                managed_by_vca: false,
+            }));
         }
 
         if let Ok(ws_endpoint) =

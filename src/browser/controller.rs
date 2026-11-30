@@ -226,14 +226,22 @@ impl BrowserController {
             return Ok(None);
         };
 
-        let Ok(client) = CdpClient::connect(
+        let client = match CdpClient::connect(
             &session.ws_endpoint,
-            Duration::from_millis(800),
+            Duration::from_millis(3_000),
             self.op_timeout,
         )
         .await
-        else {
-            return Ok(None);
+        {
+            Ok(c) => c,
+            Err(err) => {
+                tracing::warn!(
+                    ws_endpoint = %session.ws_endpoint,
+                    error = %err,
+                    "loopback CDP endpoint present but WebSocket connect did not complete (approve any Chrome remote-debugging prompt if shown)"
+                );
+                return Ok(None);
+            }
         };
         let transport: Arc<dyn CdpTransport> = Arc::new(client);
         let targets = BrowserTargetManager::new(Arc::clone(&transport));
