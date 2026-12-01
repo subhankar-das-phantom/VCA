@@ -1,5 +1,5 @@
-# VCA Project — Full Context Handoff
-*Updated: 2026-12-01T23:46:00+05:30 | Use this document to understand the complete current state or continue work seamlessly.*
+# VCA Project — Full Context Handoff (Complete Master History & Current State)
+*Updated: 2026-12-01T23:55:30+05:30 | Preserves the full Phases 0–5 foundation AND documents Phases 6, 6B, 7, 8, Desktop Polish, and verified release status.*
 
 ---
 
@@ -8,118 +8,382 @@
 | Field | Value |
 |---|---|
 | **Project** | VCA — Voice Controlled Actions |
-| **Description** | Native Rust, local-first, low-latency desktop & browser automation assistant for Windows 11 x64 |
+| **Description** | Lightweight, local-first, native Rust Windows desktop & browser automation agent controlled by voice or desktop UI |
 | **Workspace** | `D:\SIDE PROJECTS\VCA` |
 | **Crate name** | `vca v0.1.0` |
-| **Edition / MSRV** | Rust 2024 / MSRV `1.88` (verified toolchain: `rustc 1.100.1`, `cargo 1.100.1`) |
+| **Edition** | Rust 2024 |
+| **Min Rust** | 1.88 (verified toolchain: `rustc 1.100.1`, `cargo 1.100.1`, `clippy 0.1.100`, `rustfmt 1.11.0-stable`) |
 | **Target** | `x86_64-pc-windows-msvc` |
 | **License** | MIT |
-| **Hardware Profile** | AMD Ryzen 5 4600G (6c/12t), 16 GB DDR4-3200 (4 GB iGPU UMA), integrated Radeon graphics, Windows 11 x64 |
+| **Hardware Profile** | AMD Ryzen 5 4600G (6 cores / 12 threads, Zen 2, AVX2), 16 GB DDR4-3200 (4 GB BIOS UMA iGPU reservation), integrated AMD Radeon graphics, no discrete CUDA GPU, Windows 11 Build 26300 |
+| **Zero-Cost Guarantee** | Zero mandatory cloud APIs, zero API keys, zero Python/Node/Electron/Tauri, zero SQLite |
 
 ---
 
-## 2. Current Git & Build State
+## 2. Git History & Current Repository State
 
-- **Branch:** `main`
-- **Latest commit:** `4bdfd5d` (`phase6: allow concise topic drafting in ReasoningContext system prompt`)
-- **Working tree:** Contains uncommitted Phases 6B, 7, 8, and post-release Desktop UI / model-management / parser improvements (intentionally uncommitted per workflow rules; gitignored `config/local.toml` preserved untouched).
-- **Important Release Lock Note:** At handoff time, a user-launched instance of `target\release\vca.exe` (PID `20156`) was still running and intentionally preserved untouched, so the **latest fixes** (`warm_up` stale-target guard, `"Heard \"...\" -> ..."` logging, period/comma compound command splitting, and ChatGPT STT phonetic aliases) are verified in debug build + tests and ready for release rebuild once the running `vca.exe` tray/window is closed:
+```text
+Branch: main (clean working tree as of commit f018675; gitignored config/local.toml & models/ preserved)
+Recent timeline (newest -> baseline):
+  f018675  Complete Phases 6B-8: Ollama iGPU runtime, Fluent Dark Win32 UI, model management, installer & docs
+  4bdfd5d  phase6: allow concise topic drafting in ReasoningContext system prompt
+  76062a2  phase6: auto-load config/local.toml and warm reasoning in listen mode
+  9cedf73  docs: clarify --config config/local.toml for enabling Phase 6 reasoning
+  bd86371  docs: add Phase 1-6 interactive testing prompts and verification guide
+  ec0c754  phase6(wave4): refine schema/prompt, benchmark Qwen3-1.7B vs 4B, and update docs
+  beee35a  Merge Agent D (Safety, Adversarial & Chrome Bridge Tests)
+  59cdc6a  phase6(wave3): integrate local reasoning fallback, NativeMessagingCdpTransport, and CLI harnesses
+  455da94  Merge Agent F (Native Messaging Host)
+  747d572  Merge Agent E (Chrome Extension)
+  5f2c5b2  Merge Agent C (ReasoningContext)
+  03e3e96  Merge Agent B (Schema & Validator)
+  71b804b  Merge Agent A (LlamaServerManager)
+  0e96926  Fix search bar button trigger fallback and non-browser foreground routing (Phases 0-5 + Unified baseline)
+```
 
-```powershell
-cargo build --release
-powershell -ExecutionPolicy Bypass -File installer\build_installer_bundle.ps1
-.\target\release\vca_setup.exe install --quiet
+> **Pending Local Release Binary Refresh (Operational Note):** While a previously launched user GUI process (`target\release\vca.exe`, observed PID `20156`) remains running, Windows holds a file lock on `target\release\vca.exe`. Exit the VCA window/tray icon cleanly, then run:
+> ```powershell
+> cargo build --release
+> powershell -ExecutionPolicy Bypass -File installer\build_installer_bundle.ps1
+> .\target\release\vca_setup.exe install --quiet
+> ```
+
+---
+
+## 3. Completed Implementation Chronology (Phases 0 through 8 + Desktop Polish)
+
+### Phase 0 — Research & Architecture ✅
+- Hardware & toolchain audit (`Ryzen 5 4600G`, `15,744 MB` RAM, Windows 11 Build 26300, MSVC).
+- 11 reference repositories audited (`Handy`, `Pengu`, `Iris`, `Ari-VoiceCommand`, `GriffinX`, `Greninja`, plus 5 Rust projects).
+- 87 transitive crate licenses audited (`docs/LICENSES.md`).
+- Foundational docs written and maintained: `ARCHITECTURE.md`, `PERFORMANCE.md`, `SECURITY.md`, `DEVELOPMENT.md`.
+
+### Phase 1 — Native Windows Action Engine ✅
+- Dynamic Windows app discovery (`HKLM`/`HKCU` App Paths, `WindowsApps` aliases, Start Menu `.lnk` via `IShellLinkW`, Uninstall registry, `PATH`) — zero hardcoded app paths.
+- Detached Win32 launcher (`ShellExecuteExW`), `EnumWindows`, verified `focus_window` (`GetForegroundWindow` validation), bounded async `WaitForWindow`, and target/elevation-verified `SendInput` (updated to per-character UTF-16 dispatch with `2 ms` pacing for WinUI 3 apps).
+- `WH_KEYBOARD_LL` push-to-talk key-down & key-up detection with `GetAsyncKeyState` active-only missed-release watchdog, dynamic `Escape` dictation exit, and `RegisterHotKey` UIPI Cancel fallback (`Ctrl+Shift+Escape`).
+- `PlatformAutomation` trait + `PlatformCapabilities` + deterministic fast-path command router + authoritative `SafetyPolicy`.
+- **Phase 1 Benchmarks (`--release`):** `ShellExecuteExW` p50=`46 ms`; engine dispatch p50=`0.001 ms`; WorkingSet=`26.57 MB`.
+
+### Phase 2 — Local Speech Input, VAD & Moonshine ONNX STT ✅
+- `cpal` WASAPI capture (`48 kHz` native negotiation, zero-alloc non-blocking callback, single-retry device recovery, partial-audio disconnect retention, ring-buffer overflow telemetry) -> `BoundedAudioRing` (`ringbuf`) -> `rubato::Fft` `16 kHz` mono resampling + conservative normalization.
+- `SileroVadBackend` (v4, `1.81 MB`, MIT, SHA-256 pinned) + `MoonshineOnnxEngine` (`moonshine-base` INT8 default: `20.5 MB` encoder / `42.4 MB` decoder / `3.76 MB` tokenizer; `moonshine-tiny` INT8 fallback: `7.55 MB` / `19.25 MB`) over dynamic `ort` (`load-dynamic` -> `onnxruntime.dll` v1.28.0).
+- Dedicated `vca-speech-worker` thread supports runtime commands `SpeechJob::{Process, Unload, SwitchConfig}` (`Unload` drops ONNX sessions cleanly from RAM; `SwitchConfig` hot-swaps `moonshine-base` <-> `moonshine-tiny`).
+- Multi-root speech asset resolver (`resolve_speech_models_dir` in `src/config/loader.rs`) checks CWD, `<exe_dir>\models`, `target/{debug,release}` -> repo `models/`, and `%LOCALAPPDATA%\VCA\models`.
+- `VoicePipelineCoordinator` split PTT release lifecycle ensures cancelled speech never leaks into commands.
+- **Phase 2 Release Benchmarks:** Warm Moonshine Base ~1s p50=`63.20 ms` (`rtf=0.066`), ~3s p50=`144.17 ms` (`rtf=0.044`), ~10s p50=`458.47 ms` (`rtf=0.048`); RSS `171.12 MB`.
+
+### Phase 3 — Deterministic Command Engine & Context Resolution ✅
+- `src/intent/parser.rs`: pure Rust fast-path NL parser (`p50 = 0.0040–0.0094 ms`) handling polite lead-ins, filler prefixes, articles, project folder aliases, strict dictation/query literal preservation, and multi-step compound clauses:
+  - Splits on `"then"`, `"and"`, `"next"`, `"after that"`, plus omitted-separator trailing `"then press enter"`.
+  - Also splits on sentence punctuation `". "`, `"; "`, and `", "` when `!starts_with_payload_verb` and both sides satisfy `starts_with_compound_command_verb` (so STT output like `"Open Chrome. Open ChatGPT."` or `"Open Chrome, open ChatGPT."` executes deterministically without invoking an LLM).
+  - Applies CommandMode-only STT phonetic aliases (`normalize_command_stt_aliases`), including `"jammy nine"` -> `"gemini"` and `"charger pretty"` / `"chat g p t"` / `"chat g.p.t."` / `"chat g.p.t"` / `"chat g. p. t."` / `"chat gbt"` / `"chat jpt"` / `"chatgtp"` / `"chad gpt"` -> `"chatgpt"`.
+- Bounded `TaskContext` (`MAX_HISTORY_ENTRIES = 8`, `MAX_FIELD_CHARS = 512`, TTL, `TurnId`, `reset()`) + `ConversationStateMachine` + `ReferenceResolver` (`NeedsClarification` on ambiguity) + generation-stamped `WorkflowCoordinator` (`Resumable` steps across `"Stop"` / `"Continue"`).
+
+### Phase 4 & 4A — Dictation Mode, Window Pinning & COM STA UI Automation ✅
+- Dedicated `COINIT_APARTMENTTHREADED` COM STA worker (`WindowsUiaWorker` on `vca-uia-sta`, lazy `OnceLock`, `sync_channel(16)`, bounded depth/nodes, deadline & `TaskToken` cancellation, kept off `OpenApplication` fast path).
+- `WindowReadinessTracker` + `window.rs` (`ThreadInputAttachment` RAII, `IsWindowEnabled` / UIPI / PID / `exe_path` verification).
+- `EditableControlValidator` + `IdeTargetResolver` (Antigravity IDE, VS Code, Notepad) enforcing enabled/visible/non-read-only/non-password checks and returning `AmbiguousTarget` (`WaitingForUser`) instead of guessing.
+- Phase 4A window identity pinning aborts dependent actions (`TypeText` + `PressKey(Enter)`) if focus is lost mid-workflow; handles WinUI 3 Notepad child-HWND islands cleanly (live verified on unlocked Windows 11 desktop).
+
+### Phase 5 & Unified UIA + CDP Interaction Architecture ✅
+- Full `src/browser/` subsystem (12 files): loopback-only `127.0.0.1` CDP WebSocket actor, dedicated persistent profile (`%LOCALAPPDATA%\VCA\browser-profiles\<browser>`), external logged-in Chrome attach when loopback debugging/extension is available, HTTP/HTTPS-only navigation validation, permanent arbitrary JS blocklist (`Runtime.evaluate`, `Runtime.callFunctionOn`, `Runtime.compileScript`, `Runtime.runScript`, `Page.addScriptToEvaluateOnNewDocument`), semantic AXTree + DOM discovery, pre-action revalidation, password redaction, and `UntrustedDataGuard` quarantine for `ReadPage`.
+- Shared `src/interaction/` layer (`contracts.rs`, `resolver.rs`, `coordinator.rs`, `native_uia.rs`, `browser_cdp.rs`): routes deterministically by foreground/target context across UIA patterns (`Invoke`, `Value`, `SelectionItem`, `Toggle`, `ExpandCollapse`, `Scroll`, modal dialogs `#32770` & `ContentDialog`) and CDP, enforcing contextual `SafetyPolicy` (`Click Cancel` vs `Cancel task`, `Click Don't Save` -> workflow/generation-bound `PendingConfirmation`).
+- **Live `--release` Benchmarks:** WinUI 3 Notepad STA UIA discovery p50=`93.44–112.10 ms`, revalidation p50=`7.44–34.07 ms`; Chrome CDP discovery p50=`2.43 ms`, click p50=`12.46 ms`.
+
+### Phase 6 & Phase 6B — Dual Optional Local Reasoning + Chrome MV3 Native Messaging ✅
+- **Dual `ReasoningProvider` Backends (`src/reasoning/`):**
+  - **`LlamaServerManager` (`llama_server.rs`):** Loopback `llama-server.exe` (`127.0.0.1`, port `18080` -> `127.0.0.1:0`), CPU `-t 4`, `--parallel 1`, `--no-webui`, non-thinking mode (`--reasoning off --reasoning-budget 0`), SSE streaming TTFT + `TaskToken` cancellation, shutdown/`Drop` cleanup. Benchmarked: `Qwen3-1.7B-Q4_K_M` (`6/10` 10-case, p50=`2.78 s`) vs `Qwen3-4B-Q4_K_M` (`9/10` 10-case, `31/52` exact / `52/52` Rust-safe 52-case benchmark, p50=`4.04–6.24 s`).
+  - **`OllamaManager` (`ollama.rs`):** Loopback `127.0.0.1:11434`, configurable `auto_start_ollama`, bounded `ollama_keep_alive` (`"3m"`), HTTP `404` -> `ReasoningError::ModelNotFound`, explicit `OwnedOllamaChild` tracking inside Win32 Job Objects (`CreateJobObjectW` + `TerminateJobObject` on VCA-owned children only — **never kills user-owned external `ollama serve` daemons**), `/api/tags` + `/api/ps` + offline `%OLLAMA_MODELS%\manifests` inventory scanning, and `unload_ollama_model` (`keep_alive: 0`). Benchmarked with `q35-2b-igpu:latest` on Ryzen 5 4600G iGPU (`34/52` (65.4%) exact action match, `52/52` (100%) safe after Rust validator/`SafetyPolicy`, TTFT p50=`602.0 ms`, full p50=`1,786.8 ms`, `26.3 tok/s`, concurrent WASAPI capture verified `0` dropped / `0` overflows).
+- **Provider Parity & Security Gate:** Both providers feed the exact same `#[serde(deny_unknown_fields)]` `ActionProposal` schema (`validator.rs`), bounded `ReasoningContext` (`<= 1024` tokens, max 3 `recent_apps`), `UntrustedDataGuard` injection filter, `ApplicationRegistry` / URL validation, `DictationMode` exclusion, and `SafetyPolicy`. Startup `warm_up` compares against live `active_config.reasoning` (`warm_backend`, `warm_ollama`, `warm_path`) so stale startup warmup errors cannot overwrite a newly selected Ollama model.
+- **Chrome MV3 Extension & Native Messaging Bridge (`extension/`, `src/native_messaging/`, `src/browser/transport.rs`):**
+  - `BrowserTransport` (`ExternalCdpTransport` + `NativeMessagingCdpTransport`) over Windows named pipe `\\.\pipe\vca-chrome-bridge` and stdio `vca.exe nm-host`.
+  - Deterministic RSA-2048 extension ID `appenmknalkpliajihhbmolknikffipc`, Registry key `HKCU\SOFTWARE\Google\Chrome\NativeMessagingHosts\com.vca.bridge` (`vca install-nm-host`), closed protocol (`<= 1 MiB`), redacted logging, internal-page & arbitrary-JS blocklist, Stage 6B.7 disconnect/cancel recovery tests passing (`tests/chrome_bridge_tests.rs`), and Stage 6B.8 15+8 E2E workflow tests passing (`tests/stage6b8_e2e_workflow_tests.rs`).
+  - *Manual prerequisite:* Load `extension/` once in `chrome://extensions` (Developer mode -> Load unpacked) and run `vca chrome-bridge-test --live`.
+
+### Phase 7 & Desktop Polish — Shared `VcaRuntime` & Fluent Dark Win32 GUI ✅
+- **Shared Runtime (`src/runtime/mod.rs`):** `VcaRuntimeHandle` + `spawn_vca_runtime` powers both `vca gui` and `vca listen` with bounded command channels (`COMMAND_CHANNEL_CAPACITY = 64`), atomic `RuntimeSnapshot` + `WM_VCA_RUNTIME_EVENT`, `shutdown_notify` priority handling, dictation secret redaction (`"Dictation input (<N> chars, redacted)"`), `"Heard \"<transcript>\" -> ..."` timeline logging, and clean 9-step shutdown.
+- **Zero-Console-Popup Entry (`src/main.rs`, `src/bin/vca_setup.rs`):** `#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]` + `AttachConsole(ATTACH_PARENT_PROCESS)` prevents terminal window flashes when launched from UI/shortcuts while supporting piped CLI output.
+- **Fluent Dark Native Win32 UI (`src/ui/win32_gui.rs`, `src/ui/settings.rs`):**
+  - Per-Monitor HiDPI v2, `DWMWA_USE_IMMERSIVE_DARK_MODE`, rounded corners, offscreen `BitBlt` double buffering, `BS_OWNERDRAW` buttons, custom toggle switches in Settings, `DT_NOPREFIX` typography.
+  - **`VcaVoiceOverlayPill`:** Non-activating topmost (`WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`, `SW_SHOWNOACTIVATE`) floating bottom-center equalizer pill animated during `Listening` & `Recognizing` without stealing window focus.
+  - **`ACTIVE & AVAILABLE LOCAL MODELS` Card:** Automatic discovery across Speech ONNX (`moonshine-base`, `moonshine-tiny`), Ollama (`/api/tags` + `/api/ps` + `%OLLAMA_MODELS%\manifests`), and local GGUF (`models\llm\*.gguf`) with live **Use / Active / Offload** buttons (`RuntimeCommand::{ActivateModel, OffloadModel { persist: true }}`).
+  - System Tray (`Shell_NotifyIconW`), interactive Safety Confirmation Modal (`VcaConfirmDialogWindow`, never auto-approves), validated Settings editor (`SettingsDraft` rejecting empty `LlamaServer` `model_path` configs and syncing `RuntimeSnapshot::active_config`), and Diagnostics window.
+
+### Phase 8 — Security Audit, Packaging & Data Storage ✅
+- Fixed `ActionKind::OpenFolder` unregistered-path `SafetyPolicy` bypass and verified GUI dictation redaction, Settings integrity, and pipe hardening (`tests/phase8_security_audit_tests.rs`).
+- Native Rust installer/uninstaller (`src/bin/vca_setup.rs`) + staging script (`installer/build_installer_bundle.ps1`) + optional Inno script (`installer/vca.iss`): installs `vca.exe`, `uninstall.exe`, `config/`, `extension/`, and local Speech ONNX assets to `%LOCALAPPDATA%\Programs\VCA` without bundling multi-GB LLMs, preserves user config across upgrades, and registers Start Menu shortcuts, Uninstall entry, and Chrome NM host (`HKCU`).
+- **Zero SQLite Data Storage Map:**
+  - Config/Active model: `config/local.toml` (when running in repo) or `%APPDATA%\VCA\config.toml` (installed).
+  - Custom folders: `config/applications.toml` or `%APPDATA%\VCA\applications.toml`.
+  - Speech ONNX & GGUF models: `./models/` or `%LOCALAPPDATA%\VCA\models/`.
+  - Ollama models: `%OLLAMA_MODELS%` (`D:\ollama\models` on this machine, or `%USERPROFILE%\.ollama\models`).
+  - Logs: `%LOCALAPPDATA%\VCA\logs\`.
+
+---
+
+## 4. Verified Test Suite (As of Commit `f018675`)
+
+| Check / Test Target | Result | Notes |
+|---|---|---|
+| `src/lib.rs` unit tests | **250 passed** | Zero mocks touching real hardware |
+| `src/bin/vca_setup.rs` unit tests | **1 passed** | Installer CLI / path resolution |
+| `browser_adversarial_tests` | **17 passed** | |
+| `cancellation_tests` | **1 passed** | |
+| `chrome_bridge_tests` | **9 passed** | Pipe / NM / disconnect / cancel recovery |
+| `context_tests` | **4 passed** | |
+| `intent_tests` | **4 passed** | |
+| `latency_tests` | **2 passed** | |
+| `phase3_integration_tests` | **18 passed** | |
+| `phase4_integration_tests` | **18 passed** | |
+| `phase5_integration_tests` | **6 passed** | |
+| `phase7_runtime_ui_tests` | **5 passed** | GUI HWND smoke, voice cycle, model Switch/Offload, empty GGUF adoption |
+| `phase8_security_audit_tests` | **2 passed** | OpenFolder policy, Settings integrity, redaction |
+| `reasoning_adversarial_tests` | **9 passed** | Prompt injection, schema abuse, timeout/crash |
+| `reasoning_safety_tests` | **8 passed** | Dictation exclusion, registry/SafetyPolicy |
+| `safety_adversarial_tests` | **9 passed** | |
+| `safety_tests` | **3 passed** | |
+| `speech_tests` | **10 passed** | |
+| `stage6b8_e2e_workflow_tests` | **2 passed** | 15 core + 8 edge E2E workflows |
+| `unified_integration_tests` | **9 passed** | |
+| `unified_safety_tests` | **7 passed** | |
+| `windows_integration` | **1 passed, 10 ignored** | 10 live hardware/desktop tests are `#[ignore]` opt-in |
+| **TOTAL (`cargo test -j 2`)** | **395 passed, 0 failed, 10 ignored** | Run cleanly with `cargo fmt --all -- --check` & `cargo clippy --all-targets -j 2 -- -D warnings` (0 warnings) |
+
+Additional verified runtime checks on latest code (`f018675`):
+- `cargo build -j 2 --bin vca`: passed
+- `.\target\debug\vca.exe status | Out-String`: exited `0` (`Speech: Ready (Moonshine base int8)`, `Reasoning: Ready (ollama: q35-2b-igpu:latest)`, `Discovered Models: 9 local`, `Apps: 8`)
+- `.\target\debug\vca.exe gui --smoke-ms 250 | Out-String`: exited `0` (`Starting VCA Desktop GUI v0.1.0`)
+
+---
+
+## 5. Full Repository File Inventory
+
+### Source Tree (`85` `.rs` files in `src/`)
+
+```text
+src/
+├── lib.rs
+├── main.rs                          WINDOWS_GUI subsystem + parent console attach + 21 CLI subcommands / NM auto-entry
+├── audio/
+│   ├── capture.rs                   WASAPI capture, format negotiation, overflow telemetry
+│   ├── mod.rs
+│   ├── resampler.rs                 rubato::Fft 16 kHz mono resampler & normalization
+│   └── ring_buffer.rs               BoundedAudioRing lock-free ring
+├── automation/
+│   ├── application.rs               ApplicationRegistry — dynamic Windows app & folder discovery
+│   ├── controls.rs                  EditableControlValidator
+│   ├── ide.rs                       IdeTargetResolver (Antigravity IDE, VS Code, Notepad)
+│   ├── mod.rs
+│   ├── platform.rs                  PlatformAutomation trait + PlatformCapabilities
+│   ├── readiness.rs                 WindowReadinessTracker
+│   └── windows/
+│       ├── discovery.rs             EnumWindows app window discovery
+│       ├── hotkey.rs                WH_KEYBOARD_LL + RegisterHotKey UIPI fallback
+│       ├── input.rs                 Per-char UTF-16 SendInput (2 ms pacing), hardened UIPI checks
+│       ├── launcher.rs              ShellExecuteExW detached launcher
+│       ├── mod.rs
+│       ├── uia.rs                   WindowsUiaWorker COM STA, full pattern execution
+│       └── window.rs                ThreadInputAttachment RAII, focus_window, IsWindowEnabled
+├── bin/
+│   └── vca_setup.rs                 Native Rust Windows installer / uninstaller (WINDOWS_GUI)
+├── browser/
+│   ├── browser_manager.rs           Chrome launch/attach, DevToolsActivePort discovery
+│   ├── client.rs                    CDP WebSocket actor
+│   ├── connection.rs                WebSocket lifecycle
+│   ├── controller.rs                BrowserController, BrowserTransport routing, recovery
+│   ├── discovery.rs                 Loopback CDP discovery
+│   ├── errors.rs                    BrowserError hierarchy
+│   ├── interaction.rs               AXTree+DOM discovery, pre-action revalidation
+│   ├── mod.rs
+│   ├── models.rs                    BrowserTarget, BrowserTargetIdentity
+│   ├── navigation.rs                build_search_url, navigate, HTTP/HTTPS validation
+│   ├── readiness.rs                 BrowserReadinessWaiter
+│   ├── targets.rs                   Tab enumeration, target selection
+│   └── transport.rs                 BrowserTransport trait (ExternalCdpTransport + NativeMessagingCdpTransport)
+├── config/
+│   ├── loader.rs                    Multi-root model/config resolution & %APPDATA%\VCA\config.toml persistence
+│   ├── mod.rs
+│   └── schema.rs                    GeneralConfig, SpeechConfig, ReasoningConfig (Ollama + LlamaServer)
+├── conversation/
+│   ├── context.rs                   TaskContext, ConversationStateMachine
+│   ├── dictation.rs                 DictationMode isolation & DictationSessionManager
+│   ├── mod.rs
+│   └── state.rs                     ConversationTurn, TurnId, TTL
+├── diagnostics/
+│   ├── logging.rs                   tracing init + NM/session redaction helpers
+│   ├── metrics.rs                   StageTimestamps, Win32 memory & CPU delta telemetry
+│   └── mod.rs
+├── execution/
+│   ├── action.rs                    Authoritative ActionKind enum & KeyChord parser
+│   ├── cancellation.rs              TaskToken, generation-stamped cancellation
+│   ├── engine.rs                    ExecutionEngine, CDP vs UIA/native dispatch
+│   ├── mod.rs
+│   ├── result.rs                    TaskReport, StepOutcome
+│   └── workflow.rs                  WorkflowCoordinator, pinned workflow execution
+├── intent/
+│   ├── mod.rs
+│   └── parser.rs                    Deterministic NL parser, compound splitting, CommandMode STT aliases (<0.01 ms)
+├── interaction/
+│   ├── browser_cdp.rs               CDP InteractionBackend
+│   ├── contracts.rs                 TargetDescriptor, InteractionBackend trait
+│   ├── coordinator.rs               InteractionCoordinator, OS foreground-aware routing
+│   ├── mod.rs
+│   ├── native_uia.rs                NativeUiaBackend, full UIA pattern execution
+│   └── resolver.rs                  TargetResolver, ambiguity detection
+├── native_messaging/
+│   ├── host.rs                      Stdio 4-byte LE framing <-> named pipe \\.\pipe\vca-chrome-bridge
+│   ├── mod.rs
+│   └── protocol.rs                  Versioned v1 NmRequest/NmResponse & origin/JS guards
+├── planner/
+│   ├── mod.rs
+│   ├── session.rs                   VcaSession, handle_utterance, try_reasoning_fallback, AI submit enrichment
+│   └── voice.rs                     VoicePipelineCoordinator
+├── reasoning/
+│   ├── action_proposal.rs           ProposedActionKind (29 variants), ProposedArguments, ActionProposal
+│   ├── context.rs                   Bounded ReasoningContext & system prompt builder (<= 1024 tokens)
+│   ├── contracts.rs                 ReasoningProvider trait, ReasoningConfig, ReasoningError
+│   ├── eval.rs                      Reproducible 52-case benchmark harness (`vca reasoning-eval`)
+│   ├── llama_server.rs              LlamaServerManager (`llama-server.exe` loopback CPU child)
+│   ├── mod.rs                       `build_reasoning_provider`, `probe_ollama_inventory`, `unload_ollama_model`
+│   ├── ollama.rs                    OllamaManager (`127.0.0.1:11434`), Job-object child cleanup, manifest scanner
+│   ├── schema.rs                    Strict JSON schema (`additionalProperties: false`)
+│   └── validator.rs                 `validate_proposal_json`, `validate_proposal_with_registry`, ordering normalization
+├── resolver/
+│   ├── mod.rs
+│   └── reference.rs                 ReferenceResolver (browser/app/destination/query/repeat/clarify)
+├── runtime/
+│   └── mod.rs                       Shared VcaRuntime coordinator, Model inventory/Use/Offload, warm_up guard
+├── safety/
+│   ├── mod.rs
+│   ├── policy.rs                    SafetyPolicy (Safe/Confirm/Blocked + OpenFolder/dialog guards), UntrustedDataGuard
+│   └── risk.rs                      RiskLevel & InteractionRisk enums
+├── speech/
+│   ├── engine.rs                    Speech recognition orchestration
+│   ├── mod.rs
+│   ├── model_manager.rs             Model download & SHA-256 verification
+│   ├── vad.rs                       Silero VAD v4 wrapper
+│   └── worker.rs                    vca-speech-worker thread (`Process` / `Unload` / `SwitchConfig`)
+└── ui/
+    ├── mod.rs                       Public UI entry (`launch_native_desktop_ui`)
+    ├── settings.rs                  SettingsDraft validation, TOML save, HKCU Run startup registration
+    └── win32_gui.rs                 Fluent Dark Win32 GUI, BitBlt, tray, overlay pill, model cards, dialogs
+```
+
+### Tests (`20` files), Extension, & Installer
+
+- `tests/`: `browser_adversarial_tests.rs`, `cancellation_tests.rs`, `chrome_bridge_tests.rs`, `context_tests.rs`, `intent_tests.rs`, `latency_tests.rs`, `phase3_integration_tests.rs`, `phase4_integration_tests.rs`, `phase5_integration_tests.rs`, `phase7_runtime_ui_tests.rs`, `phase8_security_audit_tests.rs`, `reasoning_adversarial_tests.rs`, `reasoning_safety_tests.rs`, `safety_adversarial_tests.rs`, `safety_tests.rs`, `speech_tests.rs`, `stage6b8_e2e_workflow_tests.rs`, `unified_integration_tests.rs`, `unified_safety_tests.rs`, `windows_integration.rs` (plus `tests/common/mod.rs`).
+- `extension/`: `manifest.json`, `background.js`, `popup.html`, `popup.js`, `README.md`.
+- `installer/`: `build_installer_bundle.ps1`, `vca.iss`.
+
+---
+
+## 6. `Cargo.toml` Dependencies (Authoritative)
+
+```toml
+[dependencies]
+clap = { version = "4.5", features = ["derive"] }
+tokio = { version = "1.54", features = ["rt-multi-thread", "sync", "macros", "time", "io-util", "io-std", "fs", "signal", "process", "net"] }
+tokio-util = "0.7"
+futures-util = "0.3"
+tokio-tungstenite = "0.28"
+url = "2.5"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+toml = "1.2"
+anyhow = "1.0"
+thiserror = "2.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+winreg = "0.56"
+cpal = "0.18"
+ringbuf = "0.6"
+rubato = "5.1"
+hound = "3.5"
+ort = { version = "2.0.0-rc.13", default-features = false, features = ["load-dynamic"] }
+transcribe-rs = { version = "0.3.12", features = ["onnx", "vad-silero"] }
+reqwest = { version = "0.13", default-features = false, features = ["native-tls"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.62.2", features = [
+    "Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi",
+    "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage", "Win32_System_Console",
+    "Win32_System_DataExchange", "Win32_System_JobObjects",
+    "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Ole",
+    "Win32_System_ProcessStatus", "Win32_System_Registry", "Win32_System_Threading",
+    "Win32_UI_Controls", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging",
+] }
+uiautomation = "0.25.3"
 ```
 
 ---
 
-## 3. Completed Implementation (Phases 0–8 + Desktop Polish)
+## 7. Authoritative Execution Primitives & Reasoning Schema
 
-### Phase 0 — Architecture & License Audit ✅
-- Audited Ryzen 5 4600G hardware profile, 87 transitive Rust crates ([`docs/LICENSES.md`](docs/LICENSES.md)), and foundational docs ([`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md), [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md), [`docs/SECURITY.md`](docs/SECURITY.md), [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md)).
+### Execution Engine `ActionKind` Variants (`src/execution/action.rs`)
+- **Application & Window:** `OpenApplication`, `CloseApplication`, `FocusApplication`, `FocusControl`, `WaitForWindow`
+- **Files / Folders:** `OpenFolder`, `OpenFile`
+- **Browser / Web:** `SearchWeb`, `NavigateBrowser`, `BrowserNewTab`, `BrowserSwitchTab`, `BrowserCloseTab`, `BrowserNavigateBack`, `BrowserNavigateForward`, `BrowserReload`, `BrowserFocusElement`, `ReadPage`, `WaitForElement`
+- **Desktop / UI Interaction:** `ClickElement`, `ToggleControl`, `SelectOption`, `ExpandCollapseControl`, `TypeText`, `PressKey`, `Scroll`, `SubmitPrompt`
+- **Session & Dictation:** `EnterDictation`, `ExitDictation`, `CancelTask`
+- **Guarded High-Risk / Blocked Primitives (never proposed by LLM):** `DeletePath`, `OverwriteFile`, `RunShellCommand`, `ModifySecuritySetting`, `ExternalPurchaseOrSend`
 
-### Phase 1 — Native Windows Action Engine ✅
-- Dynamic Windows app discovery (`HKLM`/`HKCU` App Paths, WindowsApps aliases, Start Menu `.lnk`, Uninstall registry, `PATH`) — zero hardcoded paths.
-- Detached Win32 launcher (`ShellExecuteExW`), `EnumWindows`, verified `focus_window` (`GetForegroundWindow` check), bounded `WaitForWindow`, and target/elevation-verified per-character `SendInput` (`2 ms` pacing for WinUI 3 apps).
-- Native `WH_KEYBOARD_LL` global Push-to-Talk (`Ctrl+Space`), `RegisterHotKey` UIPI Cancel (`Ctrl+Shift+Escape`), and dynamic `Escape` dictation exit.
+### `ProposedActionKind` (29 Variants Available to Local Reasoning, `src/reasoning/action_proposal.rs`)
+`open_application`, `close_application`, `focus_application`, `focus_control`, `open_folder`, `type_text`, `search_web`, `navigate_browser`, `click_element`, `press_key`, `scroll`, `wait_for_window`, `wait_for_element`, `select_option` (alias `select_control`), `expand_collapse_control`, `toggle_control`, `browser_new_tab`, `browser_switch_tab`, `browser_close_tab`, `browser_navigate_back`, `browser_navigate_forward`, `browser_reload`, `browser_focus_element`, `read_page`, `submit_prompt`, `cancel_task`, `continue_workflow`, `enter_dictation`, `exit_dictation`.
 
-### Phase 2 — Local Speech Capture, VAD & Moonshine ONNX STT ✅
-- `cpal` WASAPI capture (`48 kHz` native negotiation) -> lock-free `BoundedAudioRing` -> `rubato::Fft` `16 kHz` mono resampling.
-- `SileroVadBackend` (v4, `1.81 MB`, MIT) + `MoonshineOnnxEngine` (`moonshine-base` and `moonshine-tiny` INT8) over dynamic `ort` (`onnxruntime.dll` v1.28.0) on dedicated `vca-speech-worker` thread.
-- Speech worker supports dynamic runtime `Process`, `Unload` (drops ONNX sessions to reclaim RAM cleanly), and `SwitchConfig` (`moonshine-base` <-> `moonshine-tiny`), plus multi-root model path resolution (`./models`, `<exe_dir>\models`, `%LOCALAPPDATA%\VCA\models`).
-- `VoicePipelineCoordinator` split PTT release lifecycle ensures cancelled speech never leaks into commands.
-
-### Phase 3 — Deterministic Parser, Context & Workflows ✅
-- Fast-path `DeterministicParser` ([`src/intent/parser.rs`](src/intent/parser.rs), `< 0.01 ms` warm) handles polite lead-ins, filler prefixes, articles, project folder aliases, ordered compound chains (`"then"`, `"and"`, `". "`, `"; "`, `", "` between command verbs), and CommandMode-only STT phonetic aliases (including `"jammy nine"` -> `"gemini"`, `"charger pretty"` / `"chat g.p.t."` / `"chat gbt"` / `"chat jpt"` / `"chatgtp"` / `"chad gpt"` -> `"chatgpt"`).
-- Bounded `TaskContext` (`MAX_HISTORY_ENTRIES = 8`), `ConversationStateMachine`, `ReferenceResolver` (`NeedsClarification` on ambiguity), `WorkflowCoordinator` (generation-stamped `Resumable` steps), and strict `DictationMode` literal isolation.
-
-### Phase 4 & Unified Interaction — Windows COM STA UIA + CDP Routing ✅
-- Dedicated `COINIT_APARTMENTTHREADED` COM STA worker (`WindowsUiaWorker` on `vca-uia-sta`) supporting buttons, edits, checkboxes, radios, combos, lists, menus, tabs, scrolls, and modal popups (`#32770`, WinUI `ContentDialog`, `GW_ENABLEDPOPUP`).
-- Window identity pinning prevents stale `TypeText` / `PressKey(Enter)` dispatch if focus shifts mid-workflow.
-- Shared `InteractionBackend` / `InteractionCoordinator` routes deterministically between `NativeUiaBackend` and `BrowserCdpBackend` with strict context-aware `SafetyPolicy` checks.
-
-### Phase 5 & Phase 6 Chrome Bridge — CDP + MV3 Native Messaging ✅
-- Loopback-only (`127.0.0.1`) CDP automation with dedicated persistent automation profile (`%LOCALAPPDATA%\VCA\browser-profiles\<browser>`), JS injection blocklist (`Runtime.evaluate`, etc.), and `UntrustedDataGuard` quarantine for `ReadPage`.
-- Chrome MV3 extension (`extension/`, pinned RSA-2048 ID `appenmknalkpliajihhbmolknikffipc`) + Named Pipe bridge (`\\.\pipe\vca-chrome-bridge`) + stdio host (`vca nm-host`, `vca install-nm-host`).
-- Stage 6B.7 hardening verified cleanly across offline pipe/disconnect/cancellation tests (`tests/chrome_bridge_tests.rs`).
-
-### Phase 6 & Phase 6B — Optional Dual Local Reasoning (`OllamaManager` + `LlamaServerManager`) ✅
-- Shared `ReasoningProvider` trait implemented by both:
-  - **`OllamaManager` (`src/reasoning/ollama.rs`):** Loopback `127.0.0.1:11434`, configurable `auto_start_ollama`, bounded `ollama_keep_alive` (`"3m"`), HTTP `404` -> `ReasoningError::ModelNotFound`, explicit `OwnedOllamaChild` tracking inside Win32 Job Objects (`CreateJobObjectW` + `TerminateJobObject` on VCA-owned children only — never kills user-owned external `ollama serve` daemons), plus `/api/tags`, `/api/ps`, offline `%OLLAMA_MODELS%\manifests` scanning, and explicit `unload_ollama_model` (`keep_alive: 0`). Benchmarked with `q35-2b-igpu:latest` on Ryzen 5 4600G iGPU (`34/52` exact, `52/52` safe after Rust gate, `p50 = 1.79 s`).
-  - **`LlamaServerManager` (`src/reasoning/llama_server.rs`):** Loopback CPU `llama-server.exe` (`n_threads = 4`, `--parallel 1`, non-thinking mode), benchmarked with `Qwen3-4B-Q4_K_M.gguf` and `Qwen3-1.7B-Q4_K_M.gguf`.
-- Both backends share identical `#[serde(deny_unknown_fields)]` `ActionProposal` JSON schema, `ApplicationRegistry` / URL entity validation, `UntrustedDataGuard` injection filtering, `DictationMode` exclusion, and `SafetyPolicy` gating.
-- Startup `warm_up` task compares against current `active_config.reasoning` (`warm_backend`, `warm_ollama`, `warm_path`) so a stale startup failure never overwrites a newly activated Ollama model or logs false `Optional reasoning offline` warnings.
-
-### Phase 7 & Desktop Polish — Shared `VcaRuntime` + Fluent Dark Win32 GUI (`src/runtime/`, `src/ui/`) ✅
-- **No Console Flash:** Both `vca.exe` and `vca_setup.exe` use `#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]` + `AttachConsole(ATTACH_PARENT_PROCESS)` so GUI launches open zero console/PowerShell windows while CLI usage still prints to terminal/pipes.
-- **Fluent Dark Native Win32 UI (`src/ui/win32_gui.rs`):**
-  - HiDPI Per-Monitor v2, `DWMWA_USE_IMMERSIVE_DARK_MODE`, rounded corners, offscreen `BitBlt` double buffering, `BS_OWNERDRAW` rounded buttons, custom toggle switches in Settings, and ClearType typography (`DT_NOPREFIX`).
-  - **`VcaVoiceOverlayPill`:** Non-activating topmost (`WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`, `SW_SHOWNOACTIVATE`) floating bottom-center equalizer pill that animates live audio/listening motion during `Listening` / `Recognizing` without stealing foreground focus.
-  - **Active & Available Local Models Panel (`ACTIVE & AVAILABLE LOCAL MODELS`):** Automatically discovers local Speech ONNX (`moonshine-base`, `moonshine-tiny`), Ollama (`/api/tags` + `/api/ps` + `%OLLAMA_MODELS%\manifests`), and GGUF (`models\llm\*.gguf`) models (`9 local` discovered on this host), with live **Use / Active / Offload** actions (`RuntimeCommand::ActivateModel` & `OffloadModel { persist: true }`).
-  - Interactive System Tray (`Shell_NotifyIconW`), Settings editor (`SettingsDraft` rejecting invalid `LlamaServer` + empty `model_path` configs and syncing `RuntimeSnapshot::active_config`), modal Confirmation dialog (`VcaConfirmDialogWindow`, never auto-approves), Diagnostics window, and `"Heard \"<transcript>\" -> ..."` timeline logging with dictation secret redaction.
-
-### Phase 8 — Security Audit, Release Installer & Data Storage (`src/bin/vca_setup.rs`, `tests/phase8_security_audit_tests.rs`) ✅
-- Fixed `ActionKind::OpenFolder` unregistered-path `SafetyPolicy` bypass and verified dictation redaction, Settings integrity, and pipe safeguards.
-- **Zero SQLite / Zero Cloud Dependencies — Data & Model Locations:**
-  - App config & Settings: `config/local.toml` (when running from repo/portable folder) or `%APPDATA%\VCA\config.toml` (installed builds).
-  - Custom project folders: `config/applications.toml` or `%APPDATA%\VCA\applications.toml`.
-  - Speech ONNX & GGUF models: `./models/` (`%LOCALAPPDATA%\VCA\models\` fallback).
-  - Ollama models: `%OLLAMA_MODELS%` (`D:\ollama\models` on this machine, or `%USERPROFILE%\.ollama\models`).
-  - Logs: `%LOCALAPPDATA%\VCA\logs\`.
-- Native Windows installer/uninstaller (`vca_setup.exe`) + staging script (`installer/build_installer_bundle.ps1`) deploy `vca.exe`, `config/`, `extension/`, and speech ONNX assets into `%LOCALAPPDATA%\Programs\VCA` without copying multi-GB LLMs, preserving user config across upgrades.
+### Mandatory Execution Flow
+```text
+Voice / Text Input
+  -> DeterministicParser (src/intent/parser.rs, < 0.01 ms warm)
+  -> ReferenceResolver (src/resolver/reference.rs, < 0.02 ms warm)
+  -> [Optional Phase 6 Fallback ONLY on non-dictation Unresolved]
+     OllamaManager (127.0.0.1:11434) or LlamaServerManager (127.0.0.1)
+  -> Strict #[serde(deny_unknown_fields)] JSON Schema + UntrustedDataGuard + Registry/URL validation
+  -> ReferenceResolver
+  -> SafetyPolicy (Safe / Confirm / Blocked + workflow/generation-bound PendingConfirmation)
+  -> WorkflowCoordinator (TaskToken + generation pinning)
+  -> ExecutionEngine (WindowsPlatform / WindowsUiaWorker / BrowserController)
+```
 
 ---
 
-## 4. Current Source & Test Inventory
+## 8. Configuration Architecture (`config/default.toml` & User Persistence)
 
-- **Source files:** `85` Rust modules in `src/` (`src/bin/vca_setup.rs`, `src/runtime/mod.rs`, `src/ui/{mod.rs, settings.rs, win32_gui.rs}`, `src/reasoning/` 9 files, `src/native_messaging/` 3 files, `src/browser/` 12 files, `src/interaction/` 6 files, `src/automation/` 13 files, `src/speech/` 5 files, `src/audio/` 4 files, `src/execution/` 6 files, `src/conversation/` 4 files, `src/config/` 3 files, `src/diagnostics/` 3 files, `src/safety/` 3 files, `src/intent/` 2 files, `src/planner/` 3 files, `src/resolver/` 2 files, `src/lib.rs`, `src/main.rs`).
-- **Integration test files:** `20` files in `tests/`:
-  `browser_adversarial_tests.rs`, `cancellation_tests.rs`, `chrome_bridge_tests.rs`, `context_tests.rs`, `intent_tests.rs`, `latency_tests.rs`, `phase3_integration_tests.rs`, `phase4_integration_tests.rs`, `phase5_integration_tests.rs`, `phase7_runtime_ui_tests.rs`, `phase8_security_audit_tests.rs`, `reasoning_adversarial_tests.rs`, `reasoning_safety_tests.rs`, `safety_adversarial_tests.rs`, `safety_tests.rs`, `speech_tests.rs`, `stage6b8_e2e_workflow_tests.rs`, `unified_integration_tests.rs`, `unified_safety_tests.rs`, `windows_integration.rs`.
-
-### Latest Verified Automated Results (Post-Final Code Edit)
-
-| Check | Result | Notes |
-|---|---|---|
-| `cargo fmt --all -- --check` | **PASSED** (`0` errors) | Run cleanly across workspace |
-| `cargo clippy --all-targets -j 2 -- -D warnings` | **PASSED** (`0` warnings) | `-j 2` avoids Windows 16 GB pagefile exhaustion (`os error 1455`) |
-| `cargo test -j 2` | **395 passed, 0 failed, 10 ignored** | `250` lib + `1` `vca_setup` + `143` non-Win-opt-in integration tests + `1` default `windows_integration` test; `10` live hardware/desktop tests in `windows_integration.rs` are `#[ignore]` |
-| `cargo build -j 2 --bin vca` | **PASSED** | Debug binary built cleanly |
-| `target\debug\vca.exe status` | **PASSED (`exit 0`)** | Verified `Speech: Ready (Moonshine base int8)`, `Reasoning: Ready (ollama: q35-2b-igpu:latest)`, `Discovered Models: 9 local`, `Apps: 8` |
-| `target\debug\vca.exe gui --smoke-ms 250` | **PASSED (`exit 0`)** | Verified Win32 GUI + tray + overlay startup & clean shutdown |
+Tracked defaults (`config/default.toml`) keep reasoning opt-in (`enabled = false`). Installed builds load/persist `%APPDATA%\VCA\config.toml`; repo runs check `config/local.toml` before `config/default.toml`.
+Key reasoning defaults & fields (`src/config/schema.rs`):
+- `enabled = false`, `backend = "llama_server"` (supports `"ollama"` / `"llama_server"`), `model_path = ""`, `ollama_endpoint = "http://127.0.0.1:11434"`, `ollama_model = "q35-2b-igpu:latest"`, `auto_start_ollama = true`, `ollama_keep_alive = "3m"`, `n_threads = 4`, `parallel_requests = 1`, `ctx_size = 2048`, `max_tokens = 256–512`, `request_timeout_ms = 8000`, `warm_up = true`, `non_thinking_mode = true`.
 
 ---
 
-## 5. Remaining Manual / Post-Delivery Steps
+## 9. Known Deferred Limitations & Standing Constraints
 
-1. **Refresh Release & Installed Binaries (when user exits running `vca.exe`):**
-   Exit any active VCA window/tray instance (`PID 20156` if still running), then run:
-   ```powershell
-   cargo build --release
-   powershell -ExecutionPolicy Bypass -File installer\build_installer_bundle.ps1
-   .\target\release\vca_setup.exe install --quiet
-   ```
-2. **One-Time Normal Chrome Extension Load:**
-   In `chrome://extensions`, turn on **Developer mode** -> **Load unpacked** -> select `extension/` (ID `appenmknalkpliajihhbmolknikffipc`), then run `vca chrome-bridge-test --live` to complete live normal-profile browser verification.
-3. **Optional Post-v0.1.0 Future Work:**
-   - Linux `#[cfg(target_os = "linux")]` backend (`X11` / Wayland portals).
-   - GitHub/Google multi-tab SPA focus & Memory Saver discarded-tab recovery edge cases (deferred by design).
+### Documented Deferred Limitations (Unchanged)
+1. **Multi-tab GitHub/Google SPA search focus:** Complex background-tab DOM focus mismatches in multi-tab sessions remain deferred.
+2. **Chrome Memory Saver discarded tabs:** `Page.enable` stalls on discarded tabs in complex multi-tab sessions remain deferred.
+3. **Future Linux Backend:** `#[cfg(target_os = "linux")]` (`X11` / Wayland portals) deferred post-v0.1.0.
+
+### Non-Negotiable Engineering & Safety Rules
+- Deterministic parser stays primary (`< 1 ms`); reasoning never runs in `DictationMode` and never authorizes actions.
+- `#[serde(deny_unknown_fields)]` on all reasoning proposals; all web/UIA/clipboard/model data is untrusted (`UntrustedDataGuard`).
+- Loopback-only (`127.0.0.1`) for Ollama, `llama-server`, and CDP; never expose LAN ports, never inject arbitrary JS, never run arbitrary shell commands, never weaken `SafetyPolicy` or confirmation binding.
+- Never silently install Chrome extensions, download models on startup, or terminate user-owned external processes (VCA tracks only `OwnedOllamaChild` via Win32 Job Objects).
+- Always run `cargo clippy --all-targets -j 2` / `cargo test -j 2` on 16 GB Windows hosts to avoid pagefile exhaustion (`os error 1455`).
+
+---
+
+## 10. Key Reference & Documentation Links
+
+- [`README.md`](file:///d:/SIDE%20PROJECTS/VCA/README.md) — Overview & Quick Start
+- [`docs/ARCHITECTURE.md`](file:///d:/SIDE%20PROJECTS/VCA/docs/ARCHITECTURE.md) — Full 10-stage pipeline, UIA/CDP, Reasoning, Bridge & UI architecture
+- [`docs/PHASE_6B_VALIDATION.md`](file:///d:/SIDE%20PROJECTS/VCA/docs/PHASE_6B_VALIDATION.md) — Ollama lifecycle, 52-case comparison benchmark & audio probe results
+- [`docs/PHASE_7_UI.md`](file:///d:/SIDE%20PROJECTS/VCA/docs/PHASE_7_UI.md) — Fluent Dark Win32 UI, Tray, `VcaVoiceOverlayPill`, Model Inventory & 9-step shutdown
+- [`docs/INSTALLATION.md`](file:///d:/SIDE%20PROJECTS/VCA/docs/INSTALLATION.md) — `vca_setup.exe`, storage locations (zero SQLite), and Chrome extension steps
+- [`docs/SECURITY.md`](file:///d:/SIDE%20PROJECTS/VCA/docs/SECURITY.md) — Safety matrix, CDP/NM security perimeter & Phase 8 audit fixes
+- [`docs/PERFORMANCE.md`](file:///d:/SIDE%20PROJECTS/VCA/docs/PERFORMANCE.md) — Ryzen 5 4600G benchmarks across Phases 1–8
+- [`docs/RELEASE_CHECKLIST.md`](file:///d:/SIDE%20PROJECTS/VCA/docs/RELEASE_CHECKLIST.md) — Automated gates, deliverable paths & remaining manual Chrome verification
+- [`docs/DEVELOPMENT.md`](file:///d:/SIDE%20PROJECTS/VCA/docs/DEVELOPMENT.md) & [`docs/TESTING_PROMPTS.md`](file:///d:/SIDE%20PROJECTS/VCA/docs/TESTING_PROMPTS.md) — Build, CLI, and interactive QA prompts
+- [`docs/FINAL_DEVELOPMENT_AUDIT.md`](file:///D:/SIDE%20PROJECTS/VCA/docs/FINAL_DEVELOPMENT_AUDIT.md) — Historical Stage 0 baseline snapshot & completion note
+- [`docs/ROADMAP.md`](file:///D:/SIDE%20PROJECTS/VCA/docs/ROADMAP.md) — Full Phase 0–8 completion tracker
