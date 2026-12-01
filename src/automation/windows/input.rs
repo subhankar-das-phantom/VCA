@@ -125,6 +125,8 @@ pub fn sanitize_dictation_text(text: &str) -> String {
 
 /// Inserts literal text via Win32 Unicode `SendInput`.
 /// Sanitizes CR/LF newlines into spaces so dictation never accidentally triggers `Enter` submit.
+/// Dispatches one character at a time with a brief yield so modern XAML/WinUI 3 inputs
+/// (such as Windows 11 Notepad) do not drop or repeat characters under burst load.
 pub fn type_text(text: &str, expected_target: Option<&WindowQuery>) -> Result<(), AutomationError> {
     verify_foreground_target(expected_target)?;
 
@@ -133,13 +135,21 @@ pub fn type_text(text: &str, expected_target: Option<&WindowQuery>) -> Result<()
         return Ok(());
     }
 
-    let mut inputs = Vec::with_capacity(sanitized.len() * 2);
-    for unit in sanitized.encode_utf16() {
-        inputs.push(unicode_key_input(unit, false));
-        inputs.push(unicode_key_input(unit, true));
+    let mut chars = sanitized.chars().peekable();
+    let mut utf16_buf = [0u16; 2];
+    let mut char_inputs = Vec::with_capacity(4);
+    while let Some(ch) = chars.next() {
+        char_inputs.clear();
+        for &mut unit in ch.encode_utf16(&mut utf16_buf) {
+            char_inputs.push(unicode_key_input(unit, false));
+            char_inputs.push(unicode_key_input(unit, true));
+        }
+        dispatch_send_input(&char_inputs)?;
+        if chars.peek().is_some() {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
     }
-
-    dispatch_send_input(&inputs)
+    Ok(())
 }
 
 /// Explicitly submits the focused prompt via `Enter`, guarded by `verify_foreground_target`.

@@ -1,0 +1,1627 @@
+use crate::audio::capture::{AudioCaptureBackend, CpalAudioCapture};
+use crate::automation::application::ApplicationRegistry;
+use crate::automation::platform::PlatformAutomation;
+use crate::browser::BrowserController;
+use crate::config::{
+    ReasoningBackend, VcaConfig, resolve_user_config_save_path, save_vca_config_to,
+};
+use crate::conversation::ConversationState;
+use crate::execution::action::{ActionKind, ExecutionLifecycle};
+use crate::execution::cancellation::CancellationController;
+use crate::execution::result::TaskReport;
+use crate::intent::{DeterministicParser, ParsedIntent};
+use crate::native_messaging::{NativeMessagingBridgeClient, native_messaging_manifest_path};
+use crate::planner::session::PendingConfirmation;
+use crate::planner::{
+    PreparedSpeechRelease, VcaSession, VoiceCycleResult, VoicePipelineCoordinator,
+};
+use crate::reasoning::{
+    ReasoningProvider, build_reasoning_provider, inspect_ollama_inventory, unload_ollama_model,
+};
+use crate::speech::{SpeechError, SpeechJobOutcome, SpeechPipelineWorker, inspect_models};
+use serde::Serialize;
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
+
+pub const COMMAND_CHANNEL_CAPACITY: usize = 64;
+pub const EVENT_CHANNEL_CAPACITY: usize = 128;
+const MAX_ACTIVITY_ENTRIES: usize = 100;
+const MAX_ERROR_ENTRIES: usize = 32;
+
+/// Authoritative high-level state displayed by both CLI status and native Win32 GUI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimePhase {
+    Idle,
+    Listening,
+    Recognizing,
+    Interpreting,
+    WaitingForApplication,
+    Executing,
+    ConfirmationRequired,
+    Completed,
+    Cancelled,
+    Failed,
+}
+
+impl RuntimePhase {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Idle => "Idle",
+            Self::Listening => "Listening",
+            Self::Recognizing => "Recognizing",
+            Self::Interpreting => "Interpreting",
+            Self::WaitingForApplication => "Waiting for Application",
+            Self::Executing => "Executing",
+            Self::ConfirmationRequired => "Confirmation Required",
+            Self::Completed => "Completed",
+            Self::Cancelled => "Cancelled",
+            Self::Failed => "Failed",
+        }
+    }
+}
+
+/// Interactive safety confirmation details bound to an exact workflow & generation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ConfirmationPromptInfo {
+    pub workflow_id: u64,
+    pub generation: u64,
+    pub proposed_action: String,
+    pub target_app: String,
+    pub target_window: String,
+    pub reason: String,
+    pub summary: String,
+}
+
+impl ConfirmationPromptInfo {
+    pub fn from_pending(pending: &PendingConfirmation) -> Self {
+        let proposed_action = pending
+            .pending_actions
+            .iter()
+            .map(format_action_brief)
+            .collect::<Vec<_>>()
+            .join(" -> ");
+        let target_app = pending
+            .expected_app_id
+            .clone()
+            .unwrap_or_else(|| "(current / unspecified)".to_string());
+        let target_window = pending
+            .pinned_target
+            .as_ref()
+            .map(|p| format!("{} ({})", p.window.title, p.window.process_name))
+            .unwrap_or_else(|| "(verified at dispatch)".to_string());
+        Self {
+            workflow_id: pending.origin_workflow_id.0,
+            generation: pending.origin_generation,
+            proposed_action: if proposed_action.is_empty() {
+                pending.summary.clone()
+            } else {
+                proposed_action
+            },
+            target_app,
+            target_window,
+            reason: pending.summary.clone(),
+            summary: pending.summary.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ActivityEntry {
+    pub seq: u64,
+    pub phase: RuntimePhase,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ErrorEntry {
+    pub seq: u64,
+    pub source: String,
+    pub message: String,
+}
+
+/// Category of locally discovered model assets surfaced in Diagnostics and UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ManagedModelKind {
+    Speech,
+    Ollama,
+    Gguf,
+}
+
+/// Live local model entry discovered on disk or from loopback Ollama.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DiscoveredModelInfo {
+    pub id: String,
+    pub display_name: String,
+    pub kind: ManagedModelKind,
+    pub size_label: String,
+    pub is_configured: bool,
+    pub is_loaded: bool,
+    pub detail: String,
+}
+
+/// Live readiness & first-run probe across local VCA subsystems (zero automatic downloads).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct FirstRunDiagnostics {
+    pub version: String,
+    pub audio_devices: Vec<String>,
+    pub mic_ready: bool,
+    pub mic_status: String,
+    pub stt_ready: bool,
+    pub stt_status: String,
+    pub reasoning_enabled: bool,
+    pub reasoning_backend: String,
+    pub reasoning_model: String,
+    pub reasoning_ready: bool,
+    pub reasoning_status: String,
+    pub ollama_daemon_running: bool,
+    pub models: Vec<DiscoveredModelInfo>,
+    pub chrome_manifest_present: bool,
+    pub chrome_bridge_connected: bool,
+    pub chrome_bridge_status: String,
+    pub registered_apps_count: usize,
+    pub registered_folders_count: usize,
+    pub app_names_sample: Vec<String>,
+}
+
+/// Authoritative snapshot synchronized to the Win32 GUI and CLI diagnostics.
+#[derive(Debug, Clone, Serialize)]
+pub struct RuntimeSnapshot {
+    pub seq: u64,
+    pub phase: RuntimePhase,
+    pub listening: bool,
+    pub dictating: bool,
+    pub hotkeys_summary: String,
+    pub live_transcript: String,
+    pub interpreted_command: String,
+    pub current_workflow: String,
+    pub current_step: String,
+    pub last_error: Option<String>,
+    pub pending_confirmation: Option<ConfirmationPromptInfo>,
+    pub recent_activity: VecDeque<ActivityEntry>,
+    pub recent_errors: VecDeque<ErrorEntry>,
+    pub diagnostics: FirstRunDiagnostics,
+    #[serde(skip)]
+    pub active_config: VcaConfig,
+    pub accepting_commands: bool,
+    pub shutting_down: bool,
+    pub shutdown_completed: bool,
+}
+
+impl RuntimeSnapshot {
+    pub fn new(config: &VcaConfig, diagnostics: FirstRunDiagnostics) -> Self {
+        Self {
+            seq: 0,
+            phase: RuntimePhase::Idle,
+            listening: false,
+            dictating: false,
+            hotkeys_summary: format_hotkey_summary(config),
+            live_transcript: String::new(),
+            interpreted_command: String::new(),
+            current_workflow: "None".to_string(),
+            current_step: "Idle".to_string(),
+            last_error: None,
+            pending_confirmation: None,
+            recent_activity: VecDeque::with_capacity(MAX_ACTIVITY_ENTRIES),
+            recent_errors: VecDeque::with_capacity(MAX_ERROR_ENTRIES),
+            diagnostics,
+            active_config: config.clone(),
+            accepting_commands: true,
+            shutting_down: false,
+            shutdown_completed: false,
+        }
+    }
+
+    fn push_activity(&mut self, phase: RuntimePhase, text: impl Into<String>) {
+        self.seq = self.seq.saturating_add(1);
+        self.phase = phase;
+        if self.recent_activity.len() >= MAX_ACTIVITY_ENTRIES {
+            self.recent_activity.pop_front();
+        }
+        self.recent_activity.push_back(ActivityEntry {
+            seq: self.seq,
+            phase,
+            text: text.into(),
+        });
+    }
+
+    fn push_error(&mut self, source: impl Into<String>, message: impl Into<String>) {
+        let msg = message.into();
+        let src = source.into();
+        self.seq = self.seq.saturating_add(1);
+        self.last_error = Some(msg.clone());
+        if self.recent_errors.len() >= MAX_ERROR_ENTRIES {
+            self.recent_errors.pop_front();
+        }
+        self.recent_errors.push_back(ErrorEntry {
+            seq: self.seq,
+            source: src,
+            message: msg,
+        });
+    }
+}
+
+pub type UiWakeSlot = Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>;
+
+/// Commands routed cleanly from Win32 UI / System Tray / Global Hotkeys / CLI to `VcaRuntime`.
+#[derive(Debug, Clone)]
+pub enum RuntimeCommand {
+    StartListening,
+    StopListening,
+    SubmitUtterance(String),
+    RespondConfirmation {
+        workflow_id: u64,
+        generation: u64,
+        approved: bool,
+    },
+    CancelActive(String),
+    FinishDictation,
+    RefreshDiagnostics,
+    ActivateModel {
+        kind: ManagedModelKind,
+        id: String,
+        persist: bool,
+    },
+    OffloadModel {
+        kind: ManagedModelKind,
+        id: String,
+        persist: bool,
+    },
+    ReloadConfig(Box<VcaConfig>),
+    Shutdown,
+}
+
+/// Non-blocking notifications pushed from `VcaRuntime` toward GUI / CLI listeners.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RuntimeEvent {
+    StateUpdated(RuntimePhase),
+    ConfirmationRequired(ConfirmationPromptInfo),
+    ErrorReported { source: String, message: String },
+    DiagnosticsUpdated,
+    ConfigReloaded,
+    ShutdownCompleted,
+}
+
+/// Shared runtime handle held by Win32 UI, System Tray, and CLI callers.
+#[derive(Clone)]
+pub struct VcaRuntimeHandle {
+    cmd_tx: mpsc::Sender<RuntimeCommand>,
+    snapshot: Arc<Mutex<RuntimeSnapshot>>,
+    accepting: Arc<AtomicBool>,
+    wake_ui: UiWakeSlot,
+    shutdown_notify: Arc<tokio::sync::Notify>,
+}
+
+impl VcaRuntimeHandle {
+    pub fn snapshot(&self) -> RuntimeSnapshot {
+        self.snapshot
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    pub fn set_wake_callback(&self, cb: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self.wake_ui.lock().unwrap_or_else(|p| p.into_inner()) = cb;
+    }
+
+    pub fn try_send(&self, cmd: RuntimeCommand) -> Result<(), String> {
+        let is_shutdown = matches!(cmd, RuntimeCommand::Shutdown);
+        if !is_shutdown && !self.accepting.load(Ordering::Acquire) {
+            return Err("runtime is shutting down and no longer accepting commands".to_string());
+        }
+        if is_shutdown {
+            self.accepting.store(false, Ordering::Release);
+            self.shutdown_notify.notify_waiters();
+            return Ok(());
+        }
+        self.cmd_tx.try_send(cmd).map_err(|err| match err {
+            mpsc::error::TrySendError::Full(_) => {
+                "runtime command queue is full; please wait or cancel current task".to_string()
+            }
+            mpsc::error::TrySendError::Closed(_) => "runtime command channel is closed".to_string(),
+        })
+    }
+
+    pub async fn send(&self, cmd: RuntimeCommand) -> Result<(), String> {
+        let is_shutdown = matches!(cmd, RuntimeCommand::Shutdown);
+        if !is_shutdown && !self.accepting.load(Ordering::Acquire) {
+            return Err("runtime is shutting down and no longer accepting commands".to_string());
+        }
+        if is_shutdown {
+            self.request_shutdown().await;
+            return Ok(());
+        }
+        self.cmd_tx
+            .send(cmd)
+            .await
+            .map_err(|_| "runtime command channel is closed".to_string())
+    }
+
+    pub async fn request_shutdown(&self) {
+        self.accepting.store(false, Ordering::Release);
+        self.shutdown_notify.notify_waiters();
+        let _ = self.cmd_tx.try_send(RuntimeCommand::Shutdown);
+    }
+}
+
+pub struct RunningVcaRuntime {
+    pub handle: VcaRuntimeHandle,
+    pub events_rx: mpsc::Receiver<RuntimeEvent>,
+    pub join_handle: tokio::task::JoinHandle<()>,
+}
+
+/// Inspects audio, speech ONNX models, optional reasoning provider, Chrome bridge, and app registry.
+pub async fn collect_first_run_diagnostics(
+    config: &VcaConfig,
+    registry: &ApplicationRegistry,
+    reasoning_override: Option<Arc<dyn ReasoningProvider>>,
+    probe_bridge: bool,
+) -> FirstRunDiagnostics {
+    let audio_devices = CpalAudioCapture
+        .list_input_devices()
+        .map(|devs| devs.into_iter().map(|d| d.name).collect::<Vec<_>>())
+        .unwrap_or_default();
+    let mic_ready = !audio_devices.is_empty();
+    let mic_status = if mic_ready {
+        format!("Ready ({})", audio_devices[0])
+    } else {
+        "No microphone detected".to_string()
+    };
+
+    let model_status = inspect_models(&config.speech);
+    let stt_ready = config.speech.enabled && model_status.all_ready();
+    let stt_status = if !config.speech.enabled {
+        "Disabled in config".to_string()
+    } else if model_status.all_ready() {
+        format!(
+            "Ready (Moonshine {} {})",
+            config.speech.moonshine_variant, config.speech.quantization
+        )
+    } else {
+        "Speech models missing (run `vca models download` or use text/CLI mode)".to_string()
+    };
+
+    let (reasoning_backend, reasoning_model) = match config.reasoning.backend {
+        ReasoningBackend::Ollama => ("ollama".to_string(), config.reasoning.ollama_model.clone()),
+        ReasoningBackend::LlamaServer => (
+            "llama_server".to_string(),
+            config.reasoning.model_path.display().to_string(),
+        ),
+    };
+    let (reasoning_ready, reasoning_status) = if !config.reasoning.enabled {
+        (
+            false,
+            "Disabled (deterministic commands work offline)".to_string(),
+        )
+    } else if let Some(provider) =
+        reasoning_override.or_else(|| Some(build_reasoning_provider(config.reasoning.clone())))
+    {
+        let health = provider.health().await;
+        if health.ready {
+            (
+                true,
+                format!("Ready ({reasoning_backend}: {reasoning_model})"),
+            )
+        } else if health.available {
+            (
+                false,
+                health
+                    .last_error
+                    .unwrap_or_else(|| "Backend running; model loading/uninstalled".to_string()),
+            )
+        } else {
+            (
+                false,
+                health
+                    .last_error
+                    .unwrap_or_else(|| "Reasoning provider unavailable".to_string()),
+            )
+        }
+    } else {
+        (false, "Not configured".to_string())
+    };
+
+    let chrome_manifest_present = native_messaging_manifest_path().exists();
+    let (chrome_bridge_connected, chrome_bridge_status) = if probe_bridge {
+        let cancel = CancellationController::new();
+        let tok = cancel.begin_task(None);
+        let client = NativeMessagingBridgeClient::default_pipe();
+        let req = crate::native_messaging::NmRequest::new(
+            "diag-status",
+            800,
+            crate::native_messaging::NmCommand::GetStatus,
+        );
+        match client
+            .send_request(req, Some(&tok), Duration::from_millis(800))
+            .await
+        {
+            Ok(resp) if resp.ok => (true, "Connected (Chrome extension live)".to_string()),
+            Ok(resp) => (
+                false,
+                resp.error
+                    .map(|e| format!("Extension error: {}", e.message))
+                    .unwrap_or_else(|| "Extension error".to_string()),
+            ),
+            Err(_) => (
+                false,
+                if chrome_manifest_present {
+                    "Not connected (load `extension/` in chrome://extensions)".to_string()
+                } else {
+                    "Manifest not installed (`vca install-chrome-bridge`)".to_string()
+                },
+            ),
+        }
+    } else if chrome_manifest_present {
+        (
+            false,
+            "Host manifest registered; pipe idle until probed".to_string(),
+        )
+    } else {
+        (false, "Host manifest not installed".to_string())
+    };
+
+    let (ollama_daemon_running, models) = discover_available_models(
+        config,
+        stt_ready && config.speech.preload_on_startup,
+        reasoning_ready,
+    )
+    .await;
+
+    let apps: Vec<String> = registry.apps().map(|a| a.display_name.clone()).collect();
+    let folders_count = registry.folders().count();
+
+    FirstRunDiagnostics {
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        audio_devices,
+        mic_ready,
+        mic_status,
+        stt_ready,
+        stt_status,
+        reasoning_enabled: config.reasoning.enabled,
+        reasoning_backend,
+        reasoning_model,
+        reasoning_ready,
+        reasoning_status,
+        ollama_daemon_running,
+        models,
+        chrome_manifest_present,
+        chrome_bridge_connected,
+        chrome_bridge_status,
+        registered_apps_count: apps.len(),
+        registered_folders_count: folders_count,
+        app_names_sample: apps.into_iter().take(12).collect(),
+    }
+}
+
+fn fmt_bytes_human(bytes: u64) -> String {
+    if bytes == 0 {
+        return "-".to_string();
+    }
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    if bytes as f64 >= GB {
+        format!("{:.1} GB", bytes as f64 / GB)
+    } else {
+        format!("{} MB", ((bytes as f64 / MB).round() as u64).max(1))
+    }
+}
+
+async fn discover_available_models(
+    config: &VcaConfig,
+    speech_loaded_hint: bool,
+    reasoning_ready: bool,
+) -> (bool, Vec<DiscoveredModelInfo>) {
+    let mut models = Vec::new();
+
+    // 1. Local Speech ONNX variants (`moonshine-base`, `moonshine-tiny`)
+    for variant in ["base", "tiny"] {
+        let mut probe_cfg = config.speech.clone();
+        probe_cfg.moonshine_variant = variant.to_string();
+        let status = inspect_models(&probe_cfg);
+        if status.encoder_present && status.decoder_present && status.tokenizer_present {
+            let total_bytes = status.vad_bytes
+                + status.encoder_bytes
+                + status.decoder_bytes
+                + status.tokenizer_bytes;
+            let is_configured = config.speech.enabled
+                && config
+                    .speech
+                    .moonshine_variant
+                    .eq_ignore_ascii_case(variant);
+            let is_loaded = is_configured && speech_loaded_hint;
+            models.push(DiscoveredModelInfo {
+                id: variant.to_string(),
+                display_name: format!("Moonshine {variant} ({})", config.speech.quantization),
+                kind: ManagedModelKind::Speech,
+                size_label: fmt_bytes_human(total_bytes),
+                is_configured,
+                is_loaded,
+                detail: if !status.ort_dll_present || !status.vad_present {
+                    "Missing ORT/VAD".to_string()
+                } else if is_loaded {
+                    "Active in RAM".to_string()
+                } else if is_configured {
+                    "Configured (lazy-load)".to_string()
+                } else {
+                    "On disk".to_string()
+                },
+            });
+        }
+    }
+
+    // 2. Installed Ollama models (`/api/tags` + `/api/ps`)
+    let (ollama_running, ollama_list) =
+        match inspect_ollama_inventory(&config.reasoning.ollama_endpoint).await {
+            Ok((running, list)) => (running, list),
+            Err(_) => (false, Vec::new()),
+        };
+
+    for m in ollama_list {
+        let is_configured = config.reasoning.enabled
+            && config.reasoning.backend == ReasoningBackend::Ollama
+            && config.reasoning.ollama_model == m.name;
+        models.push(DiscoveredModelInfo {
+            id: m.name.clone(),
+            display_name: m.name,
+            kind: ManagedModelKind::Ollama,
+            size_label: fmt_bytes_human(m.size_bytes),
+            is_configured,
+            is_loaded: m.loaded,
+            detail: if m.loaded && is_configured {
+                format!(
+                    "Active • Loaded ({})",
+                    fmt_bytes_human(m.vram_bytes.max(m.size_bytes))
+                )
+            } else if m.loaded {
+                format!(
+                    "Loaded ({})",
+                    fmt_bytes_human(m.vram_bytes.max(m.size_bytes))
+                )
+            } else if is_configured && ollama_running {
+                "Configured (standby)".to_string()
+            } else if is_configured {
+                "Configured (daemon off)".to_string()
+            } else if !ollama_running {
+                "Installed (click Use to start)".to_string()
+            } else {
+                "Installed".to_string()
+            },
+        });
+    }
+
+    // 3. Local GGUF model files across models_dir/llm, CWD, exe/repo, and %LOCALAPPDATA%\VCA\models\llm
+    let mut scan_dirs = vec![
+        config.speech.models_dir.join("llm"),
+        config.speech.models_dir.clone(),
+        std::path::PathBuf::from("models").join("llm"),
+    ];
+    if let Some(parent) = config.reasoning.model_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        scan_dirs.push(parent.to_path_buf());
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(exe_dir) = exe.parent()
+    {
+        scan_dirs.push(exe_dir.join("models").join("llm"));
+        if let Some(target_dir) = exe_dir.parent()
+            && target_dir
+                .file_name()
+                .is_some_and(|n| n.eq_ignore_ascii_case("target"))
+            && let Some(repo_root) = target_dir.parent()
+        {
+            scan_dirs.push(repo_root.join("models").join("llm"));
+        }
+    }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        scan_dirs.push(
+            std::path::PathBuf::from(local)
+                .join("VCA")
+                .join("models")
+                .join("llm"),
+        );
+    }
+
+    let mut seen_gguf = std::collections::HashSet::new();
+    for dir in scan_dirs {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            if path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+            {
+                let norm = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if norm.is_empty() || !seen_gguf.insert(norm) {
+                    continue;
+                }
+                let key = path.to_string_lossy().to_string();
+                let size_bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                let is_configured = config.reasoning.enabled
+                    && config.reasoning.backend == ReasoningBackend::LlamaServer
+                    && config.reasoning.model_path == path;
+                let file_name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("model.gguf")
+                    .to_string();
+                let is_loaded = is_configured && reasoning_ready;
+                models.push(DiscoveredModelInfo {
+                    id: key,
+                    display_name: file_name,
+                    kind: ManagedModelKind::Gguf,
+                    size_label: fmt_bytes_human(size_bytes),
+                    is_configured,
+                    is_loaded,
+                    detail: if is_loaded {
+                        "Active • llama-server".to_string()
+                    } else if is_configured {
+                        "Configured".to_string()
+                    } else {
+                        "On disk".to_string()
+                    },
+                });
+            }
+        }
+    }
+
+    (ollama_running, models)
+}
+
+/// Spawns the shared VCA runtime coordinator on the active Tokio runtime.
+/// Used cleanly by both CLI (`vca listen`) and Win32 GUI/Tray.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_vca_runtime<P, A>(
+    platform: Arc<P>,
+    audio: Arc<A>,
+    browser: Arc<BrowserController>,
+    registry: ApplicationRegistry,
+    config: VcaConfig,
+    worker: SpeechPipelineWorker,
+    reasoning_override: Option<Arc<dyn ReasoningProvider>>,
+    initial_diagnostics: FirstRunDiagnostics,
+    dictation_hook: Option<Arc<dyn Fn(bool) + Send + Sync>>,
+    hotkey_hook: Option<Box<dyn std::any::Any + Send>>,
+) -> RunningVcaRuntime
+where
+    P: PlatformAutomation + 'static,
+    A: AudioCaptureBackend + 'static,
+{
+    let mut effective_config = config;
+    let mut effective_diag = initial_diagnostics;
+    if reasoning_override.is_none()
+        && effective_config.reasoning.enabled
+        && effective_config.reasoning.backend == ReasoningBackend::LlamaServer
+        && effective_config.reasoning.model_path.as_os_str().is_empty()
+    {
+        let fallback_ollama = if !effective_config.reasoning.ollama_model.trim().is_empty() {
+            Some(effective_config.reasoning.ollama_model.clone())
+        } else {
+            effective_diag
+                .models
+                .iter()
+                .find(|m| m.kind == ManagedModelKind::Ollama && m.is_loaded)
+                .map(|m| m.id.clone())
+        };
+        if let Some(ollama_id) = fallback_ollama {
+            effective_config.reasoning.backend = ReasoningBackend::Ollama;
+            effective_config.reasoning.ollama_model = ollama_id.clone();
+            effective_diag.reasoning_backend = "ollama".to_string();
+            effective_diag.reasoning_model = ollama_id.clone();
+            for m in &mut effective_diag.models {
+                if m.kind == ManagedModelKind::Ollama && m.id == ollama_id {
+                    m.is_configured = true;
+                    if m.is_loaded {
+                        effective_diag.reasoning_ready = true;
+                        effective_diag.reasoning_status = format!("Ready (ollama: {ollama_id})");
+                    }
+                }
+            }
+        } else {
+            effective_config.reasoning.enabled = false;
+            effective_diag.reasoning_enabled = false;
+            effective_diag.reasoning_ready = false;
+            effective_diag.reasoning_status =
+                "Disabled (no GGUF/Ollama model selected; click Use below)".to_string();
+        }
+    }
+
+    let (cmd_tx, mut cmd_rx) = mpsc::channel::<RuntimeCommand>(COMMAND_CHANNEL_CAPACITY);
+    let (events_tx, events_rx) = mpsc::channel::<RuntimeEvent>(EVENT_CHANNEL_CAPACITY);
+    let snapshot = Arc::new(Mutex::new(RuntimeSnapshot::new(
+        &effective_config,
+        effective_diag,
+    )));
+    let accepting = Arc::new(AtomicBool::new(true));
+    let wake_ui: UiWakeSlot = Arc::new(Mutex::new(None));
+    let shutdown_notify = Arc::new(tokio::sync::Notify::new());
+
+    let mut session = VcaSession::new_with_browser(
+        platform,
+        effective_config.clone(),
+        registry.clone(),
+        Arc::clone(&browser),
+    );
+    if let Some(provider) = reasoning_override {
+        session.set_reasoning_provider(Some(provider));
+    } else if effective_config.reasoning.enabled {
+        let provider = build_reasoning_provider(effective_config.reasoning.clone());
+        session.set_reasoning_provider(Some(provider));
+    }
+
+    let handle = VcaRuntimeHandle {
+        cmd_tx,
+        snapshot: Arc::clone(&snapshot),
+        accepting: Arc::clone(&accepting),
+        wake_ui: Arc::clone(&wake_ui),
+        shutdown_notify: Arc::clone(&shutdown_notify),
+    };
+
+    let snap_ref = Arc::clone(&snapshot);
+    let accept_ref = Arc::clone(&accepting);
+    let wake_ref = Arc::clone(&wake_ui);
+    let shutdown_ref = Arc::clone(&shutdown_notify);
+
+    let join_handle = tokio::spawn(async move {
+        let mut _hotkey_guard = hotkey_hook;
+        let mut coord = VoicePipelineCoordinator::new(session, audio, worker);
+        type SttJoinHandle = tokio::task::JoinHandle<Result<SpeechJobOutcome, SpeechError>>;
+        let mut pending_stt: Option<(PreparedSpeechRelease, SttJoinHandle)> = None;
+
+        // Warm optional LLM in background if configured; failure never blocks deterministic commands.
+        if let Some(provider) = coord.session.reasoning_provider().cloned()
+            && coord.session.config.reasoning.warm_up
+        {
+            let warm_snap = Arc::clone(&snap_ref);
+            let warm_wake = Arc::clone(&wake_ref);
+            let warm_ev = events_tx.clone();
+            let warm_backend = coord.session.config.reasoning.backend;
+            let warm_ollama = coord.session.config.reasoning.ollama_model.clone();
+            let warm_path = coord.session.config.reasoning.model_path.clone();
+            tokio::spawn(async move {
+                let warm_cancel = CancellationController::new();
+                let warm_tok = warm_cancel.begin_task(None);
+                let warm_res = provider.warm_up(&warm_tok).await;
+                let mut s = warm_snap.lock().unwrap_or_else(|p| p.into_inner());
+                let still_same_target = s.active_config.reasoning.enabled
+                    && s.active_config.reasoning.backend == warm_backend
+                    && s.active_config.reasoning.ollama_model == warm_ollama
+                    && s.active_config.reasoning.model_path == warm_path;
+                if !still_same_target {
+                    return;
+                }
+                match warm_res {
+                    Ok(()) => {
+                        s.diagnostics.reasoning_ready = true;
+                        let model = s.diagnostics.reasoning_model.clone();
+                        let backend = s.diagnostics.reasoning_backend.clone();
+                        s.diagnostics.reasoning_status = format!("Ready ({backend}: {model})");
+                        for m in &mut s.diagnostics.models {
+                            if m.is_configured && m.kind != ManagedModelKind::Speech {
+                                m.is_loaded = true;
+                                m.detail = format!("Active • Loaded ({backend})");
+                            }
+                        }
+                        let phase = s.phase;
+                        s.push_activity(phase, format!("Reasoning model ready ({model})"));
+                        let _ = warm_ev.try_send(RuntimeEvent::DiagnosticsUpdated);
+                        notify_ui(&warm_wake);
+                    }
+                    Err(err) => {
+                        s.diagnostics.reasoning_ready = false;
+                        s.diagnostics.reasoning_status = format!("Unavailable: {err}");
+                        let phase = s.phase;
+                        s.push_activity(
+                            phase,
+                            format!("Optional reasoning offline ({err}); deterministic mode ready"),
+                        );
+                        let _ = warm_ev.try_send(RuntimeEvent::DiagnosticsUpdated);
+                        notify_ui(&warm_wake);
+                    }
+                }
+            });
+        }
+
+        loop {
+            if !accept_ref.load(Ordering::Acquire) {
+                break;
+            }
+            tokio::select! {
+                biased;
+
+                _ = shutdown_ref.notified() => {
+                    break;
+                }
+
+                cmd_opt = cmd_rx.recv() => {
+                    let Some(cmd) = cmd_opt else {
+                        break;
+                    };
+
+                    match cmd {
+                        RuntimeCommand::Shutdown => {
+                            break;
+                        }
+
+                        RuntimeCommand::StartListening => {
+                            if let Some((_, old)) = pending_stt.take() {
+                                old.abort();
+                            }
+                            match coord.on_ptt_pressed() {
+                                VoiceCycleResult::CaptureStarted { .. } => {
+                                    let mut s = snap_ref.lock().unwrap_or_else(|p| p.into_inner());
+                                    s.listening = true;
+                                    s.last_error = None;
+                                    s.current_step = "Recording microphone input".to_string();
+                                    s.push_activity(RuntimePhase::Listening, "Listening...");
+                                    emit_event(&events_tx, &wake_ref, RuntimeEvent::StateUpdated(RuntimePhase::Listening));
+                                }
+                                VoiceCycleResult::RecoveredError { message } => {
+                                    let mut s = snap_ref.lock().unwrap_or_else(|p| p.into_inner());
+                                    s.listening = false;
+                                    s.current_step = "Microphone unavailable".to_string();
+                                    s.push_error("audio", &message);
+                                    s.push_activity(RuntimePhase::Failed, format!("Audio error: {message}"));
+                                    emit_event(&events_tx, &wake_ref, RuntimeEvent::ErrorReported { source: "audio".into(), message });
+                                }
+                                _ => {}
+                            }
+                        }
+
+                        RuntimeCommand::StopListening => {
+                            match coord.begin_ptt_release() {
+                                Ok(mut prepared) => {
+                                    {
+                                        let mut s = snap_ref.lock().unwrap_or_else(|p| p.into_inner());
+                                        s.listening = false;
+                                        s.current_step = "Running VAD & speech recognition".to_string();
+                                        s.push_activity(RuntimePhase::Recognizing, "Recognizing speech...");
+                                    }
+                                    emit_event(&events_tx, &wake_ref, RuntimeEvent::StateUpdated(RuntimePhase::Recognizing));
+
+                                    let (samples, format) = prepared.take_audio();
+                                    let token = prepared.clone_token();
+                                    let worker = Arc::clone(&coord.worker);
+                                    let handle = tokio::spawn(async move {
+                                        worker.process_audio(samples, format, token).await
+                                    });
+                                    pending_stt = Some((prepared, handle));
+                                }
+                                Err(res) => {
+                                    if let Some(cb) = &dictation_hook {
+                                        cb(coord.session.state_machine.is_dictating());
+                                    }
+                                    apply_voice_cycle_result(&snap_ref, &events_tx, &wake_ref, &coord.session, res);
+                                }
+                            }
+                        }
+
+                        RuntimeCommand::SubmitUtterance(text) => {
+                            let clean = text.trim().to_string();
+                            if clean.is_empty() {
+                                continue;
+                            }
+                            let is_dict = coord.session.state_machine.is_dictating();
+                            let display_transcript = if is_dict {
+                                format!("Dictation input ({} chars, redacted)", clean.chars().count())
+                            } else {
+                                clean.clone()
+                            };
+                            {
+                                let mut s = snap_ref.lock().unwrap_or_else(|p| p.into_inner());
+                                s.live_transcript = display_transcript.clone();
+                                s.last_error = None;
+                                s.current_step = "Interpreting command".to_string();
+                                s.push_activity(
+                                    RuntimePhase::Interpreting,
+                                    if is_dict {
+                                        display_transcript.clone()
+                                    } else {
+                                        format!("Command: \"{clean}\"")
+                                    },
+                                );
+                            }
+                            emit_event(&events_tx, &wake_ref, RuntimeEvent::StateUpdated(RuntimePhase::Interpreting));
+
+                            // Classify interpreted intent cleanly before executing
+                            let pre_intent = DeterministicParser::parse_with_dictation(
+                                &clean,
+                                coord.session.state_machine.is_dictating(),
+                                &coord.session.config.dictation,
+                                &coord.session.context,
+                                &coord.session.registry,
+                                &coord.session.config.general.default_browser,
+                            );
+                            {
+                                let mut s = snap_ref.lock().unwrap_or_else(|p| p.into_inner());
+                                let desc = format_parsed_intent(&pre_intent);
+                                s.interpreted_command = desc.clone();
+                                s.current_step = "Executing actions".to_string();
+                                s.push_activity(RuntimePhase::Executing, format!("Executing: {desc}"));
+                            }
+                            emit_event(&events_tx, &wake_ref, RuntimeEvent::StateUpdated(RuntimePhase::Executing));
+
+                            let res = coord.session.handle_utterance(&clean).await;
+                            if let Some(cb) = &dictation_hook {
+                                cb(coord.session.state_machine.is_dictating());
+                            }
+                            apply_utterance_result(&snap_ref, &events_tx, &wake_ref, &coord.session, &clean, res);
+                        }
+
+                        RuntimeCommand::RespondConfirmation { workflow_id, generation, approved } => {
+                            let reply = if approved { "yes" } else { "cancel" };
+                            let valid_match = coord
+                                .session
+                                .pending_confirmation_generation()
+                                .is_some_and(|(wid, wf_gen)| {
+                                    wid.0 == workflow_id && wf_gen == generation
+                                });
+                            if !valid_match {
+                                let msg = format!("confirmation wf#{workflow_id} gen#{generation} is stale or no longer pending");
+                                let mut s = snap_ref.lock().unwrap_or_else(|p| p.into_inner());
+                                s.pending_confirmation = None;
+                                s.push_error("confirmation", &msg);
+                                s.push_activity(RuntimePhase::Cancelled, &msg);
+                                emit_event(&events_tx, &wake_ref, RuntimeEvent::ErrorReported { source: "confirmation".into(), message: msg });
+                                continue;
+                            }
+                            let Some(tok) = coord.session.pending_confirmation_token() else {
+                                continue;
+                            };
+                            {
+                                let mut s = snap_ref.lock().unwrap_or_else(|p| p.into_inner());
+                                s.pending_confirmation = None;
+                                s.current_step = if approved { "Executing confirmed step".into() } else { "Cancelling unapproved step".into() };
+                                s.push_activity(
+                                    if approved { RuntimePhase::Executing } else { RuntimePhase::Cancelled },
+                                    if approved { "User approved confirmation" } else { "User denied confirmation" },
+                                );
+                            }
+                            let res = coord.session.authorize_confirmation_with_token(reply, &tok).await;
+                            apply_utterance_result(&snap_ref, &events_tx, &wake_ref, &coord.session, reply, res);
+                        }
+
+                        RuntimeCommand::CancelActive(reason) => {
+                            if let Some((_, handle)) = pending_stt.take() {
+                                handle.abort();
+                            }
+                            let _ = coord.on_cancel(&reason);
+                            if let Some(cb) = &dictation_hook {
+                                cb(false);
+                            }
+                            let mut s = snap_ref.lock().unwrap_or_else(|p| p.into_inner());
+                            s.listening = false;
+                            s.dictating = false;
+                            s.pending_confirmation = None;
+                            s.current_step = format!("Cancelled ({reason})");
+                            s.push_activity(RuntimePhase::Cancelled, format!("Cancelled: {reason}"));
+                            emit_event(&events_tx, &wake_ref, RuntimeEvent::StateUpdated(RuntimePhase::Cancelled));
+                        }
+
+                        RuntimeCommand::FinishDictation => {
+                            if let Some((_, handle)) = pending_stt.take() {
+                                handle.abort();
+                                let _ = coord.on_cancel("dictation exit aborted pending speech");
+                            }
+                            coord.on_finish_dictation_hotkey();
+                            if let Some(cb) = &dictation_hook {
+                                cb(coord.session.state_machine.is_dictating());
+                            }
+                            let mut s = snap_ref.lock().unwrap_or_else(|p| p.into_inner());
+                            s.dictating = coord.session.state_machine.is_dictating();
+                            s.push_activity(RuntimePhase::Idle, "Exited dictation mode");
+                            emit_event(&events_tx, &wake_ref, RuntimeEvent::StateUpdated(RuntimePhase::Idle));
+                        }
+
+                        RuntimeCommand::RefreshDiagnostics => {
+                            let mut diag = collect_first_run_diagnostics(
+                                &coord.session.config,
+                                &coord.session.registry,
+                                coord.session.reasoning_provider().cloned(),
+                                true,
+                            ).await;
+                            let speech_loaded = coord.worker.is_loaded();
+                            for m in &mut diag.models {
+                                if m.kind == ManagedModelKind::Speech {
+                                    m.is_loaded = m.is_configured && speech_loaded;
+                                    m.detail = if m.is_loaded {
+                                        "Active in RAM".to_string()
+                                    } else if m.is_configured {
+                                        "Offloaded (lazy-reload on PTT)".to_string()
+                                    } else {
+                                        "On disk".to_string()
+                                    };
+                                }
+                            }
+                            let mut s = snap_ref.lock().unwrap_or_else(|p| p.into_inner());
+                            s.diagnostics = diag;
+                            let phase = s.phase;
+                            s.push_activity(phase, "Refreshed subsystem & model status");
+                            emit_event(&events_tx, &wake_ref, RuntimeEvent::DiagnosticsUpdated);
+                        }
+
+                        RuntimeCommand::ActivateModel { kind, id, persist } => {
+                            match kind {
+                                ManagedModelKind::Speech => {
+                                    coord.session.config.speech.enabled = true;
+                                    coord.session.config.speech.moonshine_variant = id.clone();
+                                    match coord.worker.switch_config(coord.session.config.speech.clone(), true).await {
+                                        Ok(()) => {
+                                            let mut s = snap_ref.lock().unwrap_or_else(|p| p.into_inner());
+                                            s.last_error = None;
+                                            s.push_activity(RuntimePhase::Idle, format!("Activated speech model: Moonshine {id}"));
+                                        }
+                                        Err(e) => {
+                                            let mut s = snap_ref.lock().unwrap_or_else(|p| p.into_inner());
+                                            s.push_error("speech", e.to_string());
+                                            s.push_activity(RuntimePhase::Failed, format!("Speech model load failed: {e}"));
+                                        }
+                                    }
+                                }
+                                ManagedModelKind::Ollama => {
+                                    if let Some(old_provider) = coord.session.reasoning_provider().cloned() {
+                                        let _ = old_provider.shutdown().await;
+                                    }
+                                    coord.session.config.reasoning.enabled = true;
+                                    coord.session.config.reasoning.backend = ReasoningBackend::Ollama;
+                                    coord.session.config.reasoning.ollama_model = id.clone();
+                                    let p = build_reasoning_provider(coord.session.config.reasoning.clone());
+                                    coord.session.set_reasoning_provider(Some(Arc::clone(&p)));
+                                    let warm_cancel = CancellationController::new();
+                                    let warm_tok = warm_cancel.begin_task(None);
+                                    if let Err(e) = p.warm_up(&warm_tok).await {
+                                        let mut s = snap_ref.lock().unwrap_or_else(|p| p.into_inner());
+                                        s.last_error = None;
+                                        s.push_activity(RuntimePhase::Idle, format!("Selected Ollama model '{id}' (warmup: {e})"));
+                                    } else {
+                                        let mut s = snap_ref.lock().unwrap_or_else(|p| p.into_inner());
+                                        s.last_error = None;
+                                        s.push_activity(RuntimePhase::Idle, format!("Activated & loaded Ollama model: {id}"));
+                                    }
+                                }
+                                ManagedModelKind::Gguf => {
+                                    if let Some(old_provider) = coord.session.reasoning_provider().cloned() {
+                                        let _ = old_provider.shutdown().await;
+                                    }
+                                    coord.session.config.reasoning.enabled = true;
+                                    coord.session.config.reasoning.backend = ReasoningBackend::LlamaServer;
+                                    coord.session.config.reasoning.model_path = std::path::PathBuf::from(&id);
+                                    let p = build_reasoning_provider(coord.session.config.reasoning.clone());
+                                    coord.session.set_reasoning_provider(Some(p));
+                                    let mut s = snap_ref.lock().unwrap_or_else(|p| p.into_inner());
+                                    s.last_error = None;
+                                    s.push_activity(RuntimePhase::Idle, format!("Activated GGUF model: {id}"));
+                                }
+                            }
+                            if persist {
+                                let save_path = resolve_user_config_save_path(None);
+                                let _ = save_vca_config_to(&save_path, &coord.session.config);
+                            }
+                            let mut diag = collect_first_run_diagnostics(
+                                &coord.session.config,
+                                &coord.session.registry,
+                                coord.session.reasoning_provider().cloned(),
+                                false,
+                            ).await;
+                            let speech_loaded = coord.worker.is_loaded();
+                            for m in &mut diag.models {
+                                if m.kind == ManagedModelKind::Speech {
+                                    m.is_loaded = m.is_configured && speech_loaded;
+                                }
+                            }
+                            {
+                                let mut s = snap_ref.lock().unwrap_or_else(|p| p.into_inner());
+                                s.diagnostics = diag;
+                                s.active_config = coord.session.config.clone();
+                            }
+                            emit_event(&events_tx, &wake_ref, RuntimeEvent::DiagnosticsUpdated);
+                        }
+
+                        RuntimeCommand::OffloadModel { kind, id, persist } => {
+                            match kind {
+                                ManagedModelKind::Speech => {
+                                    coord.worker.unload_models().await;
+                                    let mut s = snap_ref.lock().unwrap_or_else(|p| p.into_inner());
+                                    s.last_error = None;
+                                    s.push_activity(RuntimePhase::Idle, "Offloaded speech ONNX from RAM (lazy-reloads on voice)");
+                                }
+                                ManagedModelKind::Ollama => {
+                                    let endpoint = coord.session.config.reasoning.ollama_endpoint.clone();
+                                    let _ = unload_ollama_model(&endpoint, &id).await;
+                                    if coord.session.config.reasoning.backend == ReasoningBackend::Ollama
+                                        && coord.session.config.reasoning.ollama_model == id
+                                    {
+                                        if let Some(old_p) = coord.session.reasoning_provider().cloned() {
+                                            let _ = old_p.shutdown().await;
+                                        }
+                                        coord.session.config.reasoning.enabled = false;
+                                        coord.session.set_reasoning_provider(None);
+                                    }
+                                    let mut s = snap_ref.lock().unwrap_or_else(|p| p.into_inner());
+                                    s.last_error = None;
+                                    s.push_activity(RuntimePhase::Idle, format!("Offloaded Ollama model: {id}"));
+                                }
+                                ManagedModelKind::Gguf => {
+                                    if let Some(old_p) = coord.session.reasoning_provider().cloned() {
+                                        let _ = old_p.shutdown().await;
+                                    }
+                                    coord.session.config.reasoning.enabled = false;
+                                    coord.session.set_reasoning_provider(None);
+                                    let mut s = snap_ref.lock().unwrap_or_else(|p| p.into_inner());
+                                    s.last_error = None;
+                                    s.push_activity(RuntimePhase::Idle, format!("Offloaded llama-server model: {id}"));
+                                }
+                            }
+                            if persist {
+                                let save_path = resolve_user_config_save_path(None);
+                                let _ = save_vca_config_to(&save_path, &coord.session.config);
+                            }
+                            let mut diag = collect_first_run_diagnostics(
+                                &coord.session.config,
+                                &coord.session.registry,
+                                coord.session.reasoning_provider().cloned(),
+                                false,
+                            ).await;
+                            let speech_loaded = coord.worker.is_loaded();
+                            for m in &mut diag.models {
+                                if m.kind == ManagedModelKind::Speech {
+                                    m.is_loaded = m.is_configured && speech_loaded;
+                                    m.detail = if m.is_loaded {
+                                        "Active in RAM".to_string()
+                                    } else if m.is_configured {
+                                        "Offloaded (lazy-reload on PTT)".to_string()
+                                    } else {
+                                        "On disk".to_string()
+                                    };
+                                }
+                            }
+                            {
+                                let mut s = snap_ref.lock().unwrap_or_else(|p| p.into_inner());
+                                s.diagnostics = diag;
+                                s.active_config = coord.session.config.clone();
+                            }
+                            emit_event(&events_tx, &wake_ref, RuntimeEvent::DiagnosticsUpdated);
+                        }
+
+                        RuntimeCommand::ReloadConfig(boxed_cfg) => {
+                            let new_cfg = *boxed_cfg;
+                            if let Some(old_provider) = coord.session.reasoning_provider().cloned() {
+                                let _ = old_provider.shutdown().await;
+                            }
+                            coord.session.config = new_cfg.clone();
+                            if new_cfg.reasoning.enabled {
+                                let p = build_reasoning_provider(new_cfg.reasoning.clone());
+                                coord.session.set_reasoning_provider(Some(p));
+                            } else {
+                                coord.session.set_reasoning_provider(None);
+                            }
+                            let diag = collect_first_run_diagnostics(
+                                &coord.session.config,
+                                &coord.session.registry,
+                                coord.session.reasoning_provider().cloned(),
+                                false,
+                            ).await;
+                            {
+                                let mut s = snap_ref.lock().unwrap_or_else(|p| p.into_inner());
+                                s.hotkeys_summary = format_hotkey_summary(&new_cfg);
+                                s.diagnostics = diag;
+                                s.active_config = new_cfg;
+                                s.last_error = None;
+                                let phase = s.phase;
+                                s.push_activity(phase, "Settings saved & applied");
+                            }
+                            emit_event(&events_tx, &wake_ref, RuntimeEvent::ConfigReloaded);
+                        }
+                    }
+                }
+
+                join_res = async {
+                    match pending_stt.as_mut() {
+                        Some((_, handle)) => handle.await,
+                        None => std::future::pending().await,
+                    }
+                }, if pending_stt.is_some() => {
+                    let transcription_done_at = Instant::now();
+                    if let Some((release, _)) = pending_stt.take() {
+                        {
+                            let mut s = snap_ref.lock().unwrap_or_else(|p| p.into_inner());
+                            s.current_step = "Interpreting recognized transcript".to_string();
+                            s.push_activity(RuntimePhase::Interpreting, "Interpreting command...");
+                        }
+                        emit_event(&events_tx, &wake_ref, RuntimeEvent::StateUpdated(RuntimePhase::Interpreting));
+
+                        let job_res = match join_res {
+                            Ok(res) => res,
+                            Err(err) => Err(SpeechError::InferenceFailure(format!(
+                                "speech worker task failed: {err}"
+                            ))),
+                        };
+                        let res = coord
+                            .finish_ptt_release(release, job_res, transcription_done_at)
+                            .await;
+                        if let Some(cb) = &dictation_hook {
+                            cb(coord.session.state_machine.is_dictating());
+                        }
+                        apply_voice_cycle_result(&snap_ref, &events_tx, &wake_ref, &coord.session, res);
+                    }
+                }
+            }
+        }
+
+        // Execute complete ordered shutdown cleanly even if Shutdown bypassed queued commands
+        accept_ref.store(false, Ordering::Release);
+        {
+            let mut s = snap_ref.lock().unwrap_or_else(|p| p.into_inner());
+            s.accepting_commands = false;
+            s.shutting_down = true;
+            s.listening = false;
+            s.pending_confirmation = None;
+            s.push_activity(RuntimePhase::Cancelled, "Shutting down VCA runtime...");
+        }
+        emit_event(
+            &events_tx,
+            &wake_ref,
+            RuntimeEvent::StateUpdated(RuntimePhase::Cancelled),
+        );
+
+        if let Some((_, handle)) = pending_stt.take() {
+            handle.abort();
+            let _ = handle.await;
+        }
+        let _ = coord.on_cancel("runtime shutdown");
+        drop(_hotkey_guard.take());
+        browser.shutdown().await;
+        if let Some(provider) = coord.session.reasoning_provider().cloned() {
+            let _ = provider.shutdown().await;
+        }
+
+        // Release remaining runtime state cleanly (Steps 4b, 5, 9)
+        drop(coord);
+        {
+            let mut s = snap_ref.lock().unwrap_or_else(|p| p.into_inner());
+            s.shutting_down = false;
+            s.shutdown_completed = true;
+            s.push_activity(RuntimePhase::Idle, "Clean shutdown complete");
+        }
+        let _ = events_tx.try_send(RuntimeEvent::ShutdownCompleted);
+        notify_ui(&wake_ref);
+    });
+
+    RunningVcaRuntime {
+        handle,
+        events_rx,
+        join_handle,
+    }
+}
+
+fn notify_ui(wake_ref: &UiWakeSlot) {
+    let cb = wake_ref.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    if let Some(f) = cb {
+        f();
+    }
+}
+
+fn emit_event(tx: &mpsc::Sender<RuntimeEvent>, wake_ref: &UiWakeSlot, event: RuntimeEvent) {
+    // Critical state changes are already mirrored atomically into `RuntimeSnapshot`.
+    let _ = tx.try_send(event);
+    notify_ui(wake_ref);
+}
+
+fn sync_session_metadata<P: PlatformAutomation>(s: &mut RuntimeSnapshot, session: &VcaSession<P>) {
+    s.dictating = session.state_machine.is_dictating();
+    s.pending_confirmation = session
+        .pending_confirmation_details()
+        .map(ConfirmationPromptInfo::from_pending);
+
+    if let Some(active_id) = session.workflows.active_workflow_id() {
+        if let Some(entry) = session
+            .workflows
+            .history()
+            .iter()
+            .rev()
+            .find(|e| e.workflow_id == active_id)
+        {
+            s.current_workflow = format!(
+                "{} ({}/{} steps)",
+                entry.utterance, entry.completed_steps, entry.total_steps
+            );
+        } else {
+            s.current_workflow = format!("Active workflow #{}", active_id.0);
+        }
+    } else if let Some(resumable) = session.workflows.resumable_plan() {
+        s.current_workflow = format!(
+            "{} [Resumable {}/{}]",
+            resumable.utterance,
+            resumable.completed_steps(),
+            resumable.steps.len()
+        );
+    } else if let Some(last) = session.workflows.history().back() {
+        s.current_workflow = format!(
+            "{} [{:?} {}/{}]",
+            last.utterance, last.state, last.completed_steps, last.total_steps
+        );
+    }
+}
+
+fn apply_voice_cycle_result<P: PlatformAutomation>(
+    snap_ref: &Arc<Mutex<RuntimeSnapshot>>,
+    events_tx: &mpsc::Sender<RuntimeEvent>,
+    wake_ref: &UiWakeSlot,
+    session: &VcaSession<P>,
+    res: VoiceCycleResult,
+) {
+    match res {
+        VoiceCycleResult::Executed {
+            transcript, report, ..
+        } => {
+            apply_utterance_result(
+                snap_ref,
+                events_tx,
+                wake_ref,
+                session,
+                &transcript,
+                Ok(report),
+            );
+        }
+        VoiceCycleResult::UnresolvedTranscript {
+            transcript, reason, ..
+        } => {
+            apply_utterance_result(
+                snap_ref,
+                events_tx,
+                wake_ref,
+                session,
+                &transcript,
+                Err(reason),
+            );
+        }
+        VoiceCycleResult::NoSpeech { reason } => {
+            let mut s = snap_ref.lock().unwrap_or_else(|p| p.into_inner());
+            s.listening = false;
+            sync_session_metadata(&mut s, session);
+            s.current_step = reason.clone();
+            s.push_activity(RuntimePhase::Idle, format!("No speech: {reason}"));
+            emit_event(
+                events_tx,
+                wake_ref,
+                RuntimeEvent::StateUpdated(RuntimePhase::Idle),
+            );
+        }
+        VoiceCycleResult::Cancelled { reason } => {
+            let mut s = snap_ref.lock().unwrap_or_else(|p| p.into_inner());
+            s.listening = false;
+            sync_session_metadata(&mut s, session);
+            s.current_step = format!("Cancelled ({reason})");
+            s.push_activity(RuntimePhase::Cancelled, format!("Cancelled: {reason}"));
+            emit_event(
+                events_tx,
+                wake_ref,
+                RuntimeEvent::StateUpdated(RuntimePhase::Cancelled),
+            );
+        }
+        VoiceCycleResult::RecoveredError { message } => {
+            let mut s = snap_ref.lock().unwrap_or_else(|p| p.into_inner());
+            s.listening = false;
+            sync_session_metadata(&mut s, session);
+            s.current_step = "Recovered from error".to_string();
+            s.push_error("voice", &message);
+            s.push_activity(RuntimePhase::Failed, format!("Error: {message}"));
+            emit_event(
+                events_tx,
+                wake_ref,
+                RuntimeEvent::ErrorReported {
+                    source: "voice".into(),
+                    message,
+                },
+            );
+        }
+        VoiceCycleResult::CaptureStarted { .. } => {}
+    }
+}
+
+fn apply_utterance_result<P: PlatformAutomation>(
+    snap_ref: &Arc<Mutex<RuntimeSnapshot>>,
+    events_tx: &mpsc::Sender<RuntimeEvent>,
+    wake_ref: &UiWakeSlot,
+    session: &VcaSession<P>,
+    transcript: &str,
+    result: Result<TaskReport, String>,
+) {
+    let mut s = snap_ref.lock().unwrap_or_else(|p| p.into_inner());
+    s.listening = false;
+    let prev_dict = s.dictating;
+    sync_session_metadata(&mut s, session);
+    s.live_transcript = if prev_dict && s.dictating {
+        format!(
+            "Dictation input ({} chars, redacted)",
+            transcript.chars().count()
+        )
+    } else {
+        transcript.to_string()
+    };
+
+    if let Some(conf) = s.pending_confirmation.clone() {
+        s.current_step = "Awaiting user approval".to_string();
+        s.push_activity(
+            RuntimePhase::ConfirmationRequired,
+            format!("Confirmation required: {}", conf.summary),
+        );
+        drop(s);
+        emit_event(
+            events_tx,
+            wake_ref,
+            RuntimeEvent::ConfirmationRequired(conf),
+        );
+        return;
+    }
+
+    match result {
+        Ok(report) if report.cancelled => {
+            s.current_step = "Cancelled".to_string();
+            s.push_activity(
+                RuntimePhase::Cancelled,
+                format!("Cancelled \"{transcript}\""),
+            );
+            drop(s);
+            emit_event(
+                events_tx,
+                wake_ref,
+                RuntimeEvent::StateUpdated(RuntimePhase::Cancelled),
+            );
+        }
+        Ok(report) if report.blocked_reason.is_some() => {
+            let reason = report.blocked_reason.unwrap_or_default();
+            s.current_step = "Blocked by SafetyPolicy".to_string();
+            s.push_error("safety", &reason);
+            s.push_activity(RuntimePhase::Failed, format!("Blocked: {reason}"));
+            drop(s);
+            emit_event(
+                events_tx,
+                wake_ref,
+                RuntimeEvent::ErrorReported {
+                    source: "safety".into(),
+                    message: reason,
+                },
+            );
+        }
+        Ok(report) => {
+            let failed_msg = report
+                .outcomes
+                .iter()
+                .find_map(|o| match &o.record.lifecycle {
+                    ExecutionLifecycle::Failed { error } => Some(error.clone()),
+                    _ => None,
+                });
+            if let Some(err) = failed_msg {
+                s.current_step = "Execution failed".to_string();
+                s.push_error("execution", &err);
+                let heard = s.live_transcript.clone();
+                s.push_activity(
+                    RuntimePhase::Failed,
+                    format!("Heard \"{heard}\" -> Failed: {err}"),
+                );
+                drop(s);
+                emit_event(
+                    events_tx,
+                    wake_ref,
+                    RuntimeEvent::ErrorReported {
+                        source: "execution".into(),
+                        message: err,
+                    },
+                );
+            } else if matches!(
+                session.state_machine.state(),
+                ConversationState::WaitingForUser
+            ) {
+                s.current_step = "Awaiting clarification".to_string();
+                s.push_activity(RuntimePhase::ConfirmationRequired, "Awaiting clarification");
+                drop(s);
+                emit_event(
+                    events_tx,
+                    wake_ref,
+                    RuntimeEvent::StateUpdated(RuntimePhase::ConfirmationRequired),
+                );
+            } else {
+                let summary = report
+                    .outcomes
+                    .last()
+                    .map(|o| o.message.clone())
+                    .unwrap_or_else(|| "Completed".to_string());
+                s.current_step = summary.clone();
+                let heard = s.live_transcript.clone();
+                s.push_activity(
+                    RuntimePhase::Completed,
+                    format!("Heard \"{heard}\" -> {summary}"),
+                );
+                drop(s);
+                emit_event(
+                    events_tx,
+                    wake_ref,
+                    RuntimeEvent::StateUpdated(RuntimePhase::Completed),
+                );
+            }
+        }
+        Err(err) => {
+            s.current_step = "Failed".to_string();
+            s.push_error("session", &err);
+            let heard = s.live_transcript.clone();
+            s.push_activity(
+                RuntimePhase::Failed,
+                format!("Heard \"{heard}\" -> Error: {err}"),
+            );
+            drop(s);
+            emit_event(
+                events_tx,
+                wake_ref,
+                RuntimeEvent::ErrorReported {
+                    source: "session".into(),
+                    message: err,
+                },
+            );
+        }
+    }
+}
+
+fn format_hotkey_summary(cfg: &VcaConfig) -> String {
+    format!(
+        "PTT: {} | Cancel: {} | End Dictation: {}",
+        cfg.hotkeys.push_to_talk, cfg.hotkeys.cancel, cfg.hotkeys.finish_dictation
+    )
+}
+
+fn format_parsed_intent(intent: &ParsedIntent) -> String {
+    match intent {
+        ParsedIntent::Actions { actions, .. } => actions
+            .iter()
+            .map(format_action_brief)
+            .collect::<Vec<_>>()
+            .join(" -> "),
+        ParsedIntent::SwitchBrowser { new_browser } => {
+            format!("SwitchBrowser({new_browser})")
+        }
+        ParsedIntent::SwitchDestination { new_destination } => {
+            format!("SwitchDestination({})", new_destination.display_name())
+        }
+        ParsedIntent::ReferenceRequest { kind, raw } => {
+            format!("Reference({kind:?}): {raw}")
+        }
+        ParsedIntent::NeedsClarification { message } => format!("Clarify: {message}"),
+        ParsedIntent::ContinueLastTask => "ContinueLastTask".to_string(),
+        ParsedIntent::DictationText(t) => {
+            format!("Dictation literal ({} chars)", t.chars().count())
+        }
+        ParsedIntent::Unresolved { raw } => format!("Unresolved / LLM fallback: {raw}"),
+    }
+}
+
+pub fn format_action_brief(action: &ActionKind) -> String {
+    match action {
+        ActionKind::OpenApplication { app_id, .. } => format!("OpenApplication({app_id})"),
+        ActionKind::CloseApplication { app_id } => format!("CloseApplication({app_id})"),
+        ActionKind::FocusApplication { app_id } => format!("FocusApplication({app_id})"),
+        ActionKind::OpenFolder { target } => format!("OpenFolder({target})"),
+        ActionKind::OpenFile { path } => format!("OpenFile({})", path.display()),
+        ActionKind::SearchWeb { query, browser_id } => {
+            format!("SearchWeb({browser_id}: \"{query}\")")
+        }
+        ActionKind::NavigateBrowser { url, browser_id } => format!("Navigate({browser_id}: {url})"),
+        ActionKind::TypeText { text, .. } => format!("TypeText({} chars)", text.chars().count()),
+        ActionKind::SubmitPrompt { .. } => "SubmitPrompt".to_string(),
+        ActionKind::CancelTask { reason } => format!("CancelTask({reason})"),
+        other => format!("{other:?}"),
+    }
+}

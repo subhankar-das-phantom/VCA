@@ -253,6 +253,20 @@ impl NativeMessagingCdpTransport {
         }
     }
 
+    fn map_send_error(&self, err: String, op: &str, timeout: Duration) -> BrowserError {
+        if err.starts_with("Cancelled:") {
+            BrowserError::Cancelled(err)
+        } else if err.starts_with("Timeout:") || err.contains("timed out") {
+            BrowserError::OperationTimeout {
+                op: op.to_string(),
+                timeout_ms: timeout.as_millis() as u64,
+            }
+        } else {
+            self.set_state(BrowserConnectionState::Disconnected);
+            BrowserError::Disconnected(err)
+        }
+    }
+
     pub async fn probe_status(&self, token: Option<&TaskToken>) -> Result<Value, BrowserError> {
         let req = NmRequest::new(
             self.next_id(),
@@ -263,7 +277,7 @@ impl NativeMessagingCdpTransport {
             .bridge
             .send_request(req, token, self.op_timeout)
             .await
-            .map_err(BrowserError::Disconnected)?;
+            .map_err(|e| self.map_send_error(e, "GetStatus", self.op_timeout))?;
         if resp.ok {
             self.set_state(BrowserConnectionState::Connected);
             Ok(resp.result.unwrap_or_else(|| json!({ "ok": true })))
@@ -307,7 +321,7 @@ impl BrowserTransport for NativeMessagingCdpTransport {
                 .bridge
                 .send_request(req, token, self.op_timeout)
                 .await
-                .map_err(BrowserError::Disconnected)?;
+                .map_err(|e| self.map_send_error(e, "ListTabs", self.op_timeout))?;
             if !resp.ok {
                 let msg = resp
                     .error
@@ -358,7 +372,7 @@ impl BrowserTransport for NativeMessagingCdpTransport {
                 .bridge
                 .send_request(req, token, self.op_timeout)
                 .await
-                .map_err(BrowserError::Disconnected)?;
+                .map_err(|e| self.map_send_error(e, "AttachTab", self.op_timeout))?;
             if !resp.ok {
                 let msg = resp
                     .error
@@ -388,7 +402,7 @@ impl BrowserTransport for NativeMessagingCdpTransport {
                 .bridge
                 .send_request(req, token, self.op_timeout)
                 .await
-                .map_err(BrowserError::Disconnected)?;
+                .map_err(|e| self.map_send_error(e, "DetachTab", self.op_timeout))?;
             if !resp.ok {
                 let msg = resp
                     .error
@@ -503,7 +517,7 @@ impl CdpTransport for NativeMessagingCdpTransport {
                 self.next_id(),
                 timeout.as_millis().max(250) as u64,
                 NmCommand::SendCdpCommand {
-                    tab_id,
+                    tab_id: tab_id.clone(),
                     method: method.to_string(),
                     params,
                 },
@@ -512,7 +526,7 @@ impl CdpTransport for NativeMessagingCdpTransport {
                 .bridge
                 .send_request(req, token, timeout)
                 .await
-                .map_err(BrowserError::Disconnected)?;
+                .map_err(|e| self.map_send_error(e, method, timeout))?;
             if !resp.ok {
                 let err = resp.error.unwrap_or(crate::native_messaging::NmError {
                     code: crate::native_messaging::NmErrorCode::ProtocolError,
@@ -530,6 +544,10 @@ impl CdpTransport for NativeMessagingCdpTransport {
                     }
                     crate::native_messaging::NmErrorCode::TabNotFound
                     | crate::native_messaging::NmErrorCode::StaleTarget => {
+                        let mut active = self.active_tab_id.lock().await;
+                        if active.as_deref() == Some(tab_id.as_str()) {
+                            *active = None;
+                        }
                         Err(BrowserError::TargetClosed(err.message))
                     }
                     crate::native_messaging::NmErrorCode::ArbitraryJsBlocked => {

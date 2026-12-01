@@ -737,8 +737,11 @@ fn is_other_browser_phrase(norm: &str) -> bool {
 
 fn parse_ai_destination(norm: &str) -> Option<AiDestination> {
     match norm {
-        "gemini" | "google gemini" => Some(AiDestination::Gemini),
-        "chatgpt" | "chat gpt" => Some(AiDestination::ChatGpt),
+        "gemini" | "google gemini" | "jammy-nine" | "jammy nine" | "jemmy-nine" | "jemmy nine"
+        | "jammy-night" | "jammy night" | "jemini" => Some(AiDestination::Gemini),
+        "chatgpt" | "chat gpt" | "chat-gpt" | "chat g p t" | "charger pretty" => {
+            Some(AiDestination::ChatGpt)
+        }
         _ => None,
     }
 }

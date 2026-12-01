@@ -83,15 +83,29 @@
 - [x] **Model Comparison on Ryzen 5 4600G (`vca reasoning-bench`):** Benchmarked `Qwen3-1.7B-Q4_K_M` (`6/10` accuracy, `p50 = 2.78 s`, `1.07 GB` private RAM) vs. `Qwen3-4B-Q4_K_M` (`9/10` accuracy, `p50 = 6.24 s`, `p95 = 7.63 s`, `2.22 GB` private RAM, `32.9%` CPU), while `DeterministicParser` stays unchanged at `p50 = 0.0094 ms`.
 - [x] **Chrome MV3 Extension & Native Messaging Bridge (`extension/`, `src/native_messaging/`, `src/browser/transport.rs`, `src/browser/controller.rs`):** `BrowserTransport` abstraction (`ExternalCdpTransport` + `NativeMessagingCdpTransport`), typed/versioned `NmRequest`/`NmResponse` protocol (`<= 1 MiB`, redacted logging, internal-page & arbitrary-JS blocklist), Windows named pipe <-> stdio `NativeMessagingHost` (`vca nm-host` / `chrome-extension://` auto-detect), `vca install-nm-host` (`HKCU\SOFTWARE\Google\Chrome\NativeMessagingHosts\com.vca.bridge`), and MV3 extension with deterministic RSA-2048 ID `appenmknalkpliajihhbmolknikffipc` (`debugger`, `nativeMessaging`, `tabs`).
 - [x] **Deferred Known Limitations (Unchanged in Phase 6):** Multi-tab GitHub/Google search focus/tab-match edge cases and Memory Saver discarded-tab `Page.enable` stalls remain documented and deferred.
-- [ ] **Live Normal-Profile Chrome Verification:** `vca install-nm-host` is registered on this machine, and 8 offline pipe/stdio Chrome bridge integration tests pass (`tests/chrome_bridge_tests.rs`); live testing against the user's running normal Chrome profile awaits one-time unpacked load of `extension/` in `chrome://extensions` (`vca chrome-bridge-test --live`).
+- [ ] **Live Normal-Profile Chrome Verification:** `vca install-nm-host` is registered on this machine, and automated pipe/stdio Chrome bridge integration & disconnect/restart recovery tests pass (`tests/chrome_bridge_tests.rs`); live testing against the user's running normal Chrome profile awaits one-time unpacked load of `extension/` in `chrome://extensions` (`vca chrome-bridge-test --live`).
 
 ---
 
-## Phase 7 — Native UI, System Tray & Packaging
-- [ ] Lightweight `eframe`/`egui` status overlay + `tray-icon` menu + settings & model manager + opt-in Windows startup (disabled by default).
+## Phase 6B — Local Ollama iGPU Lifecycle, Provider Parity, Chrome Bridge Hardening & E2E Workflows (Complete except Manual Chrome Load)
+- [x] **Ollama Lifecycle & Provider Consistency (`src/reasoning/ollama.rs`, `src/reasoning/provider.rs`, `src/config/schema.rs`):** Configurable `auto_start_ollama`, bounded `ollama_keep_alive`, HTTP 404 -> `ReasoningError::ModelNotFound`, explicit child ownership tracking inside Win32 Job Objects (never terminating user-owned external Ollama daemons), shared schema/registry/safety validation with `llama.cpp`, conservative 16 GB RAM defaults, and hardware verification on `q35-2b-igpu:latest` (Ryzen 5 4600G integrated GPU, 52-case comparison benchmark). See [PHASE_6B_VALIDATION.md](PHASE_6B_VALIDATION.md).
+- [x] **Stage 6B.7 Chrome Bridge Audit & Hardening (`src/browser/transport.rs`, `tests/chrome_bridge_tests.rs`):** Cancellation/timeout vs. pipe-disconnect classification, clean `ConnectionState::Disconnected` recovery, and stale-tab clearing on `TabNotFound`/`StaleTarget`.
+- [x] **Stage 6B.8 End-to-End Deterministic & Edge Workflows (`tests/stage6b8_e2e_workflow_tests.rs`):** All 15 core desktop/browser workflows + 8 recovery/isolation scenarios (dictation isolation, multi-turn corrections, launch failure/recovery, foreground theft, target disappearance, `WaitForWindow` timeout, mid-reasoning/mid-UIA cancellation) verified end-to-end.
 
 ---
 
-## Phase 8 — Hardening, Stress Testing & Future Linux Backend
-- [ ] Long-running soak tests, rapid cancel/correction races, UIPI/focus recovery, and full Ryzen 5 4600G profiling.
-- [ ] Future Linux backend (`#[cfg(target_os = "linux")]`) reporting exact `PlatformCapabilities` (e.g., restricted Wayland focus/injection limitations).
+## Phase 7 — Native Windows Desktop Application, System Tray & Model Management (Completed & Verified)
+- [x] Shared headless `VcaRuntime` coordinator (`src/runtime/mod.rs`) driving identical audio/STT, hotkey, deterministic, UIA/CDP, safety, and reasoning pipelines across `vca gui` and `vca listen`.
+- [x] Zero-console-popup `WINDOWS_GUI` subsystem (`windows_subsystem = "windows"` + `AttachConsole(ATTACH_PARENT_PROCESS)`) for both `vca.exe` and `vca_setup.exe`.
+- [x] Fluent Dark Native Win32 UI (`src/ui/win32_gui.rs`): Per-Monitor HiDPI v2, `DWMWA_USE_IMMERSIVE_DARK_MODE`, `BitBlt` offscreen double-buffered rendering, owner-drawn buttons/toggles, System Tray (`Shell_NotifyIconW`), interactive Safety Confirmation Modal, Diagnostics dialog, and non-activating topmost `VcaVoiceOverlayPill` waveform visualizer during listening/recognizing.
+- [x] Automatic local model inventory & **Use / Offload** management (`DiscoveredModelInfo`, `RuntimeCommand::{ActivateModel, OffloadModel}`, `SpeechJob::{Unload, SwitchConfig}`, Ollama `/api/tags` + `/api/ps` + offline `%OLLAMA_MODELS%\manifests`, `unload_ollama_model`, and `models\llm\*.gguf` scanning), plus startup `warm_up` stale-target guard and `"Heard \"<transcript>\" -> ..."` timeline logging.
+- [x] Deterministic compound parser & STT robustness (`src/intent/parser.rs`): splits compound chains across `". "` / `"; "` / `", "` between command verbs and normalizes noisy ChatGPT STT transcripts (`"chat g.p.t."`, `"chat gbt"`, `"chat jpt"`, `"chatgtp"`, `"chad gpt"`).
+
+---
+
+## Phase 8 — Security Audit, Benchmarks, Native Installer & Documentation (Completed; Chrome Load Pending)
+- [x] Security audit & regression tests (`tests/phase8_security_audit_tests.rs`), fixing `OpenFolder` unregistered-path `SafetyPolicy` enforcement and GUI dictation redaction.
+- [x] Full automated suite verified (`cargo test -j 2`: **395 passed, 0 failed, 10 ignored**; `cargo fmt --all -- --check` & `cargo clippy --all-targets -j 2 -- -D warnings` clean).
+- [x] Self-contained Win32 installer/uninstaller (`src/bin/vca_setup.rs`) and bundle script (`installer/build_installer_bundle.ps1`) persisting settings to `%APPDATA%\VCA\config.toml` and bundling speech ONNX assets without copying large LLMs. See [RELEASE_CHECKLIST.md](file:///d:/SIDE%20PROJECTS/VCA/docs/RELEASE_CHECKLIST.md) and [Vca Context Handoff.md](file:///d:/SIDE%20PROJECTS/VCA/Vca%20Context%20Handoff.md).
+- [ ] Normal-profile Chrome extension manual load (`chrome://extensions` -> Load unpacked `extension/`) & `vca chrome-bridge-test --live`.
+- [ ] Future `#[cfg(target_os = "linux")]` backend (post-v0.1.0).

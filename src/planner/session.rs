@@ -158,6 +158,11 @@ impl<P: PlatformAutomation> VcaSession<P> {
         self.pending_confirmation.is_some()
     }
 
+    /// Returns the full pending confirmation payload for GUI / CLI display.
+    pub fn pending_confirmation_details(&self) -> Option<&PendingConfirmation> {
+        self.pending_confirmation.as_ref()
+    }
+
     /// Returns the confirmation prompt/summary bound to the pending confirmation, if any.
     pub fn pending_confirmation_summary(&self) -> Option<&str> {
         self.pending_confirmation
@@ -462,11 +467,17 @@ impl<P: PlatformAutomation> VcaSession<P> {
                             self.context.active_destination = Some(dest);
                         }
 
+                        let actions = self.enrich_ai_destination_prompt_actions(
+                            utterance,
+                            cmd.actions,
+                            cmd.clarified_destination,
+                        );
+
                         Ok(self
                             .execute_planned_workflow_with_pinned(
                                 task_id,
                                 utterance,
-                                cmd.actions,
+                                actions,
                                 cmd.supersedes_active,
                                 None,
                             )
@@ -480,7 +491,7 @@ impl<P: PlatformAutomation> VcaSession<P> {
                     ResolutionResult::NotFound => match other {
                         ParsedIntent::Unresolved { raw } => {
                             if let Some(res) = self
-                                .try_reasoning_fallback(task_id, utterance, is_dictating)
+                                .try_reasoning_fallback(task_id, &raw, is_dictating)
                                 .await
                             {
                                 return res;
@@ -680,7 +691,11 @@ impl<P: PlatformAutomation> VcaSession<P> {
                     &self.registry,
                     &self.config.general.default_browser,
                 ) {
-                    ResolutionResult::Resolved(cmd) => cmd.actions,
+                    ResolutionResult::Resolved(cmd) => self.enrich_ai_destination_prompt_actions(
+                        utterance,
+                        cmd.actions,
+                        cmd.clarified_destination,
+                    ),
                     ResolutionResult::NeedsClarification(msg) => {
                         self.state_machine
                             .transition(ConversationState::WaitingForUser);
@@ -1492,10 +1507,86 @@ impl<P: PlatformAutomation> VcaSession<P> {
             false,
         );
     }
+
+    /// When a live `BrowserController` is attached and a workflow navigates to an AI web chat
+    /// (`gemini.google.com` or `chatgpt.com`) with an explicit prompt query (without already
+    /// planning `TypeText`/`SubmitPrompt`), appends `WaitForElement`, `TypeText`, and `SubmitPrompt`
+    /// so the prompt is actually typed and submitted on the page.
+    fn enrich_ai_destination_prompt_actions(
+        &self,
+        utterance: &str,
+        actions: Vec<ActionKind>,
+        clarified_destination: Option<AiDestination>,
+    ) -> Vec<ActionKind> {
+        if self.engine.browser().is_none() {
+            return actions;
+        }
+        let already_handles_prompt = actions.iter().any(|a| {
+            matches!(
+                a,
+                ActionKind::TypeText { .. }
+                    | ActionKind::SubmitPrompt { .. }
+                    | ActionKind::WaitForElement { .. }
+            )
+        });
+        if already_handles_prompt {
+            return actions;
+        }
+
+        let prompt_query = extract_ai_query_if_present(utterance).or_else(|| {
+            clarified_destination
+                .filter(|d| *d != AiDestination::SearchEngine)
+                .and_then(|_| {
+                    self.context
+                        .active_query
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                })
+        });
+        let Some(query) = prompt_query else {
+            return actions;
+        };
+
+        let mut enriched = Vec::with_capacity(actions.len() + 3);
+        let mut inserted = false;
+        for act in actions {
+            let ai_browser = if !inserted {
+                match &act {
+                    ActionKind::NavigateBrowser { url, browser_id }
+                        if url.contains("gemini.google.com") || url.contains("chatgpt.com") =>
+                    {
+                        Some(browser_id.clone())
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            enriched.push(act);
+            if let Some(browser_id) = ai_browser {
+                inserted = true;
+                enriched.push(ActionKind::WaitForElement {
+                    selector: String::new(),
+                    timeout_ms: 8_000,
+                });
+                enriched.push(ActionKind::TypeText {
+                    text: query.clone(),
+                    expected_app_id: Some(browser_id.clone()),
+                });
+                enriched.push(ActionKind::SubmitPrompt {
+                    expected_app_id: Some(browser_id),
+                });
+            }
+        }
+        enriched
+    }
 }
 
 fn extract_ai_query_if_present(utterance: &str) -> Option<String> {
-    let trimmed = utterance.trim();
+    let aliased = crate::intent::parser::normalize_command_stt_aliases(utterance);
+    let trimmed = aliased.trim();
     let lower = trimmed.to_ascii_lowercase();
     for prefix in ["ask gemini ", "ask chatgpt ", "ask chat gpt "] {
         if let Some(idx) = lower.find(prefix) {
@@ -1503,22 +1594,37 @@ fn extract_ai_query_if_present(utterance: &str) -> Option<String> {
                 .trim()
                 .trim_end_matches(['.', '!', '?'])
                 .trim();
-            if !rest.is_empty()
-                && !matches!(
-                    rest.to_ascii_lowercase().as_str(),
-                    "the same thing"
-                        | "same thing"
-                        | "the same question"
-                        | "same question"
-                        | "that"
-                        | "it"
-                )
-            {
+            if !rest.is_empty() && !is_generic_query_reference(rest) {
                 return Some(rest.to_string());
             }
         }
     }
+
+    for search_prefix in ["search for ", "search ", "look up "] {
+        if let Some(s_idx) = lower.find(search_prefix) {
+            let after = trimmed[s_idx + search_prefix.len()..].trim();
+            let after_lower = after.to_ascii_lowercase();
+            for suffix in [" on gemini", " on chatgpt", " on chat gpt"] {
+                if let Some(end_idx) = after_lower.find(suffix) {
+                    let q = after[..end_idx]
+                        .trim()
+                        .trim_end_matches(['.', '!', '?'])
+                        .trim();
+                    if !q.is_empty() && !is_generic_query_reference(q) {
+                        return Some(q.to_string());
+                    }
+                }
+            }
+        }
+    }
     None
+}
+
+fn is_generic_query_reference(text: &str) -> bool {
+    matches!(
+        text.to_ascii_lowercase().as_str(),
+        "the same thing" | "same thing" | "the same question" | "same question" | "that" | "it"
+    )
 }
 
 fn is_superseding_command_during_clarification(parsed: &ParsedIntent, utterance: &str) -> bool {
@@ -2164,5 +2270,66 @@ mod tests {
             pending.remaining_actions.as_slice(),
             [ActionKind::ToggleControl { .. }]
         ));
+    }
+
+    #[test]
+    fn enriches_ai_destination_navigation_with_wait_type_and_submit_only_when_browser_controller_present()
+     {
+        let platform = TestMockPlatform::new(vec![], None, None);
+        let reg = test_registry();
+        let cfg = VcaConfig::default();
+
+        let base_actions = vec![
+            ActionKind::OpenApplication {
+                app_id: "chrome".to_string(),
+                args: vec![],
+            },
+            ActionKind::NavigateBrowser {
+                url: "https://gemini.google.com/app".to_string(),
+                browser_id: "chrome".to_string(),
+            },
+        ];
+
+        // Without BrowserController (legacy/mock sessions), NavigateBrowser stays unchanged.
+        let without_bc = VcaSession::new(platform.clone(), cfg.clone(), reg.clone());
+        let untouched = without_bc.enrich_ai_destination_prompt_actions(
+            "Open chrome then ask Gemini hello how are you",
+            base_actions.clone(),
+            None,
+        );
+        assert_eq!(untouched, base_actions);
+
+        // With BrowserController, WaitForElement + TypeText + SubmitPrompt are inserted.
+        let bc = Arc::new(crate::browser::BrowserController::new(1000, 1000));
+        let with_bc = VcaSession::new_with_browser(platform, cfg, reg, bc);
+        let enriched = with_bc.enrich_ai_destination_prompt_actions(
+            "Open chrome then ask jammy-nine hello how are you",
+            base_actions,
+            None,
+        );
+        assert_eq!(
+            enriched,
+            vec![
+                ActionKind::OpenApplication {
+                    app_id: "chrome".to_string(),
+                    args: vec![],
+                },
+                ActionKind::NavigateBrowser {
+                    url: "https://gemini.google.com/app".to_string(),
+                    browser_id: "chrome".to_string(),
+                },
+                ActionKind::WaitForElement {
+                    selector: String::new(),
+                    timeout_ms: 8_000,
+                },
+                ActionKind::TypeText {
+                    text: "hello how are you".to_string(),
+                    expected_app_id: Some("chrome".to_string()),
+                },
+                ActionKind::SubmitPrompt {
+                    expected_app_id: Some("chrome".to_string()),
+                },
+            ]
+        );
     }
 }

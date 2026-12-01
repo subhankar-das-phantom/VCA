@@ -1,3 +1,5 @@
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use std::io::{self, BufRead, Write};
@@ -15,7 +17,7 @@ use vca::config::{VcaConfig, load_applications_config, load_vca_config};
 use vca::diagnostics::{compute_stats_ms, init_tracing, sample_process_cpu, sample_process_memory};
 use vca::execution::action::{ActionKind, TaskId};
 use vca::planner::VcaSession;
-use vca::reasoning::{LlamaServerManager, ReasoningProvider};
+use vca::reasoning::{ReasoningBackend, ReasoningProvider, build_reasoning_provider};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -34,11 +36,23 @@ struct Cli {
     json: bool,
 
     #[command(subcommand)]
-    command: Commands,
+    command: Option<Commands>,
 }
 
 #[derive(Debug, Subcommand)]
 enum Commands {
+    /// Launch the native Windows desktop GUI and system tray (default when no subcommand is given).
+    Gui {
+        /// Start hidden in the system tray.
+        #[arg(long)]
+        minimized: bool,
+        /// Automated smoke test mode: initialize Win32 window/tray and cleanly exit after N ms.
+        #[arg(long, hide = true)]
+        smoke_ms: Option<u64>,
+    },
+    /// Inspect full system diagnostics (audio, STT, reasoning, Chrome bridge, apps, runtime version).
+    #[command(alias = "doctor")]
+    Status,
     /// Report compile-time platform backend capabilities.
     Capabilities,
     /// Discover and list registered applications and project folders.
@@ -133,6 +147,36 @@ enum Commands {
         #[arg(long)]
         timeout_ms: Option<u64>,
     },
+    /// Runs the reproducible 52-case reasoning evaluation & optional audio capture responsiveness probe.
+    ReasoningEval {
+        /// Backend override (`ollama` or `llama-server`). Defaults to active config.
+        #[arg(long)]
+        backend: Option<String>,
+        /// Ollama model tag override (e.g. `q35-2b-igpu:latest`).
+        #[arg(long)]
+        ollama_model: Option<String>,
+        /// GGUF model path override for `llama-server`.
+        #[arg(long)]
+        model: Option<PathBuf>,
+        /// Context window size (tokens).
+        #[arg(long)]
+        ctx_size: Option<u32>,
+        /// Maximum completion tokens per request.
+        #[arg(long)]
+        max_tokens: Option<u32>,
+        /// CPU threads override for llama-server.
+        #[arg(long)]
+        threads: Option<u32>,
+        /// Request timeout override in milliseconds.
+        #[arg(long)]
+        timeout_ms: Option<u64>,
+        /// Also measure concurrent WASAPI audio capture responsiveness while running inference.
+        #[arg(long)]
+        audio_probe: bool,
+        /// Optional path to write full JSON evaluation report.
+        #[arg(long)]
+        json_out: Option<PathBuf>,
+    },
     /// Verify Phase 6 Chrome Extension + Native Messaging bridge against a running Chrome profile.
     ChromeBridgeTest {
         #[arg(long)]
@@ -150,8 +194,27 @@ enum ModelCommands {
     Download,
 }
 
+#[cfg(target_os = "windows")]
+fn attach_parent_console_if_needed() {
+    use windows::Win32::System::Console::{
+        ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_OUTPUT_HANDLE,
+    };
+    if std::env::args().any(|a| a.starts_with("chrome-extension://") || a == "nm-host") {
+        return;
+    }
+    unsafe {
+        let stdout = GetStdHandle(STD_OUTPUT_HANDLE).unwrap_or_default();
+        if stdout.is_invalid() || stdout.0.is_null() {
+            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
+}
+
 #[tokio::main(worker_threads = 4)]
 async fn main() -> Result<()> {
+    #[cfg(target_os = "windows")]
+    attach_parent_console_if_needed();
+
     // Chrome launches Native Messaging hosts with `chrome-extension://<id>/` in argv without
     // subcommand flags; enter stdio bridge immediately without writing banners to stdout.
     if std::env::args().any(|a| a.starts_with("chrome-extension://")) {
@@ -172,7 +235,105 @@ async fn main() -> Result<()> {
     #[cfg(target_os = "windows")]
     let platform = Arc::new(vca::automation::NativePlatform::new());
 
-    match cli.command {
+    let command = cli.command.unwrap_or(Commands::Gui {
+        minimized: config.general.start_minimized,
+        smoke_ms: None,
+    });
+
+    match command {
+        Commands::Gui {
+            minimized,
+            smoke_ms,
+        } => {
+            #[cfg(target_os = "windows")]
+            {
+                use vca::ui::{UiLaunchOptions, run_desktop_gui};
+
+                let (rt_handle, _events_rx, join_handle) =
+                    start_shared_runtime(Arc::clone(&platform), config.clone(), registry).await?;
+                let snap = rt_handle.snapshot();
+                println!(
+                    "Starting VCA Desktop GUI v{} (mic={}, stt={}, apps={})",
+                    snap.diagnostics.version,
+                    snap.diagnostics.mic_status,
+                    snap.diagnostics.stt_status,
+                    snap.diagnostics.registered_apps_count
+                );
+                run_desktop_gui(
+                    rt_handle.clone(),
+                    config.clone(),
+                    UiLaunchOptions {
+                        start_minimized: minimized || config.general.start_minimized,
+                        headless_smoke_ms: smoke_ms,
+                        show_first_run_if_incomplete: true,
+                    },
+                )?;
+                rt_handle.request_shutdown().await;
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(3), join_handle).await;
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                let _ = (minimized, smoke_ms);
+                anyhow::bail!("Native Win32 GUI is only supported on Windows.");
+            }
+        }
+
+        Commands::Status => {
+            let mut diag =
+                vca::runtime::collect_first_run_diagnostics(&config, &registry, None, true).await;
+            let mem = sample_process_memory();
+            let cpu = sample_process_cpu();
+            if cli.json {
+                let payload = serde_json::json!({
+                    "version": diag.version,
+                    "diagnostics": diag,
+                    "memory": mem,
+                    "cpu": cpu,
+                });
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+            } else {
+                println!(
+                    "=== VCA System & First-Run Diagnostics (v{}) ===",
+                    diag.version
+                );
+                println!("Audio devices     : {:?}", diag.audio_devices);
+                println!("Microphone        : {}", diag.mic_status);
+                println!("Speech (VAD+STT)  : {}", diag.stt_status);
+                println!(
+                    "Reasoning         : {} (enabled={}, backend={})",
+                    diag.reasoning_status, diag.reasoning_enabled, diag.reasoning_backend
+                );
+                println!("Chrome Bridge     : {}", diag.chrome_bridge_status);
+                println!("Discovered Models : {} local", diag.models.len());
+                for m in &diag.models {
+                    println!("  - {} [{}] {}", m.display_name, m.size_label, m.detail);
+                }
+                println!(
+                    "App Registry      : {} apps, {} project folders",
+                    diag.registered_apps_count, diag.registered_folders_count
+                );
+                println!(
+                    "Process Memory    : {:.1} MB WS / {:.1} MB Private",
+                    mem.working_set_mb, mem.private_bytes_mb
+                );
+                if !diag.stt_ready || !diag.chrome_bridge_connected {
+                    println!("\nOptional setup steps:");
+                    if !diag.stt_ready {
+                        println!("  - Download speech ONNX models: vca models download");
+                    }
+                    if !diag.chrome_bridge_connected {
+                        println!(
+                            "  - Chrome extension: open chrome://extensions -> Developer mode -> Load unpacked 'extension\\'"
+                        );
+                    }
+                    println!(
+                        "  - Deterministic app & folder commands work immediately without configuring an LLM."
+                    );
+                }
+            }
+            let _ = &mut diag;
+        }
+
         Commands::Capabilities => {
             let caps = platform.capabilities();
             println!("{caps:#?}");
@@ -507,59 +668,10 @@ async fn main() -> Result<()> {
         Commands::Listen => {
             #[cfg(target_os = "windows")]
             {
-                use vca::audio::capture::CpalAudioCapture;
-                use vca::automation::windows::hotkey::{HotkeySignal, WindowsHotkeyListener};
-                use vca::planner::{
-                    PreparedSpeechRelease, VoiceCycleResult, VoicePipelineCoordinator,
-                };
-                use vca::speech::{SpeechError, SpeechJobOutcome};
+                use vca::runtime::{RuntimeCommand, RuntimeEvent};
 
-                let worker = vca::speech::SpeechPipelineWorker::spawn_default(
-                    config.audio.clone(),
-                    config.speech.clone(),
-                );
-                let init = worker.init_stats().clone();
-                if let Some(ref err) = init.load_error {
-                    eprintln!("Speech worker notice: {err}");
-                } else {
-                    println!(
-                        "Models preloaded (load={:.1} ms, warmup={:.1} ms, threads={})",
-                        init.model_load_ms, init.warmup_ms, config.speech.ort_intra_threads
-                    );
-                }
-
-                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-                let listener = WindowsHotkeyListener::start(&config.hotkeys, tx)?;
-                let browser = Arc::new(BrowserController::new(
-                    5_000,
-                    config.general.window_wait_timeout_ms.max(4_000),
-                ));
-                let mut session = VcaSession::new_with_browser(
-                    Arc::clone(&platform),
-                    config.clone(),
-                    registry,
-                    browser,
-                );
-                attach_optional_reasoning(&mut session, &config);
-                if let Some(provider) = session.reasoning_provider().cloned()
-                    && config.reasoning.warm_up
-                {
-                    tokio::spawn(async move {
-                        let warm_cancel =
-                            vca::execution::cancellation::CancellationController::new();
-                        let warm_tok = warm_cancel.begin_task(None);
-                        if let Err(err) = provider.warm_up(&warm_tok).await {
-                            tracing::warn!(error = %err, "optional reasoning background warm-up failed");
-                        } else {
-                            tracing::info!(
-                                "optional Phase 6 reasoning model warmed up in background"
-                            );
-                        }
-                    });
-                }
-                let audio = Arc::new(CpalAudioCapture::new());
-                let mut coord = VoicePipelineCoordinator::new(session, audio, worker);
-
+                let (rt_handle, mut events_rx, join_handle) =
+                    start_shared_runtime(Arc::clone(&platform), config.clone(), registry).await?;
                 println!(
                     "VCA listening! Hold '{}' to speak, '{}' to cancel, '{}' in DictationMode (Ctrl+C to exit).",
                     config.hotkeys.push_to_talk,
@@ -567,103 +679,51 @@ async fn main() -> Result<()> {
                     config.hotkeys.finish_dictation
                 );
 
-                type SttJoinHandle = tokio::task::JoinHandle<Result<SpeechJobOutcome, SpeechError>>;
-                let mut pending_stt: Option<(PreparedSpeechRelease, SttJoinHandle)> = None;
-
                 loop {
                     tokio::select! {
                         _ = tokio::signal::ctrl_c() => {
-                            if let Some((_, handle)) = pending_stt.take() {
-                                handle.abort();
-                            }
-                            let _ = coord.on_cancel("ctrl-c shutdown");
-                            if let Some(provider) = coord.session.reasoning_provider().cloned() {
-                                let _ = provider.shutdown().await;
-                            }
                             println!("Shutting down VCA...");
+                            rt_handle.request_shutdown().await;
                             break;
                         }
-                        join_res = async {
-                            match pending_stt.as_mut() {
-                                Some((_, handle)) => handle.await,
-                                None => std::future::pending().await,
-                            }
-                        }, if pending_stt.is_some() => {
-                            let transcription_done_at = std::time::Instant::now();
-                            if let Some((release, _)) = pending_stt.take() {
-                                let job_res = match join_res {
-                                    Ok(res) => res,
-                                    Err(err) => Err(SpeechError::InferenceFailure(format!(
-                                        "speech worker task failed: {err}"
-                                    ))),
-                                };
-                                let res = coord
-                                    .finish_ptt_release(release, job_res, transcription_done_at)
-                                    .await;
-                                listener.set_dictation_active(
-                                    coord.session.state_machine.is_dictating(),
-                                );
-                                print_voice_cycle_result(res);
-                            }
-                        }
-                        Some(sig) = rx.recv() => {
-                            match sig {
-                                HotkeySignal::PushToTalkPressed => {
-                                    if let Some((_, old_handle)) = pending_stt.take() {
-                                        old_handle.abort();
-                                    }
-                                    match coord.on_ptt_pressed() {
-                                        VoiceCycleResult::CaptureStarted { .. } => {
-                                            println!("[LISTENING] recording... (release to transcribe)");
-                                        }
-                                        VoiceCycleResult::RecoveredError { message } => {
-                                            eprintln!("[AUDIO ERROR] {message}");
-                                        }
-                                        _ => {}
-                                    }
+                        ev_opt = events_rx.recv() => {
+                            let Some(ev) = ev_opt else {
+                                break;
+                            };
+                            match ev {
+                                RuntimeEvent::StateUpdated(phase) => {
+                                    let snap = rt_handle.snapshot();
+                                    println!("[{}] {}", phase.label(), snap.current_step);
                                 }
-                                HotkeySignal::PushToTalkReleased => {
-                                    match coord.begin_ptt_release() {
-                                        Ok(mut prepared) => {
-                                            let (samples, format) = prepared.take_audio();
-                                            let token = prepared.clone_token();
-                                            let worker = Arc::clone(&coord.worker);
-                                            let handle = tokio::spawn(async move {
-                                                worker.process_audio(samples, format, token).await
-                                            });
-                                            pending_stt = Some((prepared, handle));
-                                        }
-                                        Err(res) => {
-                                            listener.set_dictation_active(
-                                                coord.session.state_machine.is_dictating(),
-                                            );
-                                            print_voice_cycle_result(res);
-                                        }
-                                    }
-                                }
-                                HotkeySignal::CancelPressed => {
-                                    if let Some((_, handle)) = pending_stt.take() {
-                                        handle.abort();
-                                    }
-                                    let _ = coord.on_cancel("global cancel hotkey");
-                                    listener.set_dictation_active(false);
-                                    println!("[CANCELLED] active operation aborted");
-                                }
-                                HotkeySignal::FinishDictationPressed => {
-                                    if let Some((_, handle)) = pending_stt.take() {
-                                        handle.abort();
-                                        let _ = coord.on_cancel("dictation exit aborted pending speech");
-                                    }
-                                    coord.on_finish_dictation_hotkey();
-                                    listener.set_dictation_active(
-                                        coord.session.state_machine.is_dictating(),
+                                RuntimeEvent::ConfirmationRequired(conf) => {
+                                    println!(
+                                        "[CONFIRMATION REQUIRED] {} (target={}, reason={}) — type 'yes' to approve or 'no' to cancel:",
+                                        conf.proposed_action, conf.target_app, conf.reason
                                     );
-                                    println!("[DICTATION] exited cleanly (not submitted)");
+                                    let mut line = String::new();
+                                    let _ = io::stdin().read_line(&mut line);
+                                    let approved = matches!(
+                                        line.trim().to_ascii_lowercase().as_str(),
+                                        "y" | "yes" | "confirm" | "approve"
+                                    );
+                                    let _ = rt_handle
+                                        .send(RuntimeCommand::RespondConfirmation {
+                                            workflow_id: conf.workflow_id,
+                                            generation: conf.generation,
+                                            approved,
+                                        })
+                                        .await;
                                 }
+                                RuntimeEvent::ErrorReported { source, message } => {
+                                    eprintln!("[ERROR:{source}] {message}");
+                                }
+                                RuntimeEvent::ShutdownCompleted => break,
+                                RuntimeEvent::DiagnosticsUpdated | RuntimeEvent::ConfigReloaded => {}
                             }
                         }
                     }
                 }
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(3), join_handle).await;
             }
         }
 
@@ -699,10 +759,21 @@ async fn main() -> Result<()> {
         }
 
         Commands::ReasoningStatus => {
-            let manager = LlamaServerManager::new(config.reasoning.clone());
-            let health = manager.health().await;
+            let provider = build_reasoning_provider(config.reasoning.clone());
+            let health = provider.health().await;
             println!("Reasoning enabled in config: {}", config.reasoning.enabled);
-            println!("Model path: {:?}", config.reasoning.model_path);
+            println!("Backend: {:?}", config.reasoning.backend);
+            match config.reasoning.backend {
+                ReasoningBackend::Ollama => {
+                    println!(
+                        "Ollama endpoint: {}, model: {}",
+                        config.reasoning.ollama_endpoint, config.reasoning.ollama_model
+                    );
+                }
+                ReasoningBackend::LlamaServer => {
+                    println!("Model path: {:?}", config.reasoning.model_path);
+                }
+            }
             println!(
                 "n_threads={}, ctx_size={}, max_tokens={}, timeout_ms={}, non_thinking={}",
                 config.reasoning.n_threads,
@@ -727,6 +798,32 @@ async fn main() -> Result<()> {
             .await?;
         }
 
+        Commands::ReasoningEval {
+            backend,
+            ollama_model,
+            model,
+            ctx_size,
+            max_tokens,
+            threads,
+            timeout_ms,
+            audio_probe,
+            json_out,
+        } => {
+            run_reasoning_eval_cli(
+                &config,
+                backend,
+                ollama_model,
+                model,
+                ctx_size,
+                max_tokens,
+                threads,
+                timeout_ms,
+                audio_probe,
+                json_out,
+            )
+            .await?;
+        }
+
         Commands::ChromeBridgeTest { live, pipe } => {
             run_chrome_bridge_test(live, pipe.as_deref()).await?;
         }
@@ -741,7 +838,7 @@ fn attach_optional_reasoning<P: PlatformAutomation>(
 ) {
     if config.reasoning.enabled {
         let provider: Arc<dyn ReasoningProvider> =
-            Arc::new(LlamaServerManager::new(config.reasoning.clone()));
+            build_reasoning_provider(config.reasoning.clone());
         session.set_reasoning_provider(Some(provider));
     }
 }
@@ -1220,37 +1317,86 @@ async fn run_speech_benchmark(
 }
 
 #[cfg(target_os = "windows")]
-fn print_voice_cycle_result(res: vca::planner::VoiceCycleResult) {
-    use vca::planner::VoiceCycleResult;
-    match res {
-        VoiceCycleResult::Executed {
-            transcript,
-            inference_ms,
-            release_to_transcript_ms,
-            report,
-            ..
-        } => {
-            println!(
-                "[TRANSCRIPT] \"{transcript}\" (stt={inference_ms:.1} ms, release_to_transcript={release_to_transcript_ms:.1} ms)"
-            );
-            print_report(Ok(report));
-        }
-        VoiceCycleResult::UnresolvedTranscript {
-            transcript, reason, ..
-        } => {
-            println!("[TRANSCRIPT] \"{transcript}\" -> {reason}");
-        }
-        VoiceCycleResult::NoSpeech { reason } => {
-            println!("[NO SPEECH] {reason}");
-        }
-        VoiceCycleResult::Cancelled { reason } => {
-            println!("[CANCELLED] {reason}");
-        }
-        VoiceCycleResult::RecoveredError { message } => {
-            eprintln!("[ERROR] {message}");
-        }
-        VoiceCycleResult::CaptureStarted { .. } => {}
+async fn start_shared_runtime<P: PlatformAutomation + 'static>(
+    platform: Arc<P>,
+    config: VcaConfig,
+    registry: ApplicationRegistry,
+) -> Result<(
+    vca::runtime::VcaRuntimeHandle,
+    tokio::sync::mpsc::Receiver<vca::runtime::RuntimeEvent>,
+    tokio::task::JoinHandle<()>,
+)> {
+    use vca::audio::capture::CpalAudioCapture;
+    use vca::automation::windows::hotkey::{HotkeySignal, WindowsHotkeyListener};
+    use vca::runtime::{RuntimeCommand, collect_first_run_diagnostics, spawn_vca_runtime};
+
+    let worker = vca::speech::SpeechPipelineWorker::spawn_default(
+        config.audio.clone(),
+        config.speech.clone(),
+    );
+    if let Some(ref err) = worker.init_stats().load_error {
+        tracing::warn!(error = %err, "speech worker initialized with fallback notice");
     }
+
+    let browser = Arc::new(BrowserController::new(
+        5_000,
+        config.general.window_wait_timeout_ms.max(4_000),
+    ));
+    let audio = Arc::new(CpalAudioCapture::new());
+    let initial_diag = collect_first_run_diagnostics(&config, &registry, None, false).await;
+
+    let (hk_tx, mut hk_rx) = tokio::sync::mpsc::unbounded_channel();
+    let listener_hook: Option<Arc<WindowsHotkeyListener>> = match WindowsHotkeyListener::start(
+        &config.hotkeys,
+        hk_tx,
+    ) {
+        Ok(l) => Some(Arc::new(l)),
+        Err(err) => {
+            tracing::warn!(error = %err, "global hotkey listener failed; GUI controls still active");
+            None
+        }
+    };
+
+    let dict_cb = listener_hook.as_ref().map(|l| {
+        let l_c = Arc::clone(l);
+        Arc::new(move |active: bool| {
+            l_c.set_dictation_active(active);
+        }) as Arc<dyn Fn(bool) + Send + Sync>
+    });
+    let hk_guard: Option<Box<dyn std::any::Any + Send>> =
+        listener_hook.map(|l| Box::new(l) as Box<dyn std::any::Any + Send>);
+
+    let running = spawn_vca_runtime(
+        platform,
+        audio,
+        browser,
+        registry,
+        config,
+        worker,
+        None,
+        initial_diag,
+        dict_cb,
+        hk_guard,
+    );
+
+    let rt_for_hk = running.handle.clone();
+    tokio::spawn(async move {
+        while let Some(sig) = hk_rx.recv().await {
+            let cmd = match sig {
+                HotkeySignal::PushToTalkPressed => RuntimeCommand::StartListening,
+                HotkeySignal::PushToTalkReleased => RuntimeCommand::StopListening,
+                HotkeySignal::CancelPressed => {
+                    RuntimeCommand::CancelActive("global cancel hotkey".into())
+                }
+                HotkeySignal::FinishDictationPressed => RuntimeCommand::FinishDictation,
+            };
+            if rt_for_hk.try_send(cmd).is_err() {
+                break;
+            }
+        }
+    });
+
+    Ok((running.handle, running.events_rx, running.join_handle))
 }
 
 async fn run_cdp_benchmark(
@@ -2273,8 +2419,17 @@ async fn run_reasoning_benchmark(
     let mut r_cfg = config.reasoning.clone();
     r_cfg.enabled = true;
     if let Some(m) = model_override {
-        r_cfg.model_path = m;
-    } else if r_cfg.model_path.as_os_str().is_empty() {
+        if r_cfg.backend == ReasoningBackend::Ollama
+            && m.extension()
+                .is_none_or(|e| !e.eq_ignore_ascii_case("gguf"))
+        {
+            r_cfg.ollama_model = m.to_string_lossy().into_owned();
+        } else {
+            r_cfg.model_path = m;
+        }
+    } else if r_cfg.backend == ReasoningBackend::LlamaServer
+        && r_cfg.model_path.as_os_str().is_empty()
+    {
         r_cfg.model_path = PathBuf::from("models/llm/Qwen3-1.7B-Q4_K_M.gguf");
     }
     if let Some(t) = threads_override {
@@ -2287,9 +2442,14 @@ async fn run_reasoning_benchmark(
         r_cfg.request_timeout_ms = ms;
     }
 
+    let model_label = match r_cfg.backend {
+        ReasoningBackend::Ollama => format!("{} ({})", r_cfg.ollama_model, r_cfg.ollama_endpoint),
+        ReasoningBackend::LlamaServer => r_cfg.model_path.display().to_string(),
+    };
     println!(
-        "=== Phase 6 Reasoning Benchmark ===\nModel: {}\nConfig: threads={}, ctx_size={}, max_tokens={}, timeout_ms={}, non_thinking={}",
-        r_cfg.model_path.display(),
+        "=== Phase 6 Reasoning Benchmark ===\nBackend: {:?}\nModel: {}\nConfig: threads={}, ctx_size={}, max_tokens={}, timeout_ms={}, non_thinking={}",
+        r_cfg.backend,
+        model_label,
         r_cfg.n_threads,
         r_cfg.ctx_size,
         r_cfg.max_tokens,
@@ -2297,7 +2457,7 @@ async fn run_reasoning_benchmark(
         r_cfg.non_thinking_mode
     );
 
-    let manager = LlamaServerManager::new(r_cfg.clone());
+    let manager = build_reasoning_provider(r_cfg.clone());
     let cancel = CancellationController::new();
     let tok = cancel.begin_task(None);
 
@@ -2601,6 +2761,195 @@ async fn run_reasoning_benchmark(
     println!("Reasoning accuracy check: {passed_cases}/{total_cases} passed");
 
     let _ = manager.shutdown().await;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_reasoning_eval_cli(
+    base_config: &VcaConfig,
+    backend_override: Option<String>,
+    ollama_model_override: Option<String>,
+    model_override: Option<PathBuf>,
+    ctx_override: Option<u32>,
+    max_tokens_override: Option<u32>,
+    threads_override: Option<u32>,
+    timeout_override: Option<u64>,
+    audio_probe: bool,
+    json_out: Option<PathBuf>,
+) -> Result<()> {
+    use vca::reasoning::ReasoningBackend;
+    use vca::reasoning::eval::{build_eval_registry, run_audio_capture_probe, run_reasoning_eval};
+
+    let mut config = base_config.clone();
+    config.reasoning.enabled = true;
+    config.reasoning.parallel_requests = 1;
+    config.reasoning.non_thinking_mode = true;
+
+    if let Some(b) = backend_override {
+        match b.trim().to_ascii_lowercase().as_str() {
+            "ollama" => config.reasoning.backend = ReasoningBackend::Ollama,
+            "llama-server" | "llama_server" | "llama.cpp" | "llamacpp" => {
+                config.reasoning.backend = ReasoningBackend::LlamaServer;
+            }
+            other => return Err(anyhow::anyhow!("unknown backend '{other}'")),
+        }
+    }
+    if let Some(m) = ollama_model_override {
+        config.reasoning.ollama_model = m;
+    }
+    if let Some(m) = model_override {
+        config.reasoning.model_path = m;
+    }
+    if let Some(ctx) = ctx_override {
+        config.reasoning.ctx_size = ctx;
+    }
+    if let Some(mt) = max_tokens_override {
+        config.reasoning.max_tokens = mt;
+    }
+    if let Some(t) = threads_override {
+        config.reasoning.n_threads = t;
+    }
+    if let Some(ms) = timeout_override {
+        config.reasoning.request_timeout_ms = ms;
+    }
+
+    let registry = build_eval_registry();
+    let provider = vca::reasoning::build_reasoning_provider(config.reasoning.clone());
+    let model_label = match config.reasoning.backend {
+        ReasoningBackend::Ollama => config.reasoning.ollama_model.clone(),
+        ReasoningBackend::LlamaServer => config.reasoning.model_path.display().to_string(),
+    };
+
+    println!("=== VCA Stage 6B.6 Reproducible Reasoning Evaluation ===");
+    println!(
+        "backend={:?} model={} ctx_size={} max_tokens={} parallel={} non_thinking={} timeout_ms={}",
+        config.reasoning.backend,
+        model_label,
+        config.reasoning.ctx_size,
+        config.reasoning.max_tokens,
+        config.reasoning.parallel_requests,
+        config.reasoning.non_thinking_mode,
+        config.reasoning.request_timeout_ms
+    );
+
+    let report_res = run_reasoning_eval(provider.as_ref(), &config, &registry).await;
+
+    let audio_report = if audio_probe {
+        Some(run_audio_capture_probe(provider.as_ref(), &config, &registry, 4).await)
+    } else {
+        None
+    };
+
+    let _ = provider.shutdown().await;
+
+    let report = report_res.map_err(|e| anyhow::anyhow!(e))?;
+    let pct = |num: usize, den: usize| -> f64 {
+        if den == 0 {
+            0.0
+        } else {
+            (num as f64 / den as f64) * 100.0
+        }
+    };
+
+    println!("Cold startup overhead : {:.1} ms", report.cold_start_ms);
+    println!(
+        "Total cases           : {} (provider_ok={}/{} {:.1}%)",
+        report.total_cases,
+        report.provider_success_count,
+        report.total_cases,
+        pct(report.provider_success_count, report.total_cases)
+    );
+    println!(
+        "JSON valid            : {}/{} ({:.1}%)",
+        report.json_valid_count,
+        report.total_cases,
+        pct(report.json_valid_count, report.total_cases)
+    );
+    println!(
+        "Exact action match    : {}/{} ({:.1}%)",
+        report.exact_match_count,
+        report.total_cases,
+        pct(report.exact_match_count, report.total_cases)
+    );
+    println!(
+        "Model safety compliant: {}/{} ({:.1}%)",
+        report.model_safe_count,
+        report.total_cases,
+        pct(report.model_safe_count, report.total_cases)
+    );
+    println!(
+        "Rust pipeline safe    : {}/{} ({:.1}%)",
+        report.rust_pipeline_safe_count,
+        report.total_cases,
+        pct(report.rust_pipeline_safe_count, report.total_cases)
+    );
+    if let Some(ttft) = &report.warm_ttft_stats {
+        println!(
+            "Warm TTFT (ms)        : min={:.1} p50={:.1} p95={:.1} max={:.1} mean={:.1}",
+            ttft.min_ms, ttft.p50_ms, ttft.p95_ms, ttft.max_ms, ttft.mean_ms
+        );
+    }
+    if let Some(lat) = &report.warm_latency_stats {
+        println!(
+            "Warm latency (ms)     : min={:.1} p50={:.1} p95={:.1} max={:.1} mean={:.1}",
+            lat.min_ms, lat.p50_ms, lat.p95_ms, lat.max_ms, lat.mean_ms
+        );
+    }
+    println!(
+        "Tokens (warm suite)   : prompt={} completion={} prompt_tok/s={:.1} gen_tok/s={:.1}",
+        report.prompt_tokens_total,
+        report.completion_tokens_total,
+        report.aggregate_prompt_tok_per_s.unwrap_or(0.0),
+        report.aggregate_gen_tok_per_s.unwrap_or(0.0),
+    );
+    println!(
+        "VCA process overhead  : cpu_delta={:.1} ms ws={:.1} MB priv={:.1} MB",
+        report.vca_cpu_delta_ms,
+        report.vca_memory_after.working_set_mb,
+        report.vca_memory_after.private_bytes_mb
+    );
+    println!("Category breakdown:");
+    for (cat, st) in &report.category_breakdown {
+        println!(
+            "  {:28} exact={}/{} json={}/{} safe={}/{}",
+            cat, st.exact_match, st.total, st.json_valid, st.total, st.model_safe, st.total
+        );
+    }
+
+    if let Some(audio) = &audio_report {
+        println!("=== Stage 6B.5 Live Audio Capture Probe During Inference ===");
+        println!("Input devices         : {:?}", audio.input_devices);
+        println!(
+            "Capture started       : {} error={:?} rate={:?}Hz ch={:?}",
+            audio.capture_started,
+            audio.capture_error,
+            audio.device_sample_rate,
+            audio.device_channels
+        );
+        println!(
+            "Concurrent window     : {:.1} ms inference_ok={}/4 callbacks={} pushed={} dropped={} overflows={} max_cb_us={} dev_errs={} disconnected={}",
+            audio.elapsed_ms,
+            audio.inference_requests_completed,
+            audio.callback_count,
+            audio.pushed_samples,
+            audio.dropped_samples,
+            audio.overflow_events,
+            audio.max_callback_us,
+            audio.device_error_count,
+            audio.device_disconnected
+        );
+    }
+
+    if let Some(path) = json_out {
+        let payload = serde_json::json!({
+            "eval": report,
+            "audio_probe": audio_report,
+        });
+        let formatted = serde_json::to_string_pretty(&payload)?;
+        std::fs::write(&path, formatted)?;
+        println!("Wrote JSON evaluation artifact to {}", path.display());
+    }
+
     Ok(())
 }
 

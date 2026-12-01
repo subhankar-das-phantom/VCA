@@ -71,3 +71,15 @@ All Rust transitive crates and planned model weights are audited independently i
 1. **Honest Permission Scope:** `extension/manifest.json` requests `["debugger", "nativeMessaging", "tabs"]` with **no** `<all_urls>` host permissions, **no** `cookies`, and **no** `scripting`. Chrome displays a broad permission warning upon extension installation and a yellow debugging infobar when attached to a tab; VCA discloses this honestly and never attempts silent/policy-forced extension installation.
 2. **Exact Origin & Identity Pinning:** `extension/manifest.json` pins a deterministic RSA-2048 `"key"` (`appenmknalkpliajihhbmolknikffipc`), and `vca-nm-host.json` sets `"allowed_origins": ["chrome-extension://appenmknalkpliajihhbmolknikffipc/"]` with zero wildcards. `NativeMessagingHost` validates the `chrome-extension://<id>/` argument and rejects remote pipe clients (`reject_remote_clients(true)`).
 3. **Protocol & Logging Discipline:** Versioned (`v1`), bounded (`<= 1 MiB`), closed `NmCommand` enum (`ping`, `get_status`, `list_tabs`, `attach_tab`, `detach_tab`, `send_cdp_command`, `cancel_request`); internal browser pages (`chrome://`, `chrome-extension://`, `devtools://`, `edge://`, `about:`) and arbitrary JS CDP methods (`Runtime.evaluate`, `Runtime.callFunctionOn`, `Runtime.compileScript`, `Runtime.runScript`, `Page.addScriptToEvaluateOnNewDocument`) are hard-blocked on both sides; `redact_nm_summary` logs only request ID, tab ID, and CDP method name (zero cookies, tokens, passwords, or DOM text).
+
+---
+
+## 7. Phase 8 Security Audit Findings & Hardening (`tests/phase8_security_audit_tests.rs`)
+
+1. **Unregistered Folder Enforcement Fixed (`src/safety/policy.rs`):** `ActionKind::OpenFolder` now checks `config.allow_unregistered_folder_paths` and rejects unregistered paths with `SafetyVerdict::Blocked` when `allow_unregistered_folder_paths = false`.
+2. **Dictation Secret Redaction in GUI Runtime Snapshots (`src/runtime/mod.rs`):** Dictated utterances inside `DictationMode` are summarized as `"Dictation input (<N> chars, redacted)"` inside `RuntimeSnapshot::live_transcript` and `recent_activity` so sensitive dictated text never persists in UI logs.
+3. **Confirmation & Settings Integrity (`src/ui/settings.rs`, `src/ui/win32_gui.rs`):**
+   - Closing the native Win32 confirmation dialog via `[X]` or `Cancel Action` explicitly submits `approved: false`; auto-approval is impossible, and stale `(workflow_id, generation)` replies are rejected.
+   - `SettingsDraft` validates hotkeys, ports/bounds, and browsers strictly and exposes zero options to disable `SafetyPolicy` or weaken folder/path guards.
+4. **Ollama Daemon Isolation (`src/reasoning/ollama.rs`):** Loopback-only (`validate_loopback_url`) enforcement and explicit `OwnedOllamaChild` tracking ensure VCA never talks to remote inference endpoints and never terminates unrelated processes.
+

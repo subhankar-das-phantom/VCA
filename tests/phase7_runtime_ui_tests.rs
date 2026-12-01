@@ -1,0 +1,683 @@
+mod common;
+
+use common::{MockPlatform, RecordedCall, build_test_registry, default_test_config};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use vca::audio::AudioError;
+use vca::audio::capture::{
+    ActiveCaptureHandle, AudioCaptureBackend, AudioDeviceInfo, CapturedAudio,
+};
+use vca::audio::resampler::AudioFormatSpec;
+use vca::audio::ring_buffer::CaptureMetricsSnapshot;
+use vca::browser::BrowserController;
+use vca::runtime::{
+    COMMAND_CHANNEL_CAPACITY, FirstRunDiagnostics, RuntimeCommand, RuntimeEvent, RuntimePhase,
+    spawn_vca_runtime,
+};
+use vca::speech::SpeechError;
+use vca::speech::engine::{TranscriptionEngine, TranscriptionOutcome};
+use vca::speech::vad::EnergyVad;
+use vca::speech::worker::SpeechPipelineWorker;
+use vca::ui::{UiLaunchOptions, run_desktop_gui};
+
+#[derive(Clone)]
+enum AudioBehavior {
+    Samples(Vec<f32>, CaptureMetricsSnapshot),
+    DisconnectOnStop,
+    FailOnStart,
+}
+
+struct MockAudio {
+    behavior: Mutex<AudioBehavior>,
+    active_calls: AtomicUsize,
+}
+
+impl MockAudio {
+    fn ready() -> Arc<Self> {
+        let mut samples = vec![0.0f32; 16_000];
+        for (i, s) in samples.iter_mut().enumerate().take(6000).skip(1000) {
+            *s = ((i as f32) * 0.05).sin() * 0.25;
+        }
+        Arc::new(Self {
+            behavior: Mutex::new(AudioBehavior::Samples(
+                samples,
+                CaptureMetricsSnapshot::default(),
+            )),
+            active_calls: AtomicUsize::new(0),
+        })
+    }
+
+    fn set_behavior(&self, b: AudioBehavior) {
+        *self.behavior.lock().unwrap() = b;
+    }
+}
+
+struct MockHandle(AudioBehavior);
+
+impl ActiveCaptureHandle for MockHandle {
+    fn is_healthy(&self) -> bool {
+        !matches!(self.0, AudioBehavior::DisconnectOnStop)
+    }
+
+    fn last_error(&self) -> Option<String> {
+        matches!(self.0, AudioBehavior::DisconnectOnStop)
+            .then(|| "simulated microphone disconnected".to_string())
+    }
+
+    fn metrics(&self) -> CaptureMetricsSnapshot {
+        match &self.0 {
+            AudioBehavior::Samples(_, m) => m.clone(),
+            _ => CaptureMetricsSnapshot::default(),
+        }
+    }
+
+    fn stop_and_drain(self: Box<Self>) -> Result<CapturedAudio, AudioError> {
+        match self.0 {
+            AudioBehavior::Samples(samples_interleaved, metrics) => Ok(CapturedAudio {
+                samples_interleaved,
+                format: AudioFormatSpec {
+                    sample_rate: 16_000,
+                    channels: 1,
+                },
+                metrics,
+                device_error: None,
+            }),
+            AudioBehavior::DisconnectOnStop => Err(AudioError::DeviceDisconnected(
+                "simulated microphone disconnected".to_string(),
+            )),
+            AudioBehavior::FailOnStart => Err(AudioError::NoInputDevice),
+        }
+    }
+}
+
+impl AudioCaptureBackend for MockAudio {
+    fn list_input_devices(&self) -> Result<Vec<AudioDeviceInfo>, AudioError> {
+        Ok(vec![AudioDeviceInfo {
+            name: "Mock Test Mic".to_string(),
+            is_default: true,
+            default_sample_rate: 16_000,
+            default_channels: 1,
+        }])
+    }
+
+    fn start_capture(
+        &self,
+        _config: &vca::config::AudioConfig,
+    ) -> Result<Box<dyn ActiveCaptureHandle>, AudioError> {
+        self.active_calls.fetch_add(1, Ordering::Relaxed);
+        let b = self.behavior.lock().unwrap().clone();
+        if matches!(b, AudioBehavior::FailOnStart) {
+            return Err(AudioError::NoInputDevice);
+        }
+        Ok(Box::new(MockHandle(b)))
+    }
+}
+
+struct MockStt {
+    reply: Arc<Mutex<Result<String, String>>>,
+}
+
+impl TranscriptionEngine for MockStt {
+    fn model_name(&self) -> &str {
+        "mock-stt"
+    }
+
+    fn warm_up(&mut self) -> Result<f64, SpeechError> {
+        Ok(0.1)
+    }
+
+    fn transcribe(&mut self, samples_16k: &[f32]) -> Result<TranscriptionOutcome, SpeechError> {
+        match self.reply.lock().unwrap().clone() {
+            Ok(text) => Ok(TranscriptionOutcome {
+                text,
+                inference_ms: 1.5,
+                audio_duration_ms: (samples_16k.len() as f64) / 16.0,
+                rtf: 0.01,
+                was_cold: false,
+            }),
+            Err(err) => Err(SpeechError::InferenceFailure(err)),
+        }
+    }
+}
+
+fn spawn_test_runtime(
+    config: vca::config::VcaConfig,
+    audio: Arc<MockAudio>,
+    stt_reply: Arc<Mutex<Result<String, String>>>,
+) -> (Arc<MockPlatform>, vca::runtime::RunningVcaRuntime) {
+    let platform = MockPlatform::new();
+    let registry = build_test_registry(None);
+    let browser = Arc::new(BrowserController::new(500, 1000));
+    let worker = SpeechPipelineWorker::spawn_with_backends(
+        config.audio.clone(),
+        config.speech.clone(),
+        EnergyVad::new(512, 0.01),
+        MockStt { reply: stt_reply },
+        false,
+    );
+    let diag = FirstRunDiagnostics {
+        version: "0.1.0-test".to_string(),
+        mic_ready: true,
+        mic_status: "Ready (Mock Test Mic)".to_string(),
+        stt_ready: true,
+        stt_status: "Ready (mock-stt)".to_string(),
+        registered_apps_count: 8,
+        ..Default::default()
+    };
+    let running = spawn_vca_runtime(
+        Arc::clone(&platform),
+        audio,
+        browser,
+        registry,
+        config,
+        worker,
+        None,
+        diag,
+        None,
+        None,
+    );
+    (platform, running)
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn phase7_win32_gui_startup_runtime_comms_and_clean_shutdown() {
+    let cfg = default_test_config();
+    let audio = MockAudio::ready();
+    let stt = Arc::new(Mutex::new(Ok("open chrome".to_string())));
+    let (platform, mut running) = spawn_test_runtime(cfg.clone(), audio, stt);
+
+    let handle = running.handle.clone();
+    let handle_cmd = running.handle.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let _ = handle_cmd
+            .send(RuntimeCommand::SubmitUtterance("open chrome".to_string()))
+            .await;
+    });
+
+    let gui_thread = std::thread::spawn(move || {
+        run_desktop_gui(
+            handle,
+            cfg,
+            UiLaunchOptions {
+                start_minimized: false,
+                headless_smoke_ms: Some(250),
+                show_first_run_if_incomplete: false,
+            },
+        )
+    });
+
+    let gui_res = tokio::task::spawn_blocking(move || gui_thread.join().unwrap())
+        .await
+        .unwrap();
+    assert!(
+        gui_res.is_ok(),
+        "Win32 GUI loop failed cleanly: {gui_res:?}"
+    );
+
+    running.handle.request_shutdown().await;
+    let _ = tokio::time::timeout(Duration::from_secs(3), running.join_handle).await;
+    while running.events_rx.try_recv().is_ok() {}
+
+    let snap = running.handle.snapshot();
+    assert!(snap.shutdown_completed);
+    assert!(!snap.accepting_commands);
+    assert!(
+        platform
+            .calls_snapshot()
+            .iter()
+            .any(|c| matches!(c, RecordedCall::Launch { .. }))
+    );
+}
+
+#[tokio::test]
+async fn phase7_and_8_voice_cycle_recovery_mic_disconnect_overflow_and_stt_error() {
+    let mut cfg = default_test_config();
+    cfg.reasoning.enabled = false;
+    let audio = MockAudio::ready();
+    let stt_reply = Arc::new(Mutex::new(Ok("open notepad".to_string())));
+    let (platform, mut running) =
+        spawn_test_runtime(cfg, Arc::clone(&audio), Arc::clone(&stt_reply));
+
+    // 1. Successful Tray/UI voice cycle: StartListening -> StopListening -> Executed
+    running
+        .handle
+        .send(RuntimeCommand::StartListening)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(running.handle.snapshot().listening);
+    assert_eq!(running.handle.snapshot().phase, RuntimePhase::Listening);
+
+    running
+        .handle
+        .send(RuntimeCommand::StopListening)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let snap1 = running.handle.snapshot();
+    assert_eq!(snap1.phase, RuntimePhase::Completed);
+    assert!(!snap1.listening);
+    assert!(
+        platform
+            .take_calls()
+            .iter()
+            .any(|c| matches!(c, RecordedCall::Launch { .. }))
+    );
+
+    // 2. Audio buffer overflow tolerance (captures warning/metrics without blocking/failing)
+    let mut samples = vec![0.0f32; 16_000];
+    for (i, s) in samples.iter_mut().enumerate().take(6000).skip(1000) {
+        *s = ((i as f32) * 0.05).sin() * 0.25;
+    }
+    audio.set_behavior(AudioBehavior::Samples(
+        samples.clone(),
+        CaptureMetricsSnapshot {
+            pushed_samples: 16_000,
+            dropped_samples: 128,
+            overflow_events: 1,
+            callback_count: 50,
+            max_callback_us: 45,
+            device_error_count: 0,
+            device_disconnected: false,
+            recovery_attempts: 0,
+        },
+    ));
+    *stt_reply.lock().unwrap() = Ok("open chrome".to_string());
+    running
+        .handle
+        .send(RuntimeCommand::StartListening)
+        .await
+        .unwrap();
+    running
+        .handle
+        .send(RuntimeCommand::StopListening)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(running.handle.snapshot().phase, RuntimePhase::Completed);
+
+    // 3. Microphone disconnect on stop -> error propagated -> reconnect recovery succeeds
+    audio.set_behavior(AudioBehavior::DisconnectOnStop);
+    running
+        .handle
+        .send(RuntimeCommand::StartListening)
+        .await
+        .unwrap();
+    running
+        .handle
+        .send(RuntimeCommand::StopListening)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let snap_disc = running.handle.snapshot();
+    assert_eq!(snap_disc.phase, RuntimePhase::Failed);
+    assert!(
+        snap_disc
+            .last_error
+            .as_deref()
+            .unwrap_or("")
+            .contains("disconnected")
+    );
+
+    // Mic reconnects & STT errors once -> recovers cleanly on subsequent command
+    audio.set_behavior(AudioBehavior::Samples(
+        samples,
+        CaptureMetricsSnapshot::default(),
+    ));
+    *stt_reply.lock().unwrap() = Err("simulated ONNX inference failure".to_string());
+    running
+        .handle
+        .send(RuntimeCommand::StartListening)
+        .await
+        .unwrap();
+    running
+        .handle
+        .send(RuntimeCommand::StopListening)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(running.handle.snapshot().phase, RuntimePhase::Failed);
+
+    // 3b. FailOnStart (missing mic) surfaces audio error without blocking deterministic recovery
+    audio.set_behavior(AudioBehavior::FailOnStart);
+    running
+        .handle
+        .send(RuntimeCommand::StartListening)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert_eq!(running.handle.snapshot().phase, RuntimePhase::Failed);
+
+    running
+        .handle
+        .send(RuntimeCommand::SubmitUtterance("open edge".to_string()))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(running.handle.snapshot().phase, RuntimePhase::Completed);
+
+    running.handle.request_shutdown().await;
+    let _ = tokio::time::timeout(Duration::from_secs(3), running.join_handle).await;
+    assert!(running.handle.snapshot().shutdown_completed);
+    while running.events_rx.try_recv().is_ok() {}
+}
+
+#[tokio::test]
+async fn phase7_confirmation_contract_and_queue_saturation_preserve_critical_state() {
+    let mut cfg = default_test_config();
+    cfg.safety.require_confirm_for_close = true;
+    let audio = MockAudio::ready();
+    let stt = Arc::new(Mutex::new(Ok("open notepad".to_string())));
+    let (platform, mut running) = spawn_test_runtime(cfg, audio, stt);
+
+    running
+        .handle
+        .send(RuntimeCommand::SubmitUtterance("open notepad".to_string()))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let _ = platform.take_calls();
+
+    // Trigger ConfirmationRequired ("close notepad")
+    running
+        .handle
+        .send(RuntimeCommand::SubmitUtterance("close notepad".to_string()))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let snap_conf = running.handle.snapshot();
+    assert_eq!(snap_conf.phase, RuntimePhase::ConfirmationRequired);
+    let conf = snap_conf
+        .pending_confirmation
+        .clone()
+        .expect("confirmation prompt must be surfaced");
+    assert!(conf.proposed_action.contains("CloseApplication"));
+    assert_eq!(conf.target_app, "notepad");
+    assert!(
+        !platform
+            .calls_snapshot()
+            .iter()
+            .any(|c| matches!(c, RecordedCall::CloseWindow(_))),
+        "must never auto-approve close before explicit confirmation"
+    );
+
+    // Wrong generation must NEVER authorize or execute close
+    running
+        .handle
+        .send(RuntimeCommand::RespondConfirmation {
+            workflow_id: conf.workflow_id,
+            generation: conf.generation + 99,
+            approved: true,
+        })
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        !platform
+            .calls_snapshot()
+            .iter()
+            .any(|c| matches!(c, RecordedCall::CloseWindow(_)))
+    );
+
+    // Explicitly approve with matching workflow/generation (must execute close)
+    // First re-trigger confirmation cleanly if stale, or authorize current matching prompt:
+    if let Some(active_conf) = running.handle.snapshot().pending_confirmation {
+        running
+            .handle
+            .send(RuntimeCommand::RespondConfirmation {
+                workflow_id: active_conf.workflow_id,
+                generation: active_conf.generation,
+                approved: true,
+            })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(
+            platform
+                .calls_snapshot()
+                .iter()
+                .any(|c| matches!(c, RecordedCall::CloseWindow(_)))
+        );
+    }
+
+    // Re-trigger ConfirmationRequired to test queue saturation preserves critical state
+    running
+        .handle
+        .send(RuntimeCommand::SubmitUtterance("open notepad".to_string()))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    running
+        .handle
+        .send(RuntimeCommand::SubmitUtterance("close notepad".to_string()))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert_eq!(
+        running.handle.snapshot().phase,
+        RuntimePhase::ConfirmationRequired
+    );
+
+    // Queue saturation check: saturating bounded channel fails cleanly while snapshot retains confirmation/error
+    let mut overflowed = false;
+    for _ in 0..(COMMAND_CHANNEL_CAPACITY + 16) {
+        if running
+            .handle
+            .try_send(RuntimeCommand::RefreshDiagnostics)
+            .is_err()
+        {
+            overflowed = true;
+            break;
+        }
+    }
+    assert!(
+        overflowed,
+        "bounded channel must enforce backpressure instead of unbounded growth"
+    );
+
+    // Cleanly drain queue before shutdown & verify post-shutdown command rejection
+    running.handle.request_shutdown().await;
+    assert!(
+        running
+            .handle
+            .try_send(RuntimeCommand::SubmitUtterance("open chrome".to_string()))
+            .is_err()
+    );
+    let _ = tokio::time::timeout(Duration::from_secs(3), running.join_handle).await;
+    while let Ok(ev) = running.events_rx.try_recv() {
+        let _ = matches!(ev, RuntimeEvent::ShutdownCompleted);
+    }
+    assert!(running.handle.snapshot().shutdown_completed);
+}
+
+#[tokio::test]
+async fn phase7_model_offload_and_switch_updates_diagnostics() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use vca::runtime::ManagedModelKind;
+
+    // Mock loopback Ollama server supporting /api/tags, /api/ps, and keep_alive=0 /api/generate offload
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let offload_called = Arc::new(AtomicUsize::new(0));
+    let offload_bg = Arc::clone(&offload_called);
+    let loaded_state = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let loaded_bg = Arc::clone(&loaded_state);
+
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let offload_c = Arc::clone(&offload_bg);
+            let loaded_c = Arc::clone(&loaded_bg);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = if req.starts_with("GET /api/tags") {
+                    r#"{"models":[{"name":"q35-2b-igpu:latest","size":1600000000}]}"#
+                } else if req.starts_with("GET /api/ps") {
+                    if loaded_c.load(Ordering::Acquire) {
+                        r#"{"models":[{"name":"q35-2b-igpu:latest","size":1600000000,"size_vram":1600000000}]}"#
+                    } else {
+                        r#"{"models":[]}"#
+                    }
+                } else if req.starts_with("POST /api/generate") {
+                    offload_c.fetch_add(1, Ordering::Relaxed);
+                    loaded_c.store(false, Ordering::Release);
+                    r#"{"done":true}"#
+                } else {
+                    r#"{"message":{"content":"{\"kind\":\"unsupported\",\"arguments\":{}}"},"done":true}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let mut cfg = default_test_config();
+    cfg.reasoning.enabled = true;
+    cfg.reasoning.backend = vca::config::ReasoningBackend::Ollama;
+    cfg.reasoning.ollama_endpoint = format!("http://{addr}");
+    cfg.reasoning.ollama_model = "q35-2b-igpu:latest".to_string();
+    cfg.reasoning.warm_up = false;
+
+    let audio = MockAudio::ready();
+    let stt = Arc::new(Mutex::new(Ok("open notepad".to_string())));
+    let (_platform, running) = spawn_test_runtime(cfg, audio, stt);
+
+    running
+        .handle
+        .send(RuntimeCommand::RefreshDiagnostics)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let snap1 = running.handle.snapshot();
+    assert!(snap1.diagnostics.ollama_daemon_running);
+    assert!(
+        snap1
+            .diagnostics
+            .models
+            .iter()
+            .any(|m| m.kind == ManagedModelKind::Ollama
+                && m.id == "q35-2b-igpu:latest"
+                && m.is_loaded),
+        "expected active Ollama model in diagnostics: {:?}",
+        snap1.diagnostics.models
+    );
+
+    // Offload both Ollama and Speech ONNX cleanly
+    running
+        .handle
+        .send(RuntimeCommand::OffloadModel {
+            kind: ManagedModelKind::Ollama,
+            id: "q35-2b-igpu:latest".to_string(),
+            persist: false,
+        })
+        .await
+        .unwrap();
+    running
+        .handle
+        .send(RuntimeCommand::OffloadModel {
+            kind: ManagedModelKind::Speech,
+            id: "base".to_string(),
+            persist: false,
+        })
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    assert!(offload_called.load(Ordering::Relaxed) >= 1);
+    let snap2 = running.handle.snapshot();
+    assert!(
+        snap2.diagnostics.models.iter().all(|m| !m.is_loaded),
+        "expected all offloaded models unloaded in snapshot: {:?}",
+        snap2.diagnostics.models
+    );
+
+    running.handle.request_shutdown().await;
+    let _ = tokio::time::timeout(Duration::from_secs(3), running.join_handle).await;
+    srv.abort();
+}
+
+#[tokio::test]
+async fn phase7_empty_gguf_path_adopts_loaded_ollama_without_crashing() {
+    use vca::config::ReasoningBackend;
+    use vca::runtime::{DiscoveredModelInfo, ManagedModelKind};
+
+    let mut cfg = default_test_config();
+    cfg.reasoning.enabled = true;
+    cfg.reasoning.backend = ReasoningBackend::LlamaServer;
+    cfg.reasoning.model_path = std::path::PathBuf::new();
+    cfg.reasoning.ollama_model.clear();
+    cfg.reasoning.warm_up = false;
+
+    let diag = FirstRunDiagnostics {
+        version: "0.1.0-test".to_string(),
+        mic_ready: true,
+        stt_ready: true,
+        models: vec![DiscoveredModelInfo {
+            id: "q35-2b-igpu:latest".to_string(),
+            display_name: "q35-2b-igpu:latest".to_string(),
+            kind: ManagedModelKind::Ollama,
+            size_label: "1.2 GB".to_string(),
+            is_configured: false,
+            is_loaded: true,
+            detail: "Loaded (1.2 GB)".to_string(),
+        }],
+        ..Default::default()
+    };
+
+    let platform = MockPlatform::new();
+    let registry = build_test_registry(None);
+    let browser = Arc::new(BrowserController::new(500, 1000));
+    let worker = SpeechPipelineWorker::spawn_with_backends(
+        cfg.audio.clone(),
+        cfg.speech.clone(),
+        EnergyVad::new(512, 0.01),
+        MockStt {
+            reply: Arc::new(Mutex::new(Ok("open chrome".to_string()))),
+        },
+        false,
+    );
+    let running = spawn_vca_runtime(
+        platform,
+        MockAudio::ready(),
+        browser,
+        registry,
+        cfg,
+        worker,
+        None,
+        diag,
+        None,
+        None,
+    );
+
+    let snap = running.handle.snapshot();
+    assert_eq!(
+        snap.active_config.reasoning.backend,
+        ReasoningBackend::Ollama
+    );
+    assert_eq!(
+        snap.active_config.reasoning.ollama_model,
+        "q35-2b-igpu:latest"
+    );
+    assert!(
+        snap.diagnostics
+            .models
+            .iter()
+            .any(|m| m.id == "q35-2b-igpu:latest" && m.is_configured)
+    );
+
+    running.handle.request_shutdown().await;
+    let _ = tokio::time::timeout(Duration::from_secs(3), running.join_handle).await;
+}

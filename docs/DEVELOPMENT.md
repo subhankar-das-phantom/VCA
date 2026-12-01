@@ -17,11 +17,15 @@
 # Format check
 cargo fmt --all -- --check
 
-# Clippy static analysis (warnings denied)
-cargo clippy --all-targets -- -D warnings
+# Clippy static analysis (warnings denied; `-j 2` recommended on 16 GB Windows systems)
+cargo clippy --all-targets -j 2 -- -D warnings
 
-# Unit tests (mocked PlatformAutomation; zero desktop side effects)
-cargo test
+# Unit & non-hardware integration suite (`395 passed, 0 failed, 10 ignored`)
+cargo test -j 2
+
+# Inspect diagnostics or run non-blocking GUI smoke check (pipe `WINDOWS_GUI` binary output in PowerShell)
+.\target\debug\vca.exe status | Out-String
+.\target\debug\vca.exe gui --smoke-ms 250 | Out-String
 
 # Live Windows 11 integration tests (opt-in; launches Notepad & checks discovery)
 cargo test --test windows_integration -- --ignored --nocapture
@@ -79,14 +83,26 @@ cargo run --release -- reasoning-bench --iterations 5
 cargo run --release -- install-nm-host
 cargo run --release -- chrome-bridge-test --live
 
-# Run live push-to-talk desktop voice agent loop (requires connected microphone)
+# Inspect system diagnostics (audio, ONNX, Ollama, Chrome NM bridge, config)
+cargo run --release -- status
+
+# Run Phase 6B reasoning comparison benchmark
+cargo run --release -- reasoning-eval --iterations 3 --skip-llamacpp
+
+# Launch native Win32 desktop GUI + system tray (default when invoked with no subcommand)
+cargo run --release -- gui
+cargo run --release -- gui --minimized
+
+# Run live push-to-talk desktop voice agent loop in CLI mode (requires connected microphone)
 cargo run --release -- listen
 ```
 
 ---
 
-## 4. Phase 2–6 & Unified Interaction Deployment Notes
+## 4. Phase 2–8 Deployment, UI & Packaging Notes
 
-- **ONNX Runtime Deployment (Phase 2):** Release distributions place `onnxruntime.dll` (`MIT`) alongside `vca.exe` (via `ort`'s `load-dynamic` or `download-binaries`), keeping models optional in `%LOCALAPPDATA%\VCA\models\` or `./models/` with SHA-256 verification.
-- **Browser Session & Logged-In Chrome Attach:** Basic actions (*"Open Chrome"*, *"Search ..."*, *"Go to ..."*) prefer your active/default logged-in Chrome rather than launching a second empty profile. For full DOM/tab automation inside your normal logged-in Chrome without repeated external CDP approval dialogs, load `extension/` once in `chrome://extensions` (Developer mode -> Load unpacked) and run `vca install-nm-host`. Alternatively, VCA still supports loopback CDP via `chrome://inspect/#remote-debugging` (`DevToolsActivePort` / `127.0.0.1:9222`), or its dedicated persistent profile `%LOCALAPPDATA%\VCA\browser-profiles\<browser>`.
-- **Optional Local Reasoning Runtime (Phase 6):** Place `llama-server.exe` (`MIT`, `ggml-org/llama.cpp`) in `models/llama/` and a local Qwen3 GGUF model in `models/llm/`, then set `enabled = true` and `model_path` under `[reasoning]` in `config/default.toml`. Reasoning remains disabled by default and never runs on deterministic commands or during dictation.
+- **ONNX Runtime Deployment & Model Discovery (Phase 2 & 7):** Release distributions place `onnxruntime.dll` (`MIT`), `silero_vad_v4.onnx`, and Moonshine ONNX assets alongside `vca.exe` in `models/` (resolved across CWD, `<exe_dir>\models`, and `%LOCALAPPDATA%\VCA\models/`), never downloading silently on startup. `vca.exe` and `vca_setup.exe` compile as `WINDOWS_GUI` binaries with `AttachConsole(ATTACH_PARENT_PROCESS)` (no console window flash when launched from UI shortcuts; pipe stdout in PowerShell when testing CLI subcommands).
+- **Browser Session & Logged-In Chrome Attach (Phase 5 / 6B.7):** Basic actions (*"Open Chrome"*, *"Search ..."*, *"Go to ..."*) prefer your active/default logged-in Chrome rather than launching a second empty profile. For full DOM/tab automation inside your normal logged-in Chrome without repeated external CDP approval dialogs, load `extension/` once in `chrome://extensions` (Developer mode -> Load unpacked) and run `vca install-nm-host`. Alternatively, VCA still supports loopback CDP via `chrome://inspect/#remote-debugging` (`DevToolsActivePort` / `127.0.0.1:9222`), or its dedicated persistent profile `%LOCALAPPDATA%\VCA\browser-profiles\<browser>`.
+- **Optional Local Reasoning Runtime (Phase 6):** Supports both local Ollama (`backend = "ollama"`, e.g. `q35-2b-igpu:latest` with configurable `auto_start_ollama`, `ollama_keep_alive`, and offline/live model discovery + **Use / Offload** controls) and `llama-server.exe` (`MIT`, `ggml-org/llama.cpp`) with local Qwen3 GGUF models. Reasoning remains disabled unless explicitly enabled by config and never runs on deterministic commands or during dictation.
+- **Native Desktop GUI & System Tray (Phase 7):** Launching `vca.exe` with no arguments (or `vca.exe gui`) starts the Fluent Dark native Win32 desktop dashboard, topmost non-activating listening overlay pill (`VcaVoiceOverlayPill`), and tray icon (`Shell_NotifyIconW`) backed by `VcaRuntimeHandle`, persisting settings cleanly to `config/local.toml` (repo) or `%APPDATA%\VCA\config.toml` (installed) with zero SQLite dependencies.
+- **Release Installer & Bundle (Phase 8):** Build release binaries (`cargo build --release`) and assemble the standalone Windows distribution + `vca_setup.exe` native installer using `powershell -ExecutionPolicy Bypass -File installer\build_installer_bundle.ps1`. See [INSTALLATION.md](file:///d:/SIDE%20PROJECTS/VCA/docs/INSTALLATION.md).

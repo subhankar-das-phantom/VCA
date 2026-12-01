@@ -9,6 +9,8 @@ use crate::speech::vad::{
 };
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::Instant;
 use tokio::sync::{mpsc, oneshot};
@@ -40,11 +42,21 @@ pub enum SpeechJobOutcome {
     Cancelled { reason: String },
 }
 
-struct SpeechJob {
-    samples_interleaved: Vec<f32>,
-    format: AudioFormatSpec,
-    token: TaskToken,
-    reply: oneshot::Sender<Result<SpeechJobOutcome, SpeechError>>,
+enum SpeechJob {
+    Process {
+        samples_interleaved: Vec<f32>,
+        format: AudioFormatSpec,
+        token: TaskToken,
+        reply: oneshot::Sender<Result<SpeechJobOutcome, SpeechError>>,
+    },
+    Unload {
+        reply: oneshot::Sender<()>,
+    },
+    SwitchConfig {
+        speech_cfg: SpeechConfig,
+        warm_now: bool,
+        reply: oneshot::Sender<Result<(), SpeechError>>,
+    },
 }
 
 /// Metrics returned after startup preload & warmup on the dedicated worker thread.
@@ -62,14 +74,17 @@ pub struct SpeechPipelineWorker {
     tx: Option<mpsc::Sender<SpeechJob>>,
     join: Option<JoinHandle<()>>,
     init_stats: WorkerInitStats,
+    loaded_flag: Arc<AtomicBool>,
 }
 
 impl SpeechPipelineWorker {
     /// Spawns the dedicated speech worker using local ONNX models (when present on disk).
     /// Never downloads models silently on startup.
-    pub fn spawn_default(audio_cfg: AudioConfig, speech_cfg: SpeechConfig) -> Self {
+    pub fn spawn_default(audio_cfg: AudioConfig, mut speech_cfg: SpeechConfig) -> Self {
         let (init_tx, init_rx) = std::sync::mpsc::channel::<WorkerInitStats>();
         let (tx, mut rx) = mpsc::channel::<SpeechJob>(MAX_QUEUED_SPEECH_JOBS);
+        let loaded_flag = Arc::new(AtomicBool::new(false));
+        let loaded_bg = Arc::clone(&loaded_flag);
 
         let join = std::thread::Builder::new()
             .name("vca-speech-worker".to_string())
@@ -83,6 +98,7 @@ impl SpeechPipelineWorker {
                             stats.model_load_ms = loaded.model_load_ms;
                             stats.warmup_ms = loaded.warmup_ms;
                             stats.models_loaded = true;
+                            loaded_bg.store(true, Ordering::Release);
                             state = Some(loaded.backends);
                         }
                         Err(e) => {
@@ -93,54 +109,95 @@ impl SpeechPipelineWorker {
 
                 let _ = init_tx.send(stats);
 
-                let vad_cfg = build_vad_trim_config(&audio_cfg, &speech_cfg);
+                let mut vad_cfg = build_vad_trim_config(&audio_cfg, &speech_cfg);
                 let mut resamplers: HashMap<(u32, u16), MonoResampler> = HashMap::new();
 
                 while let Some(job) = rx.blocking_recv() {
-                    if job.token.is_stale() {
-                        let _ = job.reply.send(Ok(SpeechJobOutcome::Cancelled {
-                            reason: "stale task token before speech processing".to_string(),
-                        }));
-                        continue;
-                    }
-
-                    if state.is_none() {
-                        if !speech_cfg.enabled {
-                            let _ = job.reply.send(Err(SpeechError::ModelInit(
-                                "speech pipeline is disabled (`speech.enabled = false`)"
-                                    .to_string(),
-                            )));
-                            continue;
+                    match job {
+                        SpeechJob::Unload { reply } => {
+                            state = None;
+                            loaded_bg.store(false, Ordering::Release);
+                            let _ = reply.send(());
                         }
-                        match load_and_warm_models(&speech_cfg) {
-                            Ok(loaded) => {
-                                tracing::info!(
-                                    model_load_ms = loaded.model_load_ms,
-                                    warmup_ms = loaded.warmup_ms,
-                                    "lazy-loaded and warmed speech models"
-                                );
-                                state = Some(loaded.backends);
-                            }
-                            Err(e) => {
-                                let _ = job.reply.send(Err(e));
+                        SpeechJob::SwitchConfig {
+                            speech_cfg: next_cfg,
+                            warm_now,
+                            reply,
+                        } => {
+                            state = None;
+                            loaded_bg.store(false, Ordering::Release);
+                            speech_cfg = next_cfg;
+                            vad_cfg = build_vad_trim_config(&audio_cfg, &speech_cfg);
+                            let res = if warm_now && speech_cfg.enabled {
+                                match load_and_warm_models(&speech_cfg) {
+                                    Ok(loaded) => {
+                                        state = Some(loaded.backends);
+                                        loaded_bg.store(true, Ordering::Release);
+                                        Ok(())
+                                    }
+                                    Err(e) => Err(e),
+                                }
+                            } else {
+                                Ok(())
+                            };
+                            let _ = reply.send(res);
+                        }
+                        SpeechJob::Process {
+                            samples_interleaved,
+                            format,
+                            token,
+                            reply,
+                        } => {
+                            if token.is_stale() {
+                                let _ = reply.send(Ok(SpeechJobOutcome::Cancelled {
+                                    reason: "stale task token before speech processing".to_string(),
+                                }));
                                 continue;
                             }
+
+                            if state.is_none() {
+                                if !speech_cfg.enabled {
+                                    let _ = reply.send(Err(SpeechError::ModelInit(
+                                        "speech pipeline is disabled (`speech.enabled = false`)"
+                                            .to_string(),
+                                    )));
+                                    continue;
+                                }
+                                match load_and_warm_models(&speech_cfg) {
+                                    Ok(loaded) => {
+                                        tracing::info!(
+                                            model_load_ms = loaded.model_load_ms,
+                                            warmup_ms = loaded.warmup_ms,
+                                            "lazy-loaded and warmed speech models"
+                                        );
+                                        state = Some(loaded.backends);
+                                        loaded_bg.store(true, Ordering::Release);
+                                    }
+                                    Err(e) => {
+                                        let _ = reply.send(Err(e));
+                                        continue;
+                                    }
+                                }
+                            }
+
+                            let res = match state.as_mut() {
+                                Some((vad, engine)) => process_audio_job(
+                                    vad.as_mut(),
+                                    engine.as_mut(),
+                                    &vad_cfg,
+                                    &mut resamplers,
+                                    &samples_interleaved,
+                                    format,
+                                    &token,
+                                ),
+                                None => Err(SpeechError::ModelsMissing(
+                                    "speech models are not loaded (run `vca models download`)"
+                                        .to_string(),
+                                )),
+                            };
+                            let _ = reply.send(res);
                         }
                     }
-
-                    let res = match state.as_mut() {
-                        Some((vad, engine)) => process_job(
-                            vad.as_mut(),
-                            engine.as_mut(),
-                            &vad_cfg,
-                            &mut resamplers,
-                            &job,
-                        ),
-                        None => Err(SpeechError::ModelsMissing(
-                            "speech models are not loaded (run `vca models download`)".to_string(),
-                        )),
-                    };
-                    let _ = job.reply.send(res);
                 }
             })
             .expect("failed to spawn vca-speech-worker");
@@ -151,6 +208,7 @@ impl SpeechPipelineWorker {
             tx: Some(tx),
             join: Some(join),
             init_stats,
+            loaded_flag,
         }
     }
 
@@ -168,6 +226,8 @@ impl SpeechPipelineWorker {
     {
         let (init_tx, init_rx) = std::sync::mpsc::channel::<WorkerInitStats>();
         let (tx, mut rx) = mpsc::channel::<SpeechJob>(MAX_QUEUED_SPEECH_JOBS);
+        let loaded_flag = Arc::new(AtomicBool::new(true));
+        let loaded_bg = Arc::clone(&loaded_flag);
 
         let join = std::thread::Builder::new()
             .name("vca-speech-worker-custom".to_string())
@@ -189,8 +249,34 @@ impl SpeechPipelineWorker {
 
                 let mut vad = vad;
                 while let Some(job) = rx.blocking_recv() {
-                    let res = process_job(&mut vad, &mut engine, &vad_cfg, &mut resamplers, &job);
-                    let _ = job.reply.send(res);
+                    match job {
+                        SpeechJob::Unload { reply } => {
+                            loaded_bg.store(false, Ordering::Release);
+                            let _ = reply.send(());
+                        }
+                        SpeechJob::SwitchConfig { reply, .. } => {
+                            loaded_bg.store(true, Ordering::Release);
+                            let _ = reply.send(Ok(()));
+                        }
+                        SpeechJob::Process {
+                            samples_interleaved,
+                            format,
+                            token,
+                            reply,
+                        } => {
+                            loaded_bg.store(true, Ordering::Release);
+                            let res = process_audio_job(
+                                &mut vad,
+                                &mut engine,
+                                &vad_cfg,
+                                &mut resamplers,
+                                &samples_interleaved,
+                                format,
+                                &token,
+                            );
+                            let _ = reply.send(res);
+                        }
+                    }
                 }
             })
             .expect("failed to spawn custom speech worker");
@@ -200,11 +286,50 @@ impl SpeechPipelineWorker {
             tx: Some(tx),
             join: Some(join),
             init_stats,
+            loaded_flag,
         }
     }
 
     pub fn init_stats(&self) -> &WorkerInitStats {
         &self.init_stats
+    }
+
+    pub fn is_loaded(&self) -> bool {
+        self.loaded_flag.load(Ordering::Acquire)
+    }
+
+    /// Releases loaded Silero VAD & Moonshine ONNX sessions from memory (lazy-reloads on next PTT).
+    pub async fn unload_models(&self) {
+        if let Some(ref tx) = self.tx {
+            let (reply_tx, reply_rx) = oneshot::channel();
+            if tx.send(SpeechJob::Unload { reply: reply_tx }).await.is_ok() {
+                let _ = reply_rx.await;
+            }
+        }
+    }
+
+    /// Switches speech model configuration and optionally reloads/warms immediately.
+    pub async fn switch_config(
+        &self,
+        speech_cfg: SpeechConfig,
+        warm_now: bool,
+    ) -> Result<(), SpeechError> {
+        let Some(ref tx) = self.tx else {
+            return Err(SpeechError::InferenceFailure(
+                "speech worker is shutting down".to_string(),
+            ));
+        };
+        let (reply_tx, reply_rx) = oneshot::channel();
+        tx.send(SpeechJob::SwitchConfig {
+            speech_cfg,
+            warm_now,
+            reply: reply_tx,
+        })
+        .await
+        .map_err(|_| SpeechError::InferenceFailure("speech worker channel closed".to_string()))?;
+        reply_rx
+            .await
+            .map_err(|_| SpeechError::InferenceFailure("speech worker dropped reply".to_string()))?
     }
 
     /// Submits finalized captured audio for background resampling, VAD, and transcription.
@@ -228,7 +353,7 @@ impl SpeechPipelineWorker {
         };
 
         let (reply_tx, reply_rx) = oneshot::channel();
-        let job = SpeechJob {
+        let job = SpeechJob::Process {
             samples_interleaved,
             format,
             token: token.clone(),
@@ -332,19 +457,21 @@ fn resample_cached(
         .map_err(|e| SpeechError::VadFailure(e.to_string()))
 }
 
-fn process_job<V: SpeechVad + ?Sized, E: TranscriptionEngine + ?Sized>(
+fn process_audio_job<V: SpeechVad + ?Sized, E: TranscriptionEngine + ?Sized>(
     vad: &mut V,
     engine: &mut E,
     vad_cfg: &VadTrimConfig,
     resamplers: &mut HashMap<(u32, u16), MonoResampler>,
-    job: &SpeechJob,
+    samples_interleaved: &[f32],
+    format: AudioFormatSpec,
+    token: &TaskToken,
 ) -> Result<SpeechJobOutcome, SpeechError> {
-    if job.token.is_stale() {
+    if token.is_stale() {
         return Ok(SpeechJobOutcome::Cancelled {
             reason: "stale task token before resampling".to_string(),
         });
     }
-    if job.samples_interleaved.is_empty() {
+    if samples_interleaved.is_empty() {
         return Ok(SpeechJobOutcome::NoSpeech {
             reason: "empty recording".to_string(),
             resample_ms: 0.0,
@@ -353,11 +480,11 @@ fn process_job<V: SpeechVad + ?Sized, E: TranscriptionEngine + ?Sized>(
     }
 
     let t_resamp = Instant::now();
-    let mut mono_16k = resample_cached(resamplers, job.format, &job.samples_interleaved)?;
+    let mut mono_16k = resample_cached(resamplers, format, samples_interleaved)?;
     normalize_speech_f32(&mut mono_16k);
     let resample_ms = t_resamp.elapsed().as_secs_f64() * 1000.0;
 
-    if job.token.is_stale() {
+    if token.is_stale() {
         return Ok(SpeechJobOutcome::Cancelled {
             reason: "cancelled before VAD".to_string(),
         });
@@ -387,7 +514,7 @@ fn process_job<V: SpeechVad + ?Sized, E: TranscriptionEngine + ?Sized>(
         } => (samples, speech_frames, total_frames, vad_ms),
     };
 
-    if job.token.is_stale() {
+    if token.is_stale() {
         return Ok(SpeechJobOutcome::Cancelled {
             reason: "cancelled before STT inference".to_string(),
         });
@@ -396,7 +523,7 @@ fn process_job<V: SpeechVad + ?Sized, E: TranscriptionEngine + ?Sized>(
     let trimmed_len = trimmed.len();
     let outcome = engine.transcribe(&trimmed)?;
 
-    if job.token.is_stale() {
+    if token.is_stale() {
         return Ok(SpeechJobOutcome::Cancelled {
             reason: "cancelled after STT inference; transcript discarded".to_string(),
         });

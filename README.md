@@ -1,19 +1,40 @@
 # VCA — Voice Controlled Actions
 
-Native Rust, local-first, low-latency desktop automation agent targeting Windows 11 x64 CPU-only hardware.
+Native Rust, local-first, low-latency desktop and browser automation assistant for Windows 11 x64 (`AMD Ryzen 5 4600G` target profile, zero mandatory cloud APIs, zero SQLite/Python/Electron dependencies, zero recurring costs).
 
-## Current Status: Phase 1 — Native Windows Action Engine
+## Current Status (Phases 0–8 Implemented)
 
-- **Phase 0 (Completed):** Environment verification, open-source/license research (`Handy`, `Pengu`, `Iris`, `Ari-VoiceCommand`, `GriffinX`, `Greninja`, plus newer Rust crates), architecture, performance budget, security policy, and roadmap. See [docs/RESEARCH.md](docs/RESEARCH.md), [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/PERFORMANCE.md](docs/PERFORMANCE.md), [docs/SECURITY.md](docs/SECURITY.md), and [docs/ROADMAP.md](docs/ROADMAP.md).
-- **Phase 1 (Active):** Deterministic fast-path command router, bounded conversation context & state machine, generation-stamped cancellation, authoritative safety policy, dynamic Windows application discovery (`App Paths`, Start Menu `.lnk`, `WindowsApps` aliases, `PATH`), native Win32 execution (`ShellExecuteExW`, `EnumWindows`, `SetForegroundWindow`, `SendInput`, clipboard restore, elevation guard), global PTT hotkey listener, latency metrics (`p50`/`p95`/`max`), and automated tests.
+- **Phases 0–5 (Completed):** Native Win32 launcher & focus verification (`ShellExecuteExW`, per-character `SendInput`, elevation checks), CPAL/WASAPI + Silero VAD v4 + Moonshine (`base`/`tiny`) ONNX local speech pipeline, deterministic natural-language parser & workflow coordinator (including punctuation-aware compound clauses & STT aliases), COM STA UI Automation (`WindowsUiaWorker`), and Chrome CDP automation.
+- **Phase 6 & 6B (Implemented; Live Normal-Profile Extension Verification Pending User Load):**
+  - Dual optional local reasoning providers (`OllamaManager` with `q35-2b-igpu:latest` on iGPU + Win32 Job-object cleanup + live/offline model inventory, and `LlamaServerManager` with `Qwen3-4B-Q4_K_M` on CPU), strictly advisory beneath Rust validation & `SafetyPolicy`.
+  - Chrome MV3 Extension (`extension/`, ID `appenmknalkpliajihhbmolknikffipc`) + Windows Named Pipe Native Messaging Host (`\\.\pipe\vca-chrome-bridge`). Simulated pipe/restart-recovery bridge suite and 15+8 Stage 6B.8 E2E workflows pass; live normal-profile Chrome verification (`vca chrome-bridge-test --live`) awaits manual one-time unpacked load in `chrome://extensions`.
+- **Phase 7 & Desktop Polish (Completed):** Shared `VcaRuntime` coordinator (`src/runtime/`) + Fluent Dark Native Win32 Desktop GUI (`WINDOWS_GUI` subsystem, zero console popup flash), non-activating floating Listening Waveform Overlay Pill (`VcaVoiceOverlayPill`), automatic local Speech/Ollama/GGUF discovery with **Use / Offload** controls, System Tray (`Shell_NotifyIconW`), TOML Settings persistence, interactive Safety Confirmation Modal, and First-Run Setup Diagnostics (`src/ui/`).
+- **Phase 8 (Completed):** Security audit & regression suite (**395 passed, 0 failed, 10 ignored** on `cargo test -j 2`), release Ryzen 5 4600G benchmarks, unified diagnostics (`vca status`), native Windows installer & uninstaller (`vca_setup.exe`), and release documentation.
+
+## Data & Model Storage (Zero SQLite)
+
+VCA stores everything cleanly in lightweight local files (no SQLite database):
+- **Settings:** `config/local.toml` (when running in repo) or `%APPDATA%\VCA\config.toml` (when installed via `vca_setup.exe`)
+- **Custom Project Folders:** `config/applications.toml` or `%APPDATA%\VCA\applications.toml`
+- **Speech ONNX & Local GGUF Weights:** `./models/` or `%LOCALAPPDATA%\VCA\models/`
+- **Ollama Models:** `%OLLAMA_MODELS%` (or `%USERPROFILE%\.ollama\models`)
+- **Logs:** `%LOCALAPPDATA%\VCA\logs\`
 
 ## Quick Start
 
-See [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) for full build, test, and benchmark commands.
-
 ```powershell
-cargo test
-cargo run -- list-apps
-cargo run -- run "Open Chrome"
-cargo run --release -- bench --iterations 25
+# Launch Native Windows Desktop GUI + System Tray (default)
+.\target\release\vca.exe
+
+# Diagnostics & first-run checks (audio, STT, reasoning, Chrome bridge, apps)
+.\target\release\vca.exe status
+
+# Execute a deterministic command via CLI
+.\target\release\vca.exe run "Open Chrome"
+.\target\release\vca.exe listen
+
+# Build portable/installer package (`dist\VCA-0.1.0-win64\vca_setup.exe`)
+.\installer\build_installer_bundle.ps1
 ```
+
+See [docs/INSTALLATION.md](docs/INSTALLATION.md), [docs/PHASE_7_UI.md](docs/PHASE_7_UI.md), [docs/PHASE_6B_VALIDATION.md](docs/PHASE_6B_VALIDATION.md), [docs/SECURITY.md](docs/SECURITY.md), [docs/PERFORMANCE.md](docs/PERFORMANCE.md), and [docs/RELEASE_CHECKLIST.md](docs/RELEASE_CHECKLIST.md).

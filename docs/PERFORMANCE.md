@@ -119,3 +119,26 @@ Measured on Windows 11 (`AMD Ryzen 5 4600G` 6c/12t, `16 GB DDR4`, CPU-only, `n_t
 - **Deterministic Fast Path Preserved:** `DeterministicParser::parse` measured separately in the same binary: `p50 = 0.0094 ms`, `p95 = 0.0101 ms`, `max = 0.1140 ms` (`n = 100`) — recognized commands never touch `llama-server`.
 - **Context-Size Impact (`Qwen3-1.7B`):** Reducing `-c` from `2048` to `1024` reduced `llama-server` PrivateBytes by `114.2 MB` (`1066.7 -> 952.5 MB`) and WorkingSet by `113.2 MB`, with `1024` still comfortably fitting the `<= 1024`-token system prompt + bounded context + `512`-token reply.
 - **Model Selection Finding:** `Qwen3-1.7B-Q4_K_M` was fast (`2.78 s` p50) and lightweight (`1.07 GB` private) but plateaued at `6/10` on multi-step/contextual intent cases (`ask_gemini_same`, `use_chrome_instead`, `cancel_that`, `ambiguous_editor`). `Qwen3-4B-Q4_K_M` reached `9/10` (`100%` on all 9 single-target/compound/contextual resolution cases) within the `8000 ms` steady-state timeout (`p95 = 7.63 s`) while leaving ~67% of CPU capacity free for audio, UIA, and Chrome. Note that `Qwen3-4B` requires `startup_timeout_ms` (e.g., `30000 ms`) for initial cold prompt prefill + GBNF schema compilation (`~20.9 s` total cold start + warm-up).
+
+---
+
+## 10. Phase 8 Release Verification Measurements (AMD Ryzen 5 4600G, 16 GB RAM, `--release`)
+
+Measured after Phase 7/8 GUI, shared runtime, and security hardening using `target\release\vca.exe`:
+
+| Subsystem / Operation | Mode | Key Result |
+|---|---|---|
+| CLI idle / diagnostics (`vca status`) | Release | `20.3 MB` Working Set / `3.3 MB` Private |
+| Desktop GUI + Tray + Speech idle (`vca gui`) | Release + ONNX preloaded | `174.8 MB` Working Set / `148.8 MB` Private; idle CPU delta `16 ms / 700 ms` (`< 0.2%` of 12T) |
+| GUI startup -> clean 9-step shutdown | Release (`gui --smoke-ms 250`) | Total `3,082 ms` (includes ~2s ONNX load + 250ms display + shutdown) |
+| Deterministic parser warm (`vca bench`) | Release (`n = 24`) | `p50 = 0.0075 ms` (`max = 0.0099 ms`); Context `p50 = 0.0001 ms` |
+| Reference resolver & workflow plan (`vca bench`) | Release (`n = 24`) | Resolve `p50 = 0.0142 ms`; Plan `p50 = 0.0006 ms`; Validate+dispatch `p50 = 0.002 ms` |
+| Live Win32 `EnumWindows` / `ShellExecuteExW` (`vca bench --live`) | Release (`n = 25` / `n = 5`) | Enum `p50 = 0.001 ms`; Notepad launch dispatch `p50 = 24.551 ms` (`max = 133.451 ms`) |
+| Audio callback & resampling (`vca speech-bench`) | Release (`n = 5`) | Ring push `p50 = 0.0010 ms` (`0` overflows); 3s 48kHz->16kHz resample `p50 = 1.178 ms` |
+| Moonshine Base INT8 + Silero VAD (`vca speech-bench`) | Release (`4` threads) | ~1s `p50 = 63.20 ms` (`rtf=0.066`), ~3s `p50 = 144.17 ms` (`rtf=0.044`), ~10s `p50 = 458.47 ms` (`rtf=0.048`); RSS `171.12 MB` |
+| Concurrent WASAPI capture during Ollama GPU inference | `48 kHz` mono (`4/4` requests) | `754` callbacks, `361,536` samples, `0` dropped, `0` ring overflows, `max_cb_us = 59 µs` |
+| Live UIA Notepad STA (`vca unified-bench --live-desktop`) | Release (`n = 20`) | Discovery `p50 = 93.44 ms`; Revalidation `p50 = 34.07 ms` (`p95 = 46.60 ms`) |
+| Loopback CDP (`vca cdp-bench`, mock AX/DOM) | Release (`n = 49`) | Connect `0.994 ms`; Round-trip `p50 = 0.080 ms`; Click `p50 = 0.035 ms`; TypeText `p50 = 0.034 ms` |
+| Reasoning (`q35-2b-igpu:latest`, Ollama iGPU, 52 cases) | Live iGPU (`ctx=2048`) | Warm TTFT `p50 = 602.0 ms`, full `p50 = 1,786.8 ms`, `26.3 tok/s`, GPU compute `76.9%` mean, OS free RAM `3,289.7 MB` min |
+| Reasoning (`Qwen3-4B-Q4_K_M`, `llama-server` CPU, 52 cases) | Live CPU 4T (`ctx=2048`) | Warm TTFT `p50 = 875.1 ms`, full `p50 = 4,037.2 ms`, `10.9 tok/s`, CPU `38.7%` mean, OS free RAM `804.0 MB` min |
+

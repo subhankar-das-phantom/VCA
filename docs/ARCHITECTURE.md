@@ -73,11 +73,11 @@ Global PTT Hook (Win32 WH_KEYBOARD_LL: immediate key-down & key-up + missed-rele
 ### 3.4 Local Speech Input, VAD & Transcription Worker (Phase 2)
 - **Non-Blocking Audio Capture (`src/audio/capture.rs`, `ring_buffer.rs`):** `CpalAudioCapture` negotiates the device's native WASAPI format (`f32`/`i16`/`i32`/`u16`) and pushes samples inside a zero-allocation, zero-lock callback into `BoundedAudioRing` (`ringbuf`). A dedicated drain thread accumulates frames up to `max_recording_secs` (`45s`) while stream errors flag `device_disconnected` for recoverable reporting.
 - **Resampling (`src/audio/resampler.rs`):** `MonoResampler` downmixes channels and resamples via pure-Rust `rubato::Fft` to 16 kHz mono `f32`.
-- **Bounded Speech Worker (`src/speech/worker.rs`, `vad.rs`, `engine.rs`):** Runs on a dedicated `vca-speech-worker` thread (`mpsc::channel(4)`). Preloads and warms `SileroVadBackend` (v4, 480-sample 30 ms frames) and `MoonshineOnnxEngine` (Tiny INT8) once when present on disk—never downloading silently on startup. ONNX Runtime global threads are bounded conservatively (`ort_intra_threads = 4`, `inter_threads = 1`, `spin_control = false`).
+- **Bounded Speech Worker (`src/speech/worker.rs`, `vad.rs`, `engine.rs`):** Runs on a dedicated `vca-speech-worker` thread (`mpsc::channel(4)` via `SpeechJob::{Process, Unload, SwitchConfig}`). Resolves local models across CWD, `<exe_dir>\models`, and `%LOCALAPPDATA%\VCA\models`, preloads and warms `SileroVadBackend` (v4, 480-sample 30 ms frames) and `MoonshineOnnxEngine` (`base`/`tiny` INT8) once when present on disk—never downloading silently on startup—and supports runtime `Unload` and `SwitchConfig`. ONNX Runtime global threads are bounded conservatively (`ort_intra_threads = 4`, `inter_threads = 1`, `spin_control = false`).
 - **Finalized-Only Handoff (`src/planner/voice.rs`):** `VoicePipelineCoordinator` verifies `TaskToken::is_stale()` at capture drain, pre-VAD, pre-STT, and post-STT; partial hypotheses are never forwarded, and `DictationMode` isolates dictated speech from command parsing and submission.
 
 ### 3.5 Deterministic Command Engine, Contextual Resolution & Workflow Lifecycle (Phase 3)
-- **Conversational Fast-Path Parsing (`src/intent/parser.rs`):** `DeterministicParser` strips combinable polite lead-ins (`"Hello, can you please ..."`) and target articles/suffixes (`"the Chrome browser"`, `"my billing project"`) strictly at command boundaries while preserving literal search queries and dictation payloads, supporting multi-step compound clauses (`"Open Chrome and search for React documentation"`) and reference classification (`ReferenceKind`).
+- **Conversational Fast-Path Parsing (`src/intent/parser.rs`):** `DeterministicParser` strips combinable polite lead-ins (`"Hello, can you please ..."`) and target articles/suffixes (`"the Chrome browser"`, `"my billing project"`) strictly at command boundaries while preserving literal search queries and dictation payloads, supporting multi-step compound clauses (splitting across `"then"`, `"and"`, and sentence punctuation `". "` / `"; "` / `", "` when both clauses begin with a command verb), CommandMode-only STT phonetic aliases (such as `"jammy nine"` -> `"gemini"` and `"chat g.p.t."` / `"chat gbt"` / `"chatgtp"` -> `"chatgpt"`), and reference classification (`ReferenceKind`).
 - **Contextual Reference & Correction Resolution (`src/resolver/reference.rs`, `src/conversation/context.rs`):** `ReferenceResolver` consumes `ParsedIntent`, bounded `TaskContext` (`MAX_HISTORY_ENTRIES = 8`, `MAX_FIELD_CHARS = 512`, configurable TTL & `reset()`), and `ApplicationRegistry` to resolve `"use Edge instead"`, `"no, open VS Code instead"`, `"search the same thing on ChatGPT"`, and `"do the same"`, returning `ResolutionResult::NeedsClarification` rather than guessing when multiple recent targets are ambiguous.
 - **Workflow Lifecycle & Resumability (`src/execution/workflow.rs`, `src/planner/session.rs`):** `VcaSession` coordinates `WorkflowCoordinator` (`WorkflowId`, `WorkflowState`, `WorkflowStepState::Resumable`) so corrections atomically invalidate obsolete workflows (`TaskToken::is_stale()`) and explicit `"Stop"` preserves remaining unstarted steps for safe `"Continue"`, with `UntrustedDataGuard` + hardened `SafetyPolicy` (`src/safety/policy.rs`) gating every action.
 
@@ -188,3 +188,23 @@ User's normal authenticated Chrome tabs
 - `BrowserTransport` (`src/browser/transport.rs`) abstracts `ExternalCdpTransport` (existing loopback CDP) and `NativeMessagingCdpTransport` (extension-backed CDP). `BrowserController::try_connect_existing` probes the Native Messaging bridge first for Chrome so normal-profile automation works without external CDP consent dialogs, falling back cleanly to `ExternalCdpTransport`.
 - Chrome internal pages (`chrome://`, `chrome-extension://`, `devtools://`, `edge://`, `about:`) and arbitrary JS CDP methods (`Runtime.evaluate`, `Runtime.callFunctionOn`, `Runtime.compileScript`, `Runtime.runScript`, `Page.addScriptToEvaluateOnNewDocument`) are blocked in both Rust (`protocol.rs`, `host.rs`, `transport.rs`) and JavaScript (`extension/background.js`).
 - Native UIA (`WindowsUiaWorker`) remains responsible for browser chrome and desktop controls.
+
+---
+
+## 10. Phase 7 & Phase 8 — Shared Runtime Coordinator & Native Win32 Desktop Shell (`src/runtime/`, `src/ui/`, `src/bin/vca_setup.rs`)
+
+```text
+Win32 UI Thread (HWND / GDI / Shell_NotifyIconW Tray / Settings / Confirm Modal)
+   │  PostMessageW(WM_VCA_RUNTIME_EVENT) + Atomic RuntimeSnapshot
+   ▼  mpsc::channel(64) RuntimeCommand
+Shared VcaRuntime Coordinator (`src/runtime/mod.rs`)  ◄─────── Used identically by CLI (`vca listen`) & GUI (`vca gui`)
+   ├─ Audio capture (`CpalAudioCapture`) + `SpeechPipelineWorker`
+   ├─ Global hotkeys (`WindowsHotkeyListener`)
+   ├─ `VcaSession` (`DeterministicParser`, `ReferenceResolver`, optional `ReasoningProvider`, `SafetyPolicy`, `WorkflowCoordinator`)
+   └─ `ExecutionEngine` (`NativePlatform` + `WindowsUiaWorker` + `BrowserController`)
+```
+
+- **Ollama & LlamaServer Dual Backend Support & Model Inventory (`src/reasoning/ollama.rs`, `llama_server.rs`, `src/runtime/mod.rs`):** Both implement `ReasoningProvider` with shared proposal validation (`validate_proposal_json`, `validate_proposal_with_registry`) and `SafetyPolicy`. VCA tracks VCA-owned `ollama serve` processes inside Win32 Job Objects (`Win32_System_JobObjects`), never terminates user-owned external Ollama daemons, guards startup `warm_up` completions against active config changes, and exposes live Speech ONNX / Ollama / GGUF discovery plus runtime **Use / Offload** switching (`keep_alive: 0` / `SpeechJob::Unload`).
+- **Zero-Popup Win32 UI & Listening Overlay (`src/main.rs`, `src/ui/win32_gui.rs`):** Both `vca.exe` and `vca_setup.exe` use `windows_subsystem = "windows"` with `AttachConsole(ATTACH_PARENT_PROCESS)`, double-buffered `BitBlt` dark-mode rendering (`DWMWA_USE_IMMERSIVE_DARK_MODE`), owner-drawn buttons/toggles, and a non-activating topmost floating equalizer pill (`VcaVoiceOverlayPill`) active while listening/recognizing.
+- **Native Packaging (`src/bin/vca_setup.rs`, `installer/`):** Zero-dependency Rust installer & uninstaller (`vca_setup.exe`) deploys `vca.exe`, `config/`, `extension/`, local Speech ONNX assets, Start Menu shortcuts, HKCU Add/Remove Programs, and Chrome Native Messaging host manifest while preserving `%APPDATA%\VCA\config.toml` across upgrades and never silently installing Chrome extensions or forcing LLM downloads.
+

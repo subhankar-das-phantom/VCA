@@ -1,10 +1,21 @@
-# VCA Test Prompts & Interactive Verification Guide (Phases 1–6)
+# VCA Test Prompts & Interactive Verification Guide (Phases 1–8)
 
-Use this guide to test both VCA's **new Phase 6 capabilities** (local AI reasoning fallback + Chrome Extension Native Messaging bridge) and its **overall Phases 1–5 desktop, speech, UIA, browser, and safety capabilities**.
+Use this guide to test VCA's **Fluent Dark Desktop GUI (`vca gui`)**, **deterministic & compound voice commands**, **local AI reasoning fallback**, and **Chrome Extension Native Messaging bridge**.
 
 ---
 
 ## 0. Quick Setup Before Testing
+
+### Desktop GUI + System Tray (Default App Experience)
+```powershell
+.\target\debug\vca.exe gui
+# or click Use / Offload directly inside ACTIVE & AVAILABLE LOCAL MODELS
+```
+- While listening (`Start Listening` or holding `Ctrl+Space`), verify the non-activating bottom-center floating waveform pill (`VcaVoiceOverlayPill`) appears without stealing window focus.
+- Verify compound punctuated speech phrases resolve purely on the deterministic fast path:
+  - `"open chrome then open chatgpt"`
+  - `"Open Chrome. Open ChatGPT."`
+  - `"Open Chrome, open ChatGPT."`
 
 ### Interactive Text REPL (Fastest Way to Test Logic & Context)
 ```powershell

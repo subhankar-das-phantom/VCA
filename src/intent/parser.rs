@@ -110,7 +110,9 @@ impl DeterministicParser {
         }
 
         // Strip conversational/polite lead-ins only at command boundaries (never inside payloads).
-        let cmd_raw = strip_polite_prefixes(trimmed);
+        let cmd_stripped = strip_polite_prefixes(trimmed);
+        let cmd_aliased = normalize_command_stt_aliases(cmd_stripped);
+        let cmd_raw = cmd_aliased.as_str();
         let cmd_norm = normalize_command(cmd_raw);
         if cmd_norm.is_empty() {
             return ParsedIntent::Unresolved {
@@ -191,7 +193,7 @@ impl DeterministicParser {
                     combined.append(&mut sub_actions);
                 } else {
                     return ParsedIntent::Unresolved {
-                        raw: trimmed.to_string(),
+                        raw: normalize_command_stt_aliases(trimmed),
                     };
                 }
             }
@@ -221,7 +223,7 @@ impl DeterministicParser {
         }
 
         ParsedIntent::Unresolved {
-            raw: trimmed.to_string(),
+            raw: normalize_command_stt_aliases(trimmed),
         }
     }
 }
@@ -433,16 +435,20 @@ fn parse_single_clause(
             target: Some(tab_query.trim().to_string()),
         }]);
     }
-    if let Some(tab_query) = strip_any_prefix(
-        &norm,
-        &[
-            "switch to the ",
-            "switch to ",
-            "go to the ",
-            "switch tab to ",
-            "switch tab ",
-        ],
-    ) && let Some(stripped) = tab_query.strip_suffix(" tab")
+    if let Some(tab_query) = strip_any_prefix(&norm, &["switch tab to ", "switch tab "])
+        && !tab_query.trim().is_empty()
+    {
+        let stripped = tab_query.strip_suffix(" tab").unwrap_or(tab_query).trim();
+        if !stripped.is_empty() {
+            return Some(vec![ActionKind::BrowserSwitchTab {
+                browser_id: active_browser.to_string(),
+                query: stripped.to_string(),
+            }]);
+        }
+    }
+    if let Some(tab_query) =
+        strip_any_prefix(&norm, &["switch to the ", "switch to ", "go to the "])
+        && let Some(stripped) = tab_query.strip_suffix(" tab")
         && !stripped.trim().is_empty()
     {
         return Some(vec![ActionKind::BrowserSwitchTab {
@@ -686,9 +692,16 @@ fn parse_single_clause(
         }
         let clean_control =
             clean_target_phrase_preserve_case(&strip_leading_articles_norm(target.trim()));
+        let is_go_to = norm.starts_with("go to ");
+        let looks_like_short_control = in_chain
+            && active_app.is_some()
+            && !is_go_to
+            && !clean_control.contains('"')
+            && !clean_control.contains(',')
+            && clean_control.split_whitespace().count() <= 3;
         if !clean_control.is_empty()
             && !is_target_pronoun(&clean_control.to_ascii_lowercase())
-            && ((in_chain && active_app.is_some()) || is_explicit_control_phrase(&clean_control))
+            && (is_explicit_control_phrase(&clean_control) || looks_like_short_control)
         {
             return Some(vec![ActionKind::FocusControl {
                 label_hint: clean_control,
@@ -1428,7 +1441,64 @@ fn split_compound_clauses(input: &str) -> Vec<&str> {
         return out;
     }
 
+    // Moonshine STT often separates sequential commands with sentence periods or commas
+    // (e.g. "Open Chrome. Open ChatGPT." or "Open Chrome, open ChatGPT.").
+    for delim in [". ", "; ", ", "] {
+        if let Some(idx) = lower.find(delim) {
+            let left = clean[..idx].trim().trim_end_matches([',', ';', '.']).trim();
+            let right = clean[idx + delim.len()..].trim();
+            if !left.is_empty()
+                && !right.is_empty()
+                && starts_with_compound_command_verb(left)
+                && starts_with_compound_command_verb(right)
+            {
+                let mut out = split_compound_clauses(left);
+                out.extend(split_compound_clauses(right));
+                return out;
+            }
+        }
+    }
+
     vec![clean]
+}
+
+fn starts_with_compound_command_verb(raw: &str) -> bool {
+    let norm = normalize_command(strip_polite_prefixes(raw));
+    strip_any_prefix(
+        &norm,
+        &[
+            "open ",
+            "launch ",
+            "start ",
+            "run ",
+            "bring up ",
+            "fire up ",
+            "close ",
+            "quit ",
+            "exit ",
+            "shut down ",
+            "focus ",
+            "switch ",
+            "go to ",
+            "navigate ",
+            "visit ",
+            "search ",
+            "google ",
+            "look up ",
+            "find ",
+            "type ",
+            "ask ",
+            "click ",
+            "press ",
+            "hit ",
+            "wait ",
+            "scroll ",
+            "select ",
+            "check ",
+            "uncheck ",
+        ],
+    )
+    .is_some()
 }
 
 fn split_payload_followup<'a>(clean: &'a str, lower: &str) -> Option<(&'a str, &'a str)> {
@@ -1710,6 +1780,62 @@ fn normalize_command(raw: &str) -> String {
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// Normalizes common local-STT phonetic mishearings of AI destination names
+/// in CommandMode (never called during DictationMode).
+pub fn normalize_command_stt_aliases(raw: &str) -> String {
+    const REPLACEMENTS: &[(&str, &str)] = &[
+        ("jammy-nine", "gemini"),
+        ("jammy nine", "gemini"),
+        ("jemmy-nine", "gemini"),
+        ("jemmy nine", "gemini"),
+        ("jammy-night", "gemini"),
+        ("jammy night", "gemini"),
+        ("jemini", "gemini"),
+        ("charger pretty", "chatgpt"),
+        ("chat g p t", "chatgpt"),
+        ("chat g.p.t.", "chatgpt"),
+        ("chat g.p.t", "chatgpt"),
+        ("chat g. p. t.", "chatgpt"),
+        ("chat gbt", "chatgpt"),
+        ("chat jpt", "chatgpt"),
+        ("chatgtp", "chatgpt"),
+        ("chad gpt", "chatgpt"),
+        ("chat-gpt", "chatgpt"),
+    ];
+
+    let mut out = raw.to_string();
+    for &(alias, canonical) in REPLACEMENTS {
+        out = replace_ascii_phrase_at_boundaries(&out, alias, canonical);
+    }
+    out
+}
+
+fn replace_ascii_phrase_at_boundaries(input: &str, needle: &str, replacement: &str) -> String {
+    let lower = input.to_ascii_lowercase();
+    if lower.len() != input.len() {
+        return input.to_string();
+    }
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut pos = 0usize;
+    while let Some(rel) = lower[pos..].find(needle) {
+        let start = pos + rel;
+        let end = start + needle.len();
+        let left_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+        let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            out.push_str(&input[pos..start]);
+            out.push_str(replacement);
+            pos = end;
+        } else {
+            out.push_str(&input[pos..start + 1]);
+            pos = start + 1;
+        }
+    }
+    out.push_str(&input[pos..]);
+    out
 }
 
 fn trim_trailing_sentence_punct(raw: &str) -> &str {
@@ -2401,6 +2527,33 @@ mod tests {
                 supersedes_active: false,
             }
         );
+
+        // Compound Chrome + ChatGPT requests across STT punctuation and noisy phonetic transcripts.
+        for phrase in [
+            "open chrome then open chatgpt",
+            "Open Chrome. Open ChatGPT.",
+            "Open Chrome, open ChatGPT.",
+            "Open Chrome then open chat gbt",
+            "Open Chrome then open chat g.p.t.",
+        ] {
+            assert_eq!(
+                DeterministicParser::parse(phrase, false, &ctx, &reg, "chrome"),
+                ParsedIntent::Actions {
+                    actions: vec![
+                        ActionKind::OpenApplication {
+                            app_id: "chrome".to_string(),
+                            args: vec![],
+                        },
+                        ActionKind::NavigateBrowser {
+                            url: "https://chatgpt.com/".to_string(),
+                            browser_id: "chrome".to_string(),
+                        },
+                    ],
+                    supersedes_active: false,
+                },
+                "failed for compound chatgpt phrase `{phrase}`"
+            );
+        }
     }
 
     #[test]
@@ -2943,6 +3096,20 @@ mod tests {
                 supersedes_active: false,
             }
         );
+
+        assert!(
+            matches!(
+                DeterministicParser::parse(
+                    "Open the chrome then go to ChatGPT, ask it \"Hello\" or type the prompt \"Hello, How are you?\"",
+                    false,
+                    &empty_ctx,
+                    &reg,
+                    "chrome"
+                ),
+                ParsedIntent::Unresolved { .. }
+            ),
+            "rambling multi-clause 'go to <unknown>' must fall back to reasoning rather than becoming FocusControl"
+        );
     }
 
     #[test]
@@ -2967,5 +3134,40 @@ mod tests {
                 "DictationMode must keep '{literal}' literal"
             );
         }
+
+        // STT phonetic alias normalization works in CommandMode and stays strictly literal in DictationMode.
+        assert_eq!(
+            DeterministicParser::parse(
+                "Open chrome then ask jammy-nine hello how are you",
+                false,
+                &ctx,
+                &reg,
+                "chrome",
+            ),
+            ParsedIntent::Actions {
+                actions: vec![
+                    ActionKind::OpenApplication {
+                        app_id: "chrome".to_string(),
+                        args: vec![],
+                    },
+                    ActionKind::NavigateBrowser {
+                        url: "https://gemini.google.com/app".to_string(),
+                        browser_id: "chrome".to_string(),
+                    },
+                ],
+                supersedes_active: false,
+            }
+        );
+        assert_eq!(
+            DeterministicParser::parse_with_dictation(
+                "ask jammy-nine hello how are you",
+                true,
+                &cfg,
+                &ctx,
+                &reg,
+                "chrome",
+            ),
+            ParsedIntent::DictationText("ask jammy-nine hello how are you".to_string())
+        );
     }
 }

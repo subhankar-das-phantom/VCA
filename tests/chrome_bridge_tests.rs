@@ -878,3 +878,71 @@ async fn browser_controller_attaches_via_native_messaging_without_spawning_exter
 
     server_explicit.shutdown().await;
 }
+
+#[cfg(windows)]
+#[tokio::test]
+async fn extension_disconnect_and_chrome_restart_recovery_on_named_pipe() {
+    use win_bridge::*;
+
+    let pipe = unique_pipe_name("restart-recovery");
+    let state1 = SimulatedExtensionState::with_tabs(vec![sample_tab(
+        "101",
+        "Initial Tab",
+        "https://example.com/",
+        true,
+    )]);
+    let server1 = NamedPipeBridgeServer::start(&pipe, Arc::clone(&state1)).unwrap();
+
+    let transport = NativeMessagingCdpTransport::new(&pipe, Duration::from_millis(1_000));
+    let cancel = CancellationController::new();
+    let tok = cancel.begin_task(None);
+
+    let tabs1 = transport.list_tabs(Some(&tok)).await.unwrap();
+    assert_eq!(tabs1.len(), 1);
+    assert_eq!(
+        BrowserTransport::connection_state(&transport),
+        BrowserConnectionState::Connected
+    );
+
+    // Simulate Chrome exiting / extension unloaded: pipe server shuts down.
+    server1.shutdown().await;
+
+    let disconnected_err = transport.list_tabs(Some(&tok)).await.unwrap_err();
+    assert!(
+        matches!(disconnected_err, BrowserError::Disconnected(_)),
+        "expected Disconnected after Chrome exit, got {disconnected_err:?}"
+    );
+    assert_eq!(
+        BrowserTransport::connection_state(&transport),
+        BrowserConnectionState::Disconnected
+    );
+
+    // Pre-cancelled token must return BrowserError::Cancelled instead of Disconnected.
+    let stale_tok = cancel.begin_task(None);
+    cancel.cancel_active("user cancelled");
+    let cancelled_err = transport.list_tabs(Some(&stale_tok)).await.unwrap_err();
+    assert!(
+        matches!(cancelled_err, BrowserError::Cancelled(_)),
+        "expected Cancelled for cancelled token, got {cancelled_err:?}"
+    );
+
+    // Simulate Chrome restart re-spawning the Native Messaging host on the same pipe name.
+    let state2 = SimulatedExtensionState::with_tabs(vec![sample_tab(
+        "202",
+        "Recovered Chrome Tab",
+        "https://gemini.google.com/app",
+        true,
+    )]);
+    let server2 = NamedPipeBridgeServer::start(&pipe, Arc::clone(&state2)).unwrap();
+
+    let fresh_tok = cancel.begin_task(None);
+    let tabs2 = transport.list_tabs(Some(&fresh_tok)).await.unwrap();
+    assert_eq!(tabs2.len(), 1);
+    assert_eq!(tabs2[0].tab_id, "202");
+    assert_eq!(
+        BrowserTransport::connection_state(&transport),
+        BrowserConnectionState::Connected
+    );
+
+    server2.shutdown().await;
+}

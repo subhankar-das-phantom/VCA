@@ -1,6 +1,6 @@
 # VCA Models Directory
 
-Local speech-to-text, VAD, and optional Phase 6 small reasoning models are stored here or in `%LOCALAPPDATA%\VCA\models\` (never committed to git and never silently downloaded during normal startup).
+Local speech-to-text, VAD, and optional Phase 6 small reasoning GGUF models are stored here (or resolved automatically across `<exe_dir>\models\` and `%LOCALAPPDATA%\VCA\models\`). Weights are never committed to git and never silently downloaded during normal startup. In the VCA Desktop GUI, **ACTIVE & AVAILABLE LOCAL MODELS** discovers local Speech ONNX (`moonshine-base`/`moonshine-tiny`), Ollama (`%OLLAMA_MODELS%` + live API), and `models\llm\*.gguf` files with live **Use / Offload** controls.
 
 ## Phase 2 Default Model Assets & Download Sources
 

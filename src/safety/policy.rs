@@ -248,6 +248,15 @@ impl SafetyPolicy {
                 if let Err(verdict) = UntrustedDataGuard::reject_if_untrusted(target) {
                     return verdict;
                 }
+                if !config.allow_unregistered_folder_paths
+                    && registry.resolve_folder(target).is_none()
+                {
+                    return SafetyVerdict::Blocked {
+                        reason: format!(
+                            "Unregistered folder target '{target}' is blocked by SafetyPolicy (`allow_unregistered_folder_paths = false`)."
+                        ),
+                    };
+                }
                 SafetyVerdict::Allowed
             }
 

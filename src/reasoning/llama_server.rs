@@ -22,7 +22,7 @@ use tokio::sync::Mutex;
 const HEALTH_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const HEALTH_ATTEMPT_TIMEOUT: Duration = Duration::from_millis(500);
 const MAX_STDERR_CAPTURE_BYTES: usize = 4096;
-const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 const MAX_ERROR_BODY_BYTES: usize = 4096;
 
 #[cfg(target_os = "windows")]
@@ -733,7 +733,7 @@ fn loopback_base_url(port: u16) -> String {
     format!("http://127.0.0.1:{port}")
 }
 
-fn check_token(token: Option<&TaskToken>, op: &str) -> Result<(), ReasoningError> {
+pub(crate) fn check_token(token: Option<&TaskToken>, op: &str) -> Result<(), ReasoningError> {
     if token.is_some_and(TaskToken::is_stale) {
         return Err(ReasoningError::Cancelled(format!(
             "stale task token before {op}"
@@ -742,7 +742,7 @@ fn check_token(token: Option<&TaskToken>, op: &str) -> Result<(), ReasoningError
     Ok(())
 }
 
-fn duration_to_u64_ms(duration: Duration) -> u64 {
+pub(crate) fn duration_to_u64_ms(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
@@ -888,6 +888,7 @@ pub(crate) fn build_llama_server_args(
     let threads = config.n_threads.max(1).to_string();
     let ctx_size = config.ctx_size.max(1).to_string();
     let max_tokens = config.max_tokens.max(1).to_string();
+    let parallel = config.parallel_requests.clamp(1, 4).to_string();
     let port_str = port.to_string();
 
     let mut args = vec![
@@ -906,7 +907,7 @@ pub(crate) fn build_llama_server_args(
         OsString::from("-n"),
         OsString::from(max_tokens),
         OsString::from("--parallel"),
-        OsString::from("1"),
+        OsString::from(parallel),
         OsString::from("--no-webui"),
     ];
 
@@ -1124,7 +1125,7 @@ async fn poll_health_until_ready(
     }
 }
 
-async fn read_bounded_error_body(
+pub(crate) async fn read_bounded_error_body(
     mut response: reqwest::Response,
     deadline: tokio::time::Instant,
     token: &TaskToken,
@@ -1474,6 +1475,7 @@ mod tests {
             port: 0,
             warm_up: true,
             non_thinking_mode: true,
+            ..ReasoningConfig::default()
         }
     }
 

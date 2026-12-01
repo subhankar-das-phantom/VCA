@@ -16,13 +16,28 @@ pub struct VcaConfig {
     pub reasoning: ReasoningConfig,
 }
 
-/// Optional local CPU reasoning runtime configuration (Phase 6).
+/// Selects which local Phase 6 reasoning backend is used when `reasoning.enabled` is true.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ReasoningBackend {
+    #[default]
+    LlamaServer,
+    Ollama,
+}
+
+/// Optional local reasoning runtime configuration (Phase 6).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ReasoningConfig {
     pub enabled: bool,
+    pub backend: ReasoningBackend,
     pub model_path: PathBuf,
     pub llama_server_path: Option<PathBuf>,
+    pub ollama_endpoint: String,
+    pub ollama_model: String,
+    pub ollama_keep_alive: String,
+    pub auto_start_ollama: bool,
+    pub parallel_requests: u32,
     pub n_threads: u32,
     pub ctx_size: u32,
     pub max_tokens: u32,
@@ -37,11 +52,17 @@ impl Default for ReasoningConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            backend: ReasoningBackend::LlamaServer,
             model_path: PathBuf::new(),
             llama_server_path: None,
+            ollama_endpoint: "http://127.0.0.1:11434".to_string(),
+            ollama_model: String::new(),
+            ollama_keep_alive: "3m".to_string(),
+            auto_start_ollama: true,
+            parallel_requests: 1,
             n_threads: 4,
             ctx_size: 2048,
-            max_tokens: 512,
+            max_tokens: 256,
             request_timeout_ms: 8000,
             startup_timeout_ms: 30_000,
             port: 18080,
@@ -144,6 +165,10 @@ pub struct GeneralConfig {
     pub poll_interval_ms: u64,
     pub verify_foreground_before_typing: bool,
     pub restore_clipboard_after_paste: bool,
+    #[serde(default)]
+    pub start_minimized: bool,
+    #[serde(default)]
+    pub launch_on_windows_startup: bool,
 }
 
 impl Default for GeneralConfig {
@@ -155,6 +180,8 @@ impl Default for GeneralConfig {
             poll_interval_ms: 25,
             verify_foreground_before_typing: true,
             restore_clipboard_after_paste: true,
+            start_minimized: false,
+            launch_on_windows_startup: false,
         }
     }
 }

@@ -11,5 +11,7 @@ pub mod native_messaging;
 pub mod planner;
 pub mod reasoning;
 pub mod resolver;
+pub mod runtime;
 pub mod safety;
 pub mod speech;
+pub mod ui;

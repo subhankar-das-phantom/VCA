@@ -92,6 +92,7 @@ pub fn validate_proposal_with_registry(
             for action in &proposal.actions {
                 actions.push(convert_action(action, registry, default_browser)?);
             }
+            let actions = normalize_action_ordering(actions);
 
             Ok(ValidatedProposal::Resolved {
                 actions,
@@ -99,6 +100,74 @@ pub fn validate_proposal_with_registry(
             })
         }
     }
+}
+
+fn window_prep_app(action: &ActionKind) -> Option<&str> {
+    match action {
+        ActionKind::OpenApplication { app_id, .. }
+        | ActionKind::FocusApplication { app_id }
+        | ActionKind::WaitForWindow { app_id, .. } => Some(app_id.as_str()),
+        _ => None,
+    }
+}
+
+/// Returns `Some(expected_app_id)` for desktop input/control actions, `None` for non-input actions.
+fn desktop_input_target(action: &ActionKind) -> Option<Option<&str>> {
+    match action {
+        ActionKind::TypeText {
+            expected_app_id, ..
+        }
+        | ActionKind::PressKey {
+            expected_app_id, ..
+        }
+        | ActionKind::FocusControl {
+            expected_app_id, ..
+        }
+        | ActionKind::SubmitPrompt { expected_app_id }
+        | ActionKind::SelectOption {
+            expected_app_id, ..
+        }
+        | ActionKind::ExpandCollapseControl {
+            expected_app_id, ..
+        }
+        | ActionKind::ToggleControl {
+            expected_app_id, ..
+        } => Some(expected_app_id.as_deref()),
+        ActionKind::ClickElement { .. } => Some(None),
+        _ => None,
+    }
+}
+
+/// Ensures an app open/focus block emitted after leading input actions runs first
+/// so `type_text` / `press_key` / `click_element` never fire before the target window is focused.
+fn normalize_action_ordering(mut actions: Vec<ActionKind>) -> Vec<ActionKind> {
+    let Some(first_prep_idx) = actions.iter().position(|a| window_prep_app(a).is_some()) else {
+        return actions;
+    };
+    if first_prep_idx == 0 {
+        return actions;
+    }
+
+    let Some(prep_app) = window_prep_app(&actions[first_prep_idx]).map(str::to_string) else {
+        return actions;
+    };
+    let all_leading_compatible = actions[..first_prep_idx].iter().all(|a| {
+        matches!(desktop_input_target(a), Some(None) | Some(Some(_)))
+            && desktop_input_target(a)
+                .flatten()
+                .is_none_or(|exp| exp == prep_app)
+    });
+    if !all_leading_compatible {
+        return actions;
+    }
+
+    let mut prep_end = first_prep_idx + 1;
+    while prep_end < actions.len() && window_prep_app(&actions[prep_end]) == Some(prep_app.as_str())
+    {
+        prep_end += 1;
+    }
+    actions[..prep_end].rotate_left(first_prep_idx);
+    actions
 }
 
 fn extract_pure_json_object(raw: &str) -> Result<&str, ReasoningError> {
@@ -1666,6 +1735,109 @@ mod tests {
                     ActionKind::ExitDictation,
                     ActionKind::CancelTask {
                         reason: "user cancelled".to_string(),
+                    },
+                ],
+                continue_workflow: false,
+            }
+        );
+    }
+
+    #[test]
+    fn reorders_late_focus_or_open_before_leading_type_text() {
+        let reg = test_registry();
+        let proposal = ActionProposal {
+            status: ProposalStatus::Resolved,
+            actions: vec![
+                ProposedAction {
+                    kind: ProposedActionKind::TypeText,
+                    target: None,
+                    arguments: ProposedArguments {
+                        text: Some("hello vca".to_string()),
+                        expected_app_id: Some("notepad".to_string()),
+                        ..Default::default()
+                    },
+                },
+                ProposedAction {
+                    kind: ProposedActionKind::FocusApplication,
+                    target: Some("notepad".to_string()),
+                    arguments: ProposedArguments::default(),
+                },
+            ],
+            clarification: None,
+        };
+
+        assert_eq!(
+            validate_proposal_with_registry(&proposal, &reg, "chrome").unwrap(),
+            ValidatedProposal::Resolved {
+                actions: vec![
+                    ActionKind::FocusApplication {
+                        app_id: "notepad".to_string(),
+                    },
+                    ActionKind::TypeText {
+                        text: "hello vca".to_string(),
+                        expected_app_id: Some("notepad".to_string()),
+                    },
+                ],
+                continue_workflow: false,
+            }
+        );
+    }
+
+    #[test]
+    fn preserves_multi_app_focus_and_type_sequence() {
+        let reg = test_registry();
+        let proposal = ActionProposal {
+            status: ProposalStatus::Resolved,
+            actions: vec![
+                ProposedAction {
+                    kind: ProposedActionKind::FocusApplication,
+                    target: Some("notepad".to_string()),
+                    arguments: ProposedArguments::default(),
+                },
+                ProposedAction {
+                    kind: ProposedActionKind::TypeText,
+                    target: None,
+                    arguments: ProposedArguments {
+                        text: Some("first".to_string()),
+                        expected_app_id: Some("notepad".to_string()),
+                        ..Default::default()
+                    },
+                },
+                ProposedAction {
+                    kind: ProposedActionKind::FocusApplication,
+                    target: Some("chrome".to_string()),
+                    arguments: ProposedArguments::default(),
+                },
+                ProposedAction {
+                    kind: ProposedActionKind::TypeText,
+                    target: None,
+                    arguments: ProposedArguments {
+                        text: Some("second".to_string()),
+                        expected_app_id: Some("chrome".to_string()),
+                        ..Default::default()
+                    },
+                },
+            ],
+            clarification: None,
+        };
+
+        assert_eq!(
+            validate_proposal_with_registry(&proposal, &reg, "chrome").unwrap(),
+            ValidatedProposal::Resolved {
+                actions: vec![
+                    ActionKind::FocusApplication {
+                        app_id: "notepad".to_string(),
+                    },
+                    ActionKind::TypeText {
+                        text: "first".to_string(),
+                        expected_app_id: Some("notepad".to_string()),
+                    },
+                    ActionKind::FocusApplication {
+                        app_id: "chrome".to_string(),
+                    },
+                    ActionKind::TypeText {
+                        text: "second".to_string(),
+                        expected_app_id: Some("chrome".to_string()),
                     },
                 ],
                 continue_workflow: false,
