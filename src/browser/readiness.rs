@@ -1,6 +1,6 @@
 //! Owned by Phase 5 Agent D (Bounded asynchronous CDP navigation & element readiness).
 
-use crate::browser::discovery::{discover_elements_with_transport, resolve_elements};
+use crate::browser::discovery::{discover_elements_for_hint_with_transport, resolve_elements};
 use crate::browser::errors::BrowserError;
 use crate::browser::models::{
     BrowserConnectionState, BrowserElement, BrowserElementHint, BrowserTargetIdentity,
@@ -389,10 +389,11 @@ impl BrowserReadinessWaiter {
                 .max(Duration::from_millis(50))
                 .min(DEFAULT_CDP_CALL_TIMEOUT);
 
-            let elements = discover_elements_with_transport(
+            let elements = discover_elements_for_hint_with_transport(
                 self.transport.as_ref(),
                 session_id,
                 target,
+                Some(hint),
                 Some(token),
                 call_timeout,
             )

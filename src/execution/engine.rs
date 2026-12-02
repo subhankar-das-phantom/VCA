@@ -743,7 +743,9 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                                 let now = Instant::now();
                                 record.timestamps.native_api_returned_at = Some(now);
                                 record.timestamps.app_ready_at = Some(now);
-                                if bc.allows_managed_launch() {
+                                let is_nm = bc.transport_kind().await
+                                    == Some(crate::browser::BrowserTransportKind::NativeMessagingExtension);
+                                if bc.allows_managed_launch() || is_nm {
                                     self.best_effort_focus_browser_window(
                                         browser_id,
                                         registry,
@@ -800,7 +802,9 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                                 let now = Instant::now();
                                 record.timestamps.native_api_returned_at = Some(now);
                                 record.timestamps.app_ready_at = Some(now);
-                                if bc.allows_managed_launch() {
+                                let is_nm = bc.transport_kind().await
+                                    == Some(crate::browser::BrowserTransportKind::NativeMessagingExtension);
+                                if bc.allows_managed_launch() || is_nm {
                                     self.best_effort_focus_browser_window(
                                         browser_id,
                                         registry,
@@ -1467,6 +1471,24 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                 timeout_ms,
             } => {
                 let bc = self.require_browser_controller()?;
+                if !bc.is_active_session_for(None).await && allow_external_cdp_attach {
+                    let wait_deadline =
+                        Instant::now() + std::time::Duration::from_millis((*timeout_ms).min(1_500));
+                    loop {
+                        if matches!(
+                            bc.try_connect_existing(BrowserKind::Chrome, token).await,
+                            Ok(Some(_))
+                        ) || token.is_stale()
+                            || Instant::now() >= wait_deadline
+                        {
+                            break;
+                        }
+                        if !self.has_open_browser_window("chrome", registry) {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    }
+                }
                 let res = bc
                     .wait_for_element(selector, *timeout_ms, token)
                     .await
@@ -1898,12 +1920,22 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
             .session_snapshot()
             .await
             .is_some_and(|s| s.managed_by_vca);
+        let is_nm = bc.transport_kind().await
+            == Some(crate::browser::BrowserTransportKind::NativeMessagingExtension);
 
         match self.platform.foreground_window()? {
             Some(fg) => {
                 if let Some(ref query) = expected
                     && !query.matches(&fg)
                 {
+                    if is_nm && fg.process_name.eq_ignore_ascii_case("vca.exe") {
+                        // Native Messaging operates directly on the extension-verified tab without OS SendInput;
+                        // if VCA's own UI still holds focus after clicking Run, raise Chrome best-effort.
+                        if let Some(id) = resolved_id {
+                            self.best_effort_focus_browser_window(id, registry, None);
+                        }
+                        return Ok(());
+                    }
                     return Err(AutomationError::WrongForegroundWindow {
                         expected: query.app_id.clone(),
                         actual: format!("{} ({})", fg.process_name, fg.title),
@@ -1935,7 +1967,12 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
         let Ok(windows) = self.platform.enumerate_windows() else {
             return;
         };
-        let Some(win) = windows.into_iter().find(|w| query.matches(w)) else {
+        let Some(win) = windows
+            .iter()
+            .find(|w| query.matches(w) && w.is_visible && !w.is_minimized)
+            .or_else(|| windows.iter().find(|w| query.matches(w)))
+            .cloned()
+        else {
             return;
         };
         if let Ok(focused) = self.platform.focus_window(win.hwnd)

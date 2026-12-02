@@ -56,9 +56,15 @@ impl BrowserElementDiscovery {
         token: Option<&TaskToken>,
         timeout: Duration,
     ) -> Result<BrowserElement, BrowserError> {
-        let elements = self
-            .discover_elements(session_id, expected_target, token, timeout)
-            .await?;
+        let elements = discover_elements_for_hint_with_transport(
+            self.transport.as_ref(),
+            session_id,
+            expected_target,
+            Some(hint),
+            token,
+            timeout,
+        )
+        .await?;
         resolve_elements(&elements, hint, expected_target)
     }
 
@@ -149,6 +155,18 @@ pub(crate) async fn discover_elements_with_transport(
     token: Option<&TaskToken>,
     timeout: Duration,
 ) -> Result<Vec<BrowserElement>, BrowserError> {
+    discover_elements_for_hint_with_transport(transport, session_id, target, None, token, timeout)
+        .await
+}
+
+pub(crate) async fn discover_elements_for_hint_with_transport(
+    transport: &dyn CdpTransport,
+    session_id: Option<&str>,
+    target: &BrowserTargetIdentity,
+    hint: Option<&BrowserElementHint>,
+    token: Option<&TaskToken>,
+    timeout: Duration,
+) -> Result<Vec<BrowserElement>, BrowserError> {
     check_token(token, "before Accessibility.getFullAXTree")?;
     let ax_resp = transport
         .send_command(
@@ -200,6 +218,8 @@ pub(crate) async fn discover_elements_with_transport(
     let ax_by_id: HashMap<&str, &AxNodeInfo> =
         ax_nodes.iter().map(|n| (n.node_id.as_str(), n)).collect();
 
+    let hint_query_spec = hint.map(|h| parse_query_spec(&h.query, h.role.as_ref()));
+
     let mut elements = Vec::new();
     let mut seen_backend_ids = HashSet::new();
 
@@ -212,6 +232,46 @@ pub(crate) async fn discover_elements_with_transport(
         let tentative_interactive = is_candidate_ax_node(ax, dom_meta.as_ref());
         if !tentative_interactive {
             continue;
+        }
+
+        // Fast pre-filter when resolving/waiting for a specific hint (e.g. empty hint looking
+        // exclusively for an editable prompt input on large SPAs like Gemini/ChatGPT) so we avoid
+        // issuing ~150+ serial DOM.getBoxModel IPC calls on unrelated buttons and links.
+        if let (Some(h), Some(spec)) = (hint, hint_query_spec.as_ref()) {
+            if !h.include_links
+                && matches!(
+                    ax.raw_role.trim().to_ascii_lowercase().as_str(),
+                    "link" | "anchor"
+                )
+            {
+                continue;
+            }
+            if spec.raw_normalized.is_empty() && spec.effective_role.is_none() {
+                let maybe_editable = ax.editable
+                    || is_likely_editable_role(&ax.raw_role)
+                    || dom_meta.as_ref().is_some_and(|d| {
+                        matches!(d.tag.as_str(), "input" | "textarea")
+                            || d.attributes.contains_key("contenteditable")
+                    });
+                if !maybe_editable {
+                    continue;
+                }
+            } else if dom_meta.is_some()
+                && let Some(ref req_role) = spec.effective_role
+            {
+                let pre = build_browser_element(
+                    ax,
+                    dom_meta.as_ref(),
+                    &ax_by_id,
+                    &frame_origins,
+                    target,
+                    None,
+                    !ax.ignored && !ax.hidden,
+                );
+                if !role_compatible(&pre, Some(req_role)) {
+                    continue;
+                }
+            }
         }
 
         if let Some(backend_id) = ax.backend_node_id.filter(|id| *id > 0) {
@@ -1111,6 +1171,23 @@ fn is_candidate_ax_node(ax: &AxNodeInfo, dom: Option<&DomNodeMeta>) -> bool {
     ax.focusable && (!ax.name.trim().is_empty() || dom.is_some_and(|d| !d.tag.is_empty()))
 }
 
+fn is_likely_editable_role(raw_role: &str) -> bool {
+    matches!(
+        raw_role.trim().to_ascii_lowercase().as_str(),
+        "searchbox"
+            | "textbox"
+            | "textfield"
+            | "text"
+            | "textarea"
+            | "password"
+            | "passwordfield"
+            | "email"
+            | "emailfield"
+            | "messagefield"
+            | "combobox"
+    )
+}
+
 fn is_interactive_role_name(role_lower: &str) -> bool {
     matches!(
         role_lower,
@@ -1473,6 +1550,7 @@ fn classify_role(
             || name_lower.contains("chat")
             || placeholder_lower.contains("chat")
             || dom_name_lower.contains("message")
+            || (ax.editable && ax.multiline && dom_id_lower.contains("prompt"))
             || (ax.multiline
                 && (name_lower.contains("body")
                     || placeholder_lower.contains("body")

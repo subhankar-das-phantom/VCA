@@ -12,6 +12,10 @@ pub const NM_PROTOCOL_VERSION: u32 = 1;
 /// Chrome limits messages from native host to extension to 1 MiB.
 pub const MAX_NM_MESSAGE_BYTES: usize = 1024 * 1024;
 
+/// Chrome allows messages from extension to native host up to 64 MiB (AX/DOM trees on rich
+/// SPAs like Gemini/ChatGPT routinely exceed 1 MiB); cap boundedly at 32 MiB.
+pub const MAX_NM_CHROME_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+
 /// Default per-request Native Messaging operation timeout.
 pub const DEFAULT_NM_TIMEOUT_MS: u64 = 5_000;
 

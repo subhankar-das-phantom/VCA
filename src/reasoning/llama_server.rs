@@ -276,8 +276,17 @@ impl LlamaServerManager {
         } else {
             request.timeout.min(config_timeout)
         };
-
-        let deadline = tokio::time::Instant::now() + effective_timeout;
+        let gate_timeout = Duration::from_millis(
+            self.config
+                .startup_timeout_ms
+                .max(self.config.request_timeout_ms)
+                .max(1),
+        );
+        let gate_deadline = if request.timeout.is_zero() {
+            tokio::time::Instant::now() + gate_timeout
+        } else {
+            tokio::time::Instant::now() + request.timeout.min(gate_timeout)
+        };
 
         // Serialize inference requests because llama-server runs with `--parallel 1`,
         // while keeping `process` unlocked so `health()` and `shutdown()` stay responsive.
@@ -287,9 +296,9 @@ impl LlamaServerManager {
                     "cancelled while waiting for inference slot".to_string(),
                 ));
             }
-            _ = tokio::time::sleep_until(deadline) => {
+            _ = tokio::time::sleep_until(gate_deadline) => {
                 return Err(ReasoningError::Timeout {
-                    timeout_ms: duration_to_u64_ms(effective_timeout),
+                    timeout_ms: duration_to_u64_ms(gate_deadline.saturating_duration_since(tokio::time::Instant::now()).max(effective_timeout)),
                 });
             }
             guard = self.inference_gate.lock() => guard,
@@ -302,12 +311,9 @@ impl LlamaServerManager {
             .await?;
         let client = self.client()?.clone();
 
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
-            return Err(ReasoningError::Timeout {
-                timeout_ms: duration_to_u64_ms(effective_timeout),
-            });
-        }
+        // Give the full request_timeout_ms budget to the actual inference step after
+        // any cold spawn/model load completes so first requests don't time out after spawning.
+        let deadline = tokio::time::Instant::now() + effective_timeout;
 
         let system_prompt =
             ReasoningContext::build_system_prompt(&request.context, self.config.non_thinking_mode);

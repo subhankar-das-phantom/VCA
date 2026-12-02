@@ -632,6 +632,7 @@ async fn phase7_empty_gguf_path_adopts_loaded_ollama_without_crashing() {
             size_label: "1.2 GB".to_string(),
             is_configured: false,
             is_loaded: true,
+            is_loading: false,
             detail: "Loaded (1.2 GB)".to_string(),
         }],
         ..Default::default()
@@ -680,4 +681,113 @@ async fn phase7_empty_gguf_path_adopts_loaded_ollama_without_crashing() {
 
     running.handle.request_shutdown().await;
     let _ = tokio::time::timeout(Duration::from_secs(3), running.join_handle).await;
+}
+
+#[tokio::test]
+async fn phase7_loading_states_and_stale_caption_clear_on_new_listen() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use vca::config::ReasoningBackend;
+    use vca::runtime::ManagedModelKind;
+
+    // Mock Ollama server whose `/api/chat` warm_up holds briefly (~300ms) so UI observes
+    // non-blocking intermediate `is_loading = true` and `loading_model_label = Some(...)`.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = if req.starts_with("GET /api/tags") {
+                    r#"{"models":[{"name":"deepseek-r1:7b","size":4400000000}]}"#
+                } else if req.starts_with("GET /api/ps") {
+                    r#"{"models":[]}"#
+                } else {
+                    tokio::time::sleep(Duration::from_millis(280)).await;
+                    r#"{"message":{"content":"{\"status\":\"unsupported\",\"actions\":[],\"clarification\":null}"},"done":true}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let mut cfg = default_test_config();
+    cfg.reasoning.enabled = false;
+    cfg.reasoning.ollama_endpoint = format!("http://{addr}");
+    cfg.reasoning.backend = ReasoningBackend::Ollama;
+    cfg.reasoning.warm_up = true;
+
+    let audio = MockAudio::ready();
+    let stt = Arc::new(Mutex::new(Ok("open chrome".to_string())));
+    let (_platform, running) = spawn_test_runtime(cfg, audio, Arc::clone(&stt));
+
+    // 1. Activate Ollama model -> intermediate loading state emitted immediately without blocking.
+    running
+        .handle
+        .send(RuntimeCommand::ActivateModel {
+            kind: ManagedModelKind::Ollama,
+            id: "deepseek-r1:7b".to_string(),
+            persist: false,
+        })
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let loading_snap = running.handle.snapshot();
+    assert!(
+        loading_snap
+            .loading_model_label
+            .as_deref()
+            .is_some_and(|l| l.contains("deepseek-r1:7b")),
+        "expected intermediate loading_model_label, got {:?}",
+        loading_snap.loading_model_label
+    );
+
+    // Wait for background warm_up completion.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let ready_snap = running.handle.snapshot();
+    assert_eq!(ready_snap.loading_model_label, None);
+    assert!(ready_snap.diagnostics.reasoning_ready);
+
+    // 2. Execute first voice cycle -> live_transcript becomes "open chrome".
+    running
+        .handle
+        .send(RuntimeCommand::StartListening)
+        .await
+        .unwrap();
+    running
+        .handle
+        .send(RuntimeCommand::StopListening)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(running.handle.snapshot().live_transcript, "open chrome");
+
+    // 3. Starting a new listen must immediately clear the previous turn's stale caption.
+    running
+        .handle
+        .send(RuntimeCommand::StartListening)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let fresh_snap = running.handle.snapshot();
+    assert_eq!(fresh_snap.phase, RuntimePhase::Listening);
+    assert!(
+        fresh_snap.live_transcript.is_empty(),
+        "stale transcript survived StartListening: {:?}",
+        fresh_snap.live_transcript
+    );
+
+    running.handle.request_shutdown().await;
+    let _ = tokio::time::timeout(Duration::from_secs(3), running.join_handle).await;
+    srv.abort();
 }

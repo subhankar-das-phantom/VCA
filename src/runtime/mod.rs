@@ -141,6 +141,7 @@ pub struct DiscoveredModelInfo {
     pub size_label: String,
     pub is_configured: bool,
     pub is_loaded: bool,
+    pub is_loading: bool,
     pub detail: String,
 }
 
@@ -185,6 +186,7 @@ pub struct RuntimeSnapshot {
     pub recent_activity: VecDeque<ActivityEntry>,
     pub recent_errors: VecDeque<ErrorEntry>,
     pub diagnostics: FirstRunDiagnostics,
+    pub loading_model_label: Option<String>,
     #[serde(skip)]
     pub active_config: VcaConfig,
     pub accepting_commands: bool,
@@ -209,6 +211,7 @@ impl RuntimeSnapshot {
             recent_activity: VecDeque::with_capacity(MAX_ACTIVITY_ENTRIES),
             recent_errors: VecDeque::with_capacity(MAX_ERROR_ENTRIES),
             diagnostics,
+            loading_model_label: None,
             active_config: config.clone(),
             accepting_commands: true,
             shutting_down: false,
@@ -540,6 +543,7 @@ async fn discover_available_models(
                 size_label: fmt_bytes_human(total_bytes),
                 is_configured,
                 is_loaded,
+                is_loading: false,
                 detail: if !status.ort_dll_present || !status.vad_present {
                     "Missing ORT/VAD".to_string()
                 } else if is_loaded {
@@ -571,6 +575,7 @@ async fn discover_available_models(
             size_label: fmt_bytes_human(m.size_bytes),
             is_configured,
             is_loaded: m.loaded,
+            is_loading: false,
             detail: if m.loaded && is_configured {
                 format!(
                     "Active • Loaded ({})",
@@ -667,6 +672,7 @@ async fn discover_available_models(
                     size_label: fmt_bytes_human(size_bytes),
                     is_configured,
                     is_loaded,
+                    is_loading: false,
                     detail: if is_loaded {
                         "Active • llama-server".to_string()
                     } else if is_configured {
@@ -781,59 +787,20 @@ where
         let mut coord = VoicePipelineCoordinator::new(session, audio, worker);
         type SttJoinHandle = tokio::task::JoinHandle<Result<SpeechJobOutcome, SpeechError>>;
         let mut pending_stt: Option<(PreparedSpeechRelease, SttJoinHandle)> = None;
+        let mut active_load_cancel: Option<CancellationController> = None;
 
         // Warm optional LLM in background if configured; failure never blocks deterministic commands.
         if let Some(provider) = coord.session.reasoning_provider().cloned()
             && coord.session.config.reasoning.warm_up
         {
-            let warm_snap = Arc::clone(&snap_ref);
-            let warm_wake = Arc::clone(&wake_ref);
-            let warm_ev = events_tx.clone();
-            let warm_backend = coord.session.config.reasoning.backend;
-            let warm_ollama = coord.session.config.reasoning.ollama_model.clone();
-            let warm_path = coord.session.config.reasoning.model_path.clone();
-            tokio::spawn(async move {
-                let warm_cancel = CancellationController::new();
-                let warm_tok = warm_cancel.begin_task(None);
-                let warm_res = provider.warm_up(&warm_tok).await;
-                let mut s = warm_snap.lock().unwrap_or_else(|p| p.into_inner());
-                let still_same_target = s.active_config.reasoning.enabled
-                    && s.active_config.reasoning.backend == warm_backend
-                    && s.active_config.reasoning.ollama_model == warm_ollama
-                    && s.active_config.reasoning.model_path == warm_path;
-                if !still_same_target {
-                    return;
-                }
-                match warm_res {
-                    Ok(()) => {
-                        s.diagnostics.reasoning_ready = true;
-                        let model = s.diagnostics.reasoning_model.clone();
-                        let backend = s.diagnostics.reasoning_backend.clone();
-                        s.diagnostics.reasoning_status = format!("Ready ({backend}: {model})");
-                        for m in &mut s.diagnostics.models {
-                            if m.is_configured && m.kind != ManagedModelKind::Speech {
-                                m.is_loaded = true;
-                                m.detail = format!("Active • Loaded ({backend})");
-                            }
-                        }
-                        let phase = s.phase;
-                        s.push_activity(phase, format!("Reasoning model ready ({model})"));
-                        let _ = warm_ev.try_send(RuntimeEvent::DiagnosticsUpdated);
-                        notify_ui(&warm_wake);
-                    }
-                    Err(err) => {
-                        s.diagnostics.reasoning_ready = false;
-                        s.diagnostics.reasoning_status = format!("Unavailable: {err}");
-                        let phase = s.phase;
-                        s.push_activity(
-                            phase,
-                            format!("Optional reasoning offline ({err}); deterministic mode ready"),
-                        );
-                        let _ = warm_ev.try_send(RuntimeEvent::DiagnosticsUpdated);
-                        notify_ui(&warm_wake);
-                    }
-                }
-            });
+            active_load_cancel = Some(spawn_reasoning_model_load(
+                Arc::clone(&snap_ref),
+                events_tx.clone(),
+                Arc::clone(&wake_ref),
+                provider,
+                coord.session.config.reasoning.clone(),
+                true,
+            ));
         }
 
         loop {
@@ -866,6 +833,8 @@ where
                                     let mut s = snap_ref.lock().unwrap_or_else(|p| p.into_inner());
                                     s.listening = true;
                                     s.last_error = None;
+                                    s.live_transcript.clear();
+                                    s.interpreted_command.clear();
                                     s.current_step = "Recording microphone input".to_string();
                                     s.push_activity(RuntimePhase::Listening, "Listening...");
                                     emit_event(&events_tx, &wake_ref, RuntimeEvent::StateUpdated(RuntimePhase::Listening));
@@ -873,6 +842,7 @@ where
                                 VoiceCycleResult::RecoveredError { message } => {
                                     let mut s = snap_ref.lock().unwrap_or_else(|p| p.into_inner());
                                     s.listening = false;
+                                    s.live_transcript.clear();
                                     s.current_step = "Microphone unavailable".to_string();
                                     s.push_error("audio", &message);
                                     s.push_activity(RuntimePhase::Failed, format!("Audio error: {message}"));
@@ -888,6 +858,7 @@ where
                                     {
                                         let mut s = snap_ref.lock().unwrap_or_else(|p| p.into_inner());
                                         s.listening = false;
+                                        s.live_transcript.clear();
                                         s.current_step = "Running VAD & speech recognition".to_string();
                                         s.push_activity(RuntimePhase::Recognizing, "Recognizing speech...");
                                     }
@@ -1006,6 +977,8 @@ where
                             let mut s = snap_ref.lock().unwrap_or_else(|p| p.into_inner());
                             s.listening = false;
                             s.dictating = false;
+                            s.live_transcript.clear();
+                            s.interpreted_command.clear();
                             s.pending_confirmation = None;
                             s.current_step = format!("Cancelled ({reason})");
                             s.push_activity(RuntimePhase::Cancelled, format!("Cancelled: {reason}"));
@@ -1023,6 +996,7 @@ where
                             }
                             let mut s = snap_ref.lock().unwrap_or_else(|p| p.into_inner());
                             s.dictating = coord.session.state_machine.is_dictating();
+                            s.live_transcript.clear();
                             s.push_activity(RuntimePhase::Idle, "Exited dictation mode");
                             emit_event(&events_tx, &wake_ref, RuntimeEvent::StateUpdated(RuntimePhase::Idle));
                         }
@@ -1035,19 +1009,11 @@ where
                                 true,
                             ).await;
                             let speech_loaded = coord.worker.is_loaded();
-                            for m in &mut diag.models {
-                                if m.kind == ManagedModelKind::Speech {
-                                    m.is_loaded = m.is_configured && speech_loaded;
-                                    m.detail = if m.is_loaded {
-                                        "Active in RAM".to_string()
-                                    } else if m.is_configured {
-                                        "Offloaded (lazy-reload on PTT)".to_string()
-                                    } else {
-                                        "On disk".to_string()
-                                    };
-                                }
-                            }
+                            sync_speech_diagnostics_rows(&mut diag, speech_loaded);
                             let mut s = snap_ref.lock().unwrap_or_else(|p| p.into_inner());
+                            if s.loading_model_label.is_some() {
+                                mark_configured_reasoning_loading(&mut diag, &coord.session.config.reasoning);
+                            }
                             s.diagnostics = diag;
                             let phase = s.phase;
                             s.push_activity(phase, "Refreshed subsystem & model status");
@@ -1059,79 +1025,113 @@ where
                                 ManagedModelKind::Speech => {
                                     coord.session.config.speech.enabled = true;
                                     coord.session.config.speech.moonshine_variant = id.clone();
+                                    {
+                                        let mut s = snap_ref.lock().unwrap_or_else(|p| p.into_inner());
+                                        s.last_error = None;
+                                        s.loading_model_label = Some(format!("Loading Moonshine {id}..."));
+                                        s.diagnostics.stt_status = format!("Loading Moonshine {id}...");
+                                        for m in &mut s.diagnostics.models {
+                                            if m.kind == ManagedModelKind::Speech {
+                                                let match_row = m.id.eq_ignore_ascii_case(&id);
+                                                m.is_configured = match_row;
+                                                m.is_loading = match_row;
+                                                m.is_loaded = false;
+                                                m.detail = if match_row {
+                                                    "Loading ONNX into RAM...".to_string()
+                                                } else {
+                                                    "On disk".to_string()
+                                                };
+                                            }
+                                        }
+                                        let phase = s.phase;
+                                        s.push_activity(phase, format!("Loading speech model: Moonshine {id}..."));
+                                    }
+                                    emit_event(&events_tx, &wake_ref, RuntimeEvent::DiagnosticsUpdated);
+
                                     match coord.worker.switch_config(coord.session.config.speech.clone(), true).await {
                                         Ok(()) => {
+                                            if persist {
+                                                let save_path = resolve_user_config_save_path(None);
+                                                let _ = save_vca_config_to(&save_path, &coord.session.config);
+                                            }
+                                            let mut diag = collect_first_run_diagnostics(
+                                                &coord.session.config,
+                                                &coord.session.registry,
+                                                coord.session.reasoning_provider().cloned(),
+                                                false,
+                                            ).await;
+                                            sync_speech_diagnostics_rows(&mut diag, coord.worker.is_loaded());
                                             let mut s = snap_ref.lock().unwrap_or_else(|p| p.into_inner());
+                                            if s.loading_model_label.is_some()
+                                                && active_load_cancel.is_some()
+                                            {
+                                                mark_configured_reasoning_loading(&mut diag, &coord.session.config.reasoning);
+                                            } else {
+                                                s.loading_model_label = None;
+                                            }
+                                            s.diagnostics = diag;
+                                            s.active_config = coord.session.config.clone();
                                             s.last_error = None;
                                             s.push_activity(RuntimePhase::Idle, format!("Activated speech model: Moonshine {id}"));
+                                            emit_event(&events_tx, &wake_ref, RuntimeEvent::DiagnosticsUpdated);
                                         }
                                         Err(e) => {
                                             let mut s = snap_ref.lock().unwrap_or_else(|p| p.into_inner());
+                                            s.loading_model_label = None;
+                                            for m in &mut s.diagnostics.models {
+                                                if m.kind == ManagedModelKind::Speech {
+                                                    m.is_loading = false;
+                                                }
+                                            }
                                             s.push_error("speech", e.to_string());
                                             s.push_activity(RuntimePhase::Failed, format!("Speech model load failed: {e}"));
+                                            emit_event(&events_tx, &wake_ref, RuntimeEvent::DiagnosticsUpdated);
                                         }
                                     }
                                 }
-                                ManagedModelKind::Ollama => {
+                                ManagedModelKind::Ollama | ManagedModelKind::Gguf => {
+                                    if let Some(prev) = active_load_cancel.take() {
+                                        let _ = prev.cancel_active("superseded by new model selection");
+                                    }
                                     if let Some(old_provider) = coord.session.reasoning_provider().cloned() {
                                         let _ = old_provider.shutdown().await;
                                     }
                                     coord.session.config.reasoning.enabled = true;
-                                    coord.session.config.reasoning.backend = ReasoningBackend::Ollama;
-                                    coord.session.config.reasoning.ollama_model = id.clone();
+                                    if kind == ManagedModelKind::Ollama {
+                                        coord.session.config.reasoning.backend = ReasoningBackend::Ollama;
+                                        coord.session.config.reasoning.ollama_model = id.clone();
+                                    } else {
+                                        coord.session.config.reasoning.backend = ReasoningBackend::LlamaServer;
+                                        coord.session.config.reasoning.model_path = std::path::PathBuf::from(&id);
+                                    }
+                                    if persist {
+                                        let save_path = resolve_user_config_save_path(None);
+                                        let _ = save_vca_config_to(&save_path, &coord.session.config);
+                                    }
                                     let p = build_reasoning_provider(coord.session.config.reasoning.clone());
                                     coord.session.set_reasoning_provider(Some(Arc::clone(&p)));
-                                    let warm_cancel = CancellationController::new();
-                                    let warm_tok = warm_cancel.begin_task(None);
-                                    if let Err(e) = p.warm_up(&warm_tok).await {
+                                    {
                                         let mut s = snap_ref.lock().unwrap_or_else(|p| p.into_inner());
-                                        s.last_error = None;
-                                        s.push_activity(RuntimePhase::Idle, format!("Selected Ollama model '{id}' (warmup: {e})"));
-                                    } else {
-                                        let mut s = snap_ref.lock().unwrap_or_else(|p| p.into_inner());
-                                        s.last_error = None;
-                                        s.push_activity(RuntimePhase::Idle, format!("Activated & loaded Ollama model: {id}"));
+                                        s.active_config = coord.session.config.clone();
                                     }
-                                }
-                                ManagedModelKind::Gguf => {
-                                    if let Some(old_provider) = coord.session.reasoning_provider().cloned() {
-                                        let _ = old_provider.shutdown().await;
-                                    }
-                                    coord.session.config.reasoning.enabled = true;
-                                    coord.session.config.reasoning.backend = ReasoningBackend::LlamaServer;
-                                    coord.session.config.reasoning.model_path = std::path::PathBuf::from(&id);
-                                    let p = build_reasoning_provider(coord.session.config.reasoning.clone());
-                                    coord.session.set_reasoning_provider(Some(p));
-                                    let mut s = snap_ref.lock().unwrap_or_else(|p| p.into_inner());
-                                    s.last_error = None;
-                                    s.push_activity(RuntimePhase::Idle, format!("Activated GGUF model: {id}"));
+                                    active_load_cancel = Some(spawn_reasoning_model_load(
+                                        Arc::clone(&snap_ref),
+                                        events_tx.clone(),
+                                        Arc::clone(&wake_ref),
+                                        p,
+                                        coord.session.config.reasoning.clone(),
+                                        false,
+                                    ));
                                 }
                             }
-                            if persist {
-                                let save_path = resolve_user_config_save_path(None);
-                                let _ = save_vca_config_to(&save_path, &coord.session.config);
-                            }
-                            let mut diag = collect_first_run_diagnostics(
-                                &coord.session.config,
-                                &coord.session.registry,
-                                coord.session.reasoning_provider().cloned(),
-                                false,
-                            ).await;
-                            let speech_loaded = coord.worker.is_loaded();
-                            for m in &mut diag.models {
-                                if m.kind == ManagedModelKind::Speech {
-                                    m.is_loaded = m.is_configured && speech_loaded;
-                                }
-                            }
-                            {
-                                let mut s = snap_ref.lock().unwrap_or_else(|p| p.into_inner());
-                                s.diagnostics = diag;
-                                s.active_config = coord.session.config.clone();
-                            }
-                            emit_event(&events_tx, &wake_ref, RuntimeEvent::DiagnosticsUpdated);
                         }
 
                         RuntimeCommand::OffloadModel { kind, id, persist } => {
+                            if kind != ManagedModelKind::Speech
+                                && let Some(prev) = active_load_cancel.take()
+                            {
+                                let _ = prev.cancel_active("model offloaded by user");
+                            }
                             match kind {
                                 ManagedModelKind::Speech => {
                                     coord.worker.unload_models().await;
@@ -1153,6 +1153,7 @@ where
                                     }
                                     let mut s = snap_ref.lock().unwrap_or_else(|p| p.into_inner());
                                     s.last_error = None;
+                                    s.loading_model_label = None;
                                     s.push_activity(RuntimePhase::Idle, format!("Offloaded Ollama model: {id}"));
                                 }
                                 ManagedModelKind::Gguf => {
@@ -1163,6 +1164,7 @@ where
                                     coord.session.set_reasoning_provider(None);
                                     let mut s = snap_ref.lock().unwrap_or_else(|p| p.into_inner());
                                     s.last_error = None;
+                                    s.loading_model_label = None;
                                     s.push_activity(RuntimePhase::Idle, format!("Offloaded llama-server model: {id}"));
                                 }
                             }
@@ -1176,19 +1178,7 @@ where
                                 coord.session.reasoning_provider().cloned(),
                                 false,
                             ).await;
-                            let speech_loaded = coord.worker.is_loaded();
-                            for m in &mut diag.models {
-                                if m.kind == ManagedModelKind::Speech {
-                                    m.is_loaded = m.is_configured && speech_loaded;
-                                    m.detail = if m.is_loaded {
-                                        "Active in RAM".to_string()
-                                    } else if m.is_configured {
-                                        "Offloaded (lazy-reload on PTT)".to_string()
-                                    } else {
-                                        "On disk".to_string()
-                                    };
-                                }
-                            }
+                            sync_speech_diagnostics_rows(&mut diag, coord.worker.is_loaded());
                             {
                                 let mut s = snap_ref.lock().unwrap_or_else(|p| p.into_inner());
                                 s.diagnostics = diag;
@@ -1199,6 +1189,9 @@ where
 
                         RuntimeCommand::ReloadConfig(boxed_cfg) => {
                             let new_cfg = *boxed_cfg;
+                            if let Some(prev) = active_load_cancel.take() {
+                                let _ = prev.cancel_active("configuration reloaded");
+                            }
                             if let Some(old_provider) = coord.session.reasoning_provider().cloned() {
                                 let _ = old_provider.shutdown().await;
                             }
@@ -1209,22 +1202,36 @@ where
                             } else {
                                 coord.session.set_reasoning_provider(None);
                             }
-                            let diag = collect_first_run_diagnostics(
+                            let mut diag = collect_first_run_diagnostics(
                                 &coord.session.config,
                                 &coord.session.registry,
                                 coord.session.reasoning_provider().cloned(),
                                 false,
                             ).await;
+                            sync_speech_diagnostics_rows(&mut diag, coord.worker.is_loaded());
                             {
                                 let mut s = snap_ref.lock().unwrap_or_else(|p| p.into_inner());
                                 s.hotkeys_summary = format_hotkey_summary(&new_cfg);
                                 s.diagnostics = diag;
-                                s.active_config = new_cfg;
+                                s.active_config = new_cfg.clone();
+                                s.loading_model_label = None;
                                 s.last_error = None;
                                 let phase = s.phase;
                                 s.push_activity(phase, "Settings saved & applied");
                             }
                             emit_event(&events_tx, &wake_ref, RuntimeEvent::ConfigReloaded);
+                            if let Some(p) = coord.session.reasoning_provider().cloned()
+                                && new_cfg.reasoning.warm_up
+                            {
+                                active_load_cancel = Some(spawn_reasoning_model_load(
+                                    Arc::clone(&snap_ref),
+                                    events_tx.clone(),
+                                    Arc::clone(&wake_ref),
+                                    p,
+                                    new_cfg.reasoning,
+                                    false,
+                                ));
+                            }
                         }
                     }
                 }
@@ -1392,6 +1399,7 @@ fn apply_voice_cycle_result<P: PlatformAutomation>(
         VoiceCycleResult::NoSpeech { reason } => {
             let mut s = snap_ref.lock().unwrap_or_else(|p| p.into_inner());
             s.listening = false;
+            s.live_transcript.clear();
             sync_session_metadata(&mut s, session);
             s.current_step = reason.clone();
             s.push_activity(RuntimePhase::Idle, format!("No speech: {reason}"));
@@ -1404,6 +1412,7 @@ fn apply_voice_cycle_result<P: PlatformAutomation>(
         VoiceCycleResult::Cancelled { reason } => {
             let mut s = snap_ref.lock().unwrap_or_else(|p| p.into_inner());
             s.listening = false;
+            s.live_transcript.clear();
             sync_session_metadata(&mut s, session);
             s.current_step = format!("Cancelled ({reason})");
             s.push_activity(RuntimePhase::Cancelled, format!("Cancelled: {reason}"));
@@ -1416,6 +1425,7 @@ fn apply_voice_cycle_result<P: PlatformAutomation>(
         VoiceCycleResult::RecoveredError { message } => {
             let mut s = snap_ref.lock().unwrap_or_else(|p| p.into_inner());
             s.listening = false;
+            s.live_transcript.clear();
             sync_session_metadata(&mut s, session);
             s.current_step = "Recovered from error".to_string();
             s.push_error("voice", &message);
@@ -1606,6 +1616,219 @@ fn format_parsed_intent(intent: &ParsedIntent) -> String {
         }
         ParsedIntent::Unresolved { raw } => format!("Unresolved / LLM fallback: {raw}"),
     }
+}
+
+fn reasoning_target_label(reasoning: &crate::config::ReasoningConfig) -> String {
+    match reasoning.backend {
+        ReasoningBackend::Ollama => reasoning.ollama_model.trim().to_string(),
+        ReasoningBackend::LlamaServer => reasoning
+            .model_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| reasoning.model_path.display().to_string()),
+    }
+}
+
+fn mark_configured_reasoning_loading(
+    diag: &mut FirstRunDiagnostics,
+    reasoning: &crate::config::ReasoningConfig,
+) {
+    let target_kind = match reasoning.backend {
+        ReasoningBackend::Ollama => ManagedModelKind::Ollama,
+        ReasoningBackend::LlamaServer => ManagedModelKind::Gguf,
+    };
+    let backend_name = match reasoning.backend {
+        ReasoningBackend::Ollama => "ollama",
+        ReasoningBackend::LlamaServer => "llama_server",
+    };
+    let target_id = match reasoning.backend {
+        ReasoningBackend::Ollama => reasoning.ollama_model.trim().to_string(),
+        ReasoningBackend::LlamaServer => reasoning.model_path.to_string_lossy().to_string(),
+    };
+    let target_label = reasoning_target_label(reasoning);
+    diag.reasoning_enabled = true;
+    diag.reasoning_ready = false;
+    diag.reasoning_backend = backend_name.to_string();
+    diag.reasoning_model = target_id.clone();
+    diag.reasoning_status = format!("Loading ({backend_name}: {target_label})...");
+
+    for m in &mut diag.models {
+        if m.kind != ManagedModelKind::Speech {
+            let is_target = m.kind == target_kind && m.id == target_id;
+            m.is_configured = is_target;
+            m.is_loading = is_target;
+            if is_target {
+                m.is_loaded = false;
+                m.detail = "Loading into RAM/iGPU...".to_string();
+            } else if m.is_loaded {
+                // Non-selected models might unload during load; clear stale Active label cleanly.
+                m.detail = "Installed".to_string();
+            }
+        }
+    }
+}
+
+fn sync_speech_diagnostics_rows(diag: &mut FirstRunDiagnostics, speech_loaded: bool) {
+    for m in &mut diag.models {
+        if m.kind == ManagedModelKind::Speech {
+            m.is_loading = false;
+            m.is_loaded = m.is_configured && speech_loaded;
+            m.detail = if m.is_loaded {
+                "Active in RAM".to_string()
+            } else if m.is_configured {
+                "Offloaded (lazy-reload on PTT)".to_string()
+            } else {
+                "On disk".to_string()
+            };
+        }
+    }
+}
+
+fn spawn_reasoning_model_load(
+    snap_ref: Arc<Mutex<RuntimeSnapshot>>,
+    events_tx: mpsc::Sender<RuntimeEvent>,
+    wake_ref: UiWakeSlot,
+    provider: Arc<dyn ReasoningProvider>,
+    reasoning_cfg: crate::config::ReasoningConfig,
+    is_startup: bool,
+) -> CancellationController {
+    let warm_cancel = CancellationController::new();
+    let warm_tok = warm_cancel.begin_task(None);
+    let warm_backend = reasoning_cfg.backend;
+    let warm_ollama = reasoning_cfg.ollama_model.clone();
+    let warm_path = reasoning_cfg.model_path.clone();
+    let warm_endpoint = reasoning_cfg.ollama_endpoint.clone();
+    let target_label = reasoning_target_label(&reasoning_cfg);
+    let backend_name = match warm_backend {
+        ReasoningBackend::Ollama => "ollama",
+        ReasoningBackend::LlamaServer => "llama_server",
+    };
+
+    {
+        let mut s = snap_ref.lock().unwrap_or_else(|p| p.into_inner());
+        mark_configured_reasoning_loading(&mut s.diagnostics, &reasoning_cfg);
+        s.loading_model_label = Some(format!("Loading {target_label}..."));
+        if !is_startup {
+            s.last_error = None;
+            let phase = s.phase;
+            s.push_activity(
+                phase,
+                format!("Loading {backend_name} model: {target_label}..."),
+            );
+        }
+    }
+    emit_event(&events_tx, &wake_ref, RuntimeEvent::DiagnosticsUpdated);
+
+    tokio::spawn(async move {
+        let warm_res = provider.warm_up(&warm_tok).await;
+        let ollama_inventory = if warm_res.is_ok() && warm_backend == ReasoningBackend::Ollama {
+            inspect_ollama_inventory(&warm_endpoint).await.ok()
+        } else {
+            None
+        };
+
+        let mut s = snap_ref.lock().unwrap_or_else(|p| p.into_inner());
+        let still_same_target = !warm_tok.is_stale()
+            && s.active_config.reasoning.enabled
+            && s.active_config.reasoning.backend == warm_backend
+            && s.active_config.reasoning.ollama_model == warm_ollama
+            && s.active_config.reasoning.model_path == warm_path;
+        if !still_same_target {
+            return;
+        }
+
+        s.loading_model_label = None;
+        let target_kind = match warm_backend {
+            ReasoningBackend::Ollama => ManagedModelKind::Ollama,
+            ReasoningBackend::LlamaServer => ManagedModelKind::Gguf,
+        };
+        let target_id = match warm_backend {
+            ReasoningBackend::Ollama => warm_ollama.clone(),
+            ReasoningBackend::LlamaServer => warm_path.to_string_lossy().to_string(),
+        };
+
+        match warm_res {
+            Ok(()) => {
+                s.diagnostics.reasoning_ready = true;
+                s.diagnostics.reasoning_backend = backend_name.to_string();
+                s.diagnostics.reasoning_model = target_id.clone();
+                s.diagnostics.reasoning_status = format!("Ready ({backend_name}: {target_label})");
+                if warm_backend == ReasoningBackend::Ollama {
+                    s.diagnostics.ollama_daemon_running = true;
+                }
+                for m in &mut s.diagnostics.models {
+                    if m.kind != ManagedModelKind::Speech {
+                        m.is_loading = false;
+                        let is_target = m.kind == target_kind && m.id == target_id;
+                        m.is_configured = is_target;
+                        if let Some((running, ref list)) = ollama_inventory
+                            && m.kind == ManagedModelKind::Ollama
+                            && let Some(live) = list.iter().find(|entry| entry.name == m.id)
+                        {
+                            m.is_loaded = live.loaded || is_target;
+                            m.detail = if m.is_loaded && is_target {
+                                format!(
+                                    "Active • Loaded ({})",
+                                    fmt_bytes_human(live.vram_bytes.max(live.size_bytes))
+                                )
+                            } else if m.is_loaded {
+                                format!(
+                                    "Loaded ({})",
+                                    fmt_bytes_human(live.vram_bytes.max(live.size_bytes))
+                                )
+                            } else if running {
+                                "Installed".to_string()
+                            } else {
+                                "Installed (click Use to start)".to_string()
+                            };
+                            continue;
+                        }
+                        m.is_loaded = is_target;
+                        m.detail = if is_target {
+                            format!("Active • Loaded ({backend_name})")
+                        } else if m.kind == ManagedModelKind::Ollama {
+                            "Installed".to_string()
+                        } else {
+                            "On disk".to_string()
+                        };
+                    }
+                }
+                let phase = s.phase;
+                let msg = if is_startup {
+                    format!("Reasoning model ready ({target_label})")
+                } else {
+                    format!("Activated & loaded {backend_name} model: {target_label}")
+                };
+                s.push_activity(phase, msg);
+                let _ = events_tx.try_send(RuntimeEvent::DiagnosticsUpdated);
+                notify_ui(&wake_ref);
+            }
+            Err(err) => {
+                s.diagnostics.reasoning_ready = false;
+                s.diagnostics.reasoning_status = format!("Unavailable: {err}");
+                for m in &mut s.diagnostics.models {
+                    if m.kind != ManagedModelKind::Speech {
+                        m.is_loading = false;
+                        let is_target = m.kind == target_kind && m.id == target_id;
+                        if is_target {
+                            m.is_loaded = false;
+                            m.detail = "Load failed".to_string();
+                        }
+                    }
+                }
+                let phase = s.phase;
+                s.push_activity(
+                    phase,
+                    format!("Optional reasoning offline ({err}); deterministic mode ready"),
+                );
+                let _ = events_tx.try_send(RuntimeEvent::DiagnosticsUpdated);
+                notify_ui(&wake_ref);
+            }
+        }
+    });
+
+    warm_cancel
 }
 
 pub fn format_action_brief(action: &ActionKind) -> String {

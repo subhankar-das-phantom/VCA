@@ -10,12 +10,12 @@
 |---|---|---|
 | Formatting | `cargo fmt --all -- --check` | Passed (`0` errors) |
 | Static lint | `cargo clippy --all-targets -j 2 -- -D warnings` | Passed (`0` warnings) |
-| Unit & integration test suite | `cargo test -j 2` | **395 passed, 0 failed, 10 ignored** (`250` `src/lib.rs`, `1` `src/bin/vca_setup.rs`, `143` non-Win-opt-in integration tests across 19 binaries, `1` default-run `windows_integration` test) |
+| Unit & integration test suite | `cargo test -j 2` | **398 passed, 0 failed, 10 ignored** (`252` `src/lib.rs`, `1` `src/bin/vca_setup.rs`, `144` non-Win-opt-in integration tests across 19 binaries, `1` default-run `windows_integration` test) |
 | Opt-in Windows integration checks verified individually | `cargo test -j 2 --test windows_integration -- --ignored wh_keyboard_ll_hook_lifecycle_installs_and_unhooks_cleanly` and `discovers_installed_windows_apps_without_hardcoded_paths` | Both passed (`1 passed; 0 failed` each) |
-| Debug CLI/GUI binary & smoke | `cargo build -j 2 --bin vca`, `target\debug\vca.exe status`, `target\debug\vca.exe gui --smoke-ms 250` | Passed (`exit 0`, `stt=Ready (Moonshine base int8)`, `Reasoning: Ready (ollama: q35-2b-igpu:latest)`, `Discovered Models: 9 local`) |
-| Release binaries | `cargo build --release` | Pending rebuild after closing running `target\release\vca.exe` (PID `16664`); prior release build produced `vca.exe` & `vca_setup.exe` |
-| Release staging & zip package | `powershell -ExecutionPolicy Bypass -File installer\build_installer_bundle.ps1` | Pending refresh after `cargo build --release` once running `vca.exe` exits |
-| Installed outside-repo smoke & diagnostics | `.\target\release\vca_setup.exe install --quiet` & `%LOCALAPPDATA%\Programs\VCA\vca.exe gui --smoke-ms 250` | Pending refresh after release rebuild |
+| Debug CLI/GUI binary & smoke | `cargo build -j 2 --bin vca`, `target\debug\vca.exe status`, `target\debug\vca.exe gui --smoke-ms 250` | Passed (`exit 0`, `stt=Ready (Moonshine base int8)`, `Chrome Bridge: Connected (Chrome extension live)`, `Discovered Models: 9 local`) |
+| Release binaries | `cargo build --release` | Passed (`target\release\vca.exe` = `11,736,576` B [`WINDOWS_GUI`]; `target\release\vca_setup.exe` = `827,392` B [`WINDOWS_GUI`]; verified `target\release\vca.exe status` & `gui --smoke-ms 250` `exit 0`) |
+| Release staging & zip package | `powershell -ExecutionPolicy Bypass -File installer\build_installer_bundle.ps1` | Passed (`dist\VCA-0.1.0-win64\`, `dist\VCA-0.1.0-win64\vca_setup.exe`, `dist\VCA-0.1.0-win64.zip` = `79,371,986` B) |
+| Installed outside-repo refresh | `.\target\release\vca_setup.exe install --quiet` & `%LOCALAPPDATA%\Programs\VCA\vca.exe gui --smoke-ms 250` | Pending close of active installed `%LOCALAPPDATA%\Programs\VCA\vca.exe` GUI + Chrome Native Messaging host child before overwriting installed files |
 
 ---
 

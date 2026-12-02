@@ -1,8 +1,8 @@
 use crate::execution::cancellation::TaskToken;
 use crate::native_messaging::protocol::{
-    MAX_NM_MESSAGE_BYTES, NM_PROTOCOL_VERSION, NmCommand, NmError, NmErrorCode, NmRequest,
-    NmResponse, VCA_EXTENSION_ID, VCA_NATIVE_HOST_NAME, is_blocked_cdp_method, redact_nm_summary,
-    validate_extension_origin,
+    MAX_NM_CHROME_RESPONSE_BYTES, MAX_NM_MESSAGE_BYTES, NM_PROTOCOL_VERSION, NmCommand, NmError,
+    NmErrorCode, NmRequest, NmResponse, VCA_EXTENSION_ID, VCA_NATIVE_HOST_NAME,
+    is_blocked_cdp_method, redact_nm_summary, validate_extension_origin,
 };
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use serde::{Serialize, de::DeserializeOwned};
@@ -30,12 +30,10 @@ pub const MAX_REQUEST_ID_LEN: usize = 128;
 /// Maximum number of concurrent inflight Native Messaging requests tracked by the host.
 pub const MAX_INFLIGHT_REQUESTS: usize = 64;
 
-/// Reads a single 4-byte little-endian length-prefixed Native Messaging frame.
-///
-/// Returns `Ok(None)` cleanly on EOF before the first header byte. Rejects truncated
-/// headers, zero-length payloads, and payloads exceeding `MAX_NM_MESSAGE_BYTES` (1 MiB).
-pub async fn read_native_message<R: AsyncRead + Unpin>(
+/// Reads a single 4-byte little-endian length-prefixed Native Messaging frame bounded by `max_bytes`.
+pub async fn read_native_message_with_limit<R: AsyncRead + Unpin>(
     reader: &mut R,
+    max_bytes: usize,
 ) -> Result<Option<Vec<u8>>, String> {
     let mut len_buf = [0u8; 4];
     let mut read = 0usize;
@@ -59,9 +57,9 @@ pub async fn read_native_message<R: AsyncRead + Unpin>(
     if len == 0 {
         return Err("native message length must not be zero".to_string());
     }
-    if len > MAX_NM_MESSAGE_BYTES {
+    if len > max_bytes {
         return Err(format!(
-            "native message length {len} exceeds maximum {MAX_NM_MESSAGE_BYTES} bytes"
+            "native message length {len} exceeds maximum {max_bytes} bytes"
         ));
     }
 
@@ -73,16 +71,25 @@ pub async fn read_native_message<R: AsyncRead + Unpin>(
     Ok(Some(payload))
 }
 
-/// Writes a single 4-byte little-endian length-prefixed Native Messaging frame and flushes.
+/// Reads a single 4-byte little-endian length-prefixed Native Messaging frame.
 ///
-/// Rejects payloads exceeding `MAX_NM_MESSAGE_BYTES` (1 MiB).
-pub async fn write_native_message<W: AsyncWrite + Unpin>(
+/// Returns `Ok(None)` cleanly on EOF before the first header byte. Rejects truncated
+/// headers, zero-length payloads, and payloads exceeding `MAX_NM_MESSAGE_BYTES` (1 MiB).
+pub async fn read_native_message<R: AsyncRead + Unpin>(
+    reader: &mut R,
+) -> Result<Option<Vec<u8>>, String> {
+    read_native_message_with_limit(reader, MAX_NM_MESSAGE_BYTES).await
+}
+
+/// Writes a single 4-byte little-endian length-prefixed Native Messaging frame bounded by `max_bytes` and flushes.
+pub async fn write_native_message_with_limit<W: AsyncWrite + Unpin>(
     writer: &mut W,
     payload: &[u8],
+    max_bytes: usize,
 ) -> Result<(), String> {
-    if payload.len() > MAX_NM_MESSAGE_BYTES {
+    if payload.len() > max_bytes {
         return Err(format!(
-            "native message payload length {} exceeds maximum {MAX_NM_MESSAGE_BYTES} bytes",
+            "native message payload length {} exceeds maximum {max_bytes} bytes",
             payload.len()
         ));
     }
@@ -106,24 +113,50 @@ pub async fn write_native_message<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
+/// Writes a single 4-byte little-endian length-prefixed Native Messaging frame and flushes.
+///
+/// Rejects payloads exceeding `MAX_NM_MESSAGE_BYTES` (1 MiB).
+pub async fn write_native_message<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    payload: &[u8],
+) -> Result<(), String> {
+    write_native_message_with_limit(writer, payload, MAX_NM_MESSAGE_BYTES).await
+}
+
 async fn write_json_message<W: AsyncWrite + Unpin, T: Serialize>(
     writer: &mut W,
     value: &T,
 ) -> Result<(), String> {
-    let bytes = serde_json::to_vec(value)
-        .map_err(|e| format!("failed to serialize native message JSON: {e}"))?;
-    write_native_message(writer, &bytes).await
+    write_json_message_with_limit(writer, value, MAX_NM_MESSAGE_BYTES).await
 }
 
-async fn read_json_message<R: AsyncRead + Unpin, T: DeserializeOwned>(
+async fn write_json_message_with_limit<W: AsyncWrite + Unpin, T: Serialize>(
+    writer: &mut W,
+    value: &T,
+    max_bytes: usize,
+) -> Result<(), String> {
+    let bytes = serde_json::to_vec(value)
+        .map_err(|e| format!("failed to serialize native message JSON: {e}"))?;
+    write_native_message_with_limit(writer, &bytes, max_bytes).await
+}
+
+async fn read_json_message_with_limit<R: AsyncRead + Unpin, T: DeserializeOwned>(
     reader: &mut R,
+    max_bytes: usize,
 ) -> Result<Option<T>, String> {
-    let Some(bytes) = read_native_message(reader).await? else {
+    let Some(bytes) = read_native_message_with_limit(reader, max_bytes).await? else {
         return Ok(None);
     };
     let parsed = serde_json::from_slice(&bytes)
         .map_err(|e| format!("failed to parse native message JSON: {e}"))?;
     Ok(Some(parsed))
+}
+
+#[cfg(test)]
+async fn read_json_message<R: AsyncRead + Unpin, T: DeserializeOwned>(
+    reader: &mut R,
+) -> Result<Option<T>, String> {
+    read_json_message_with_limit(reader, MAX_NM_MESSAGE_BYTES).await
 }
 
 /// Validates that an extension ID is a strict 32-character lowercase Chrome ID (`a..=p`)
@@ -589,7 +622,7 @@ where
                     break;
                 }
             }
-            frame = read_native_message(&mut chrome_in) => {
+            frame = read_native_message_with_limit(&mut chrome_in, MAX_NM_CHROME_RESPONSE_BYTES) => {
                 match frame {
                     Ok(None) => {
                         info!("Chrome native messaging stdin reached EOF; shutting down");
@@ -637,7 +670,7 @@ where
         tokio::select! {
             biased;
             Some(resp) = pending.next(), if !pending.is_empty() => {
-                write_json_message(&mut pipe_out, &resp).await?;
+                write_json_message_with_limit(&mut pipe_out, &resp, MAX_NM_CHROME_RESPONSE_BYTES).await?;
             }
             changed = shutdown_rx.changed(), if !shutting_down => {
                 if changed.is_err() || *shutdown_rx.borrow() {
@@ -748,7 +781,7 @@ impl NativeMessagingBridgeClient {
                 deadline,
                 token,
                 "awaiting response from native messaging pipe",
-                read_json_message(&mut client),
+                read_json_message_with_limit(&mut client, MAX_NM_CHROME_RESPONSE_BYTES),
             )
             .await?;
 
@@ -1597,5 +1630,64 @@ mod tests {
         let key = hkcu.open_subkey(&test_subkey).expect("open test subkey");
         let reg_val: String = key.get_value("").expect("read default value");
         assert_eq!(reg_val, manifest_path.to_string_lossy());
+    }
+
+    #[tokio::test]
+    async fn bridge_forwards_large_chrome_ax_tree_responses_over_1mib() {
+        let host = NativeMessagingHost::default();
+        let (chrome_in_tx, chrome_in_rx) = duplex(64 * 1024);
+        let (chrome_out_tx, mut chrome_out_rx) = duplex(64 * 1024);
+        let (mut pipe_client_tx, pipe_server_rx) = duplex(64 * 1024);
+        let (pipe_server_tx, mut pipe_client_rx) = duplex(64 * 1024);
+
+        let loop_task = tokio::spawn(async move {
+            host.run_bridge_loop(chrome_in_rx, chrome_out_tx, pipe_server_rx, pipe_server_tx)
+                .await
+        });
+
+        let large_blob = "a".repeat(MAX_NM_MESSAGE_BYTES + 256 * 1024);
+        let chrome_task = tokio::spawn(async move {
+            let mut chrome_in_tx = chrome_in_tx;
+            let req: NmRequest = read_json_message(&mut chrome_out_rx)
+                .await
+                .unwrap()
+                .expect("ax request");
+            let resp = NmResponse {
+                version: NM_PROTOCOL_VERSION,
+                id: req.id,
+                ok: true,
+                result: Some(serde_json::json!({ "nodes": [], "blob": large_blob })),
+                error: None,
+            };
+            write_json_message_with_limit(&mut chrome_in_tx, &resp, MAX_NM_CHROME_RESPONSE_BYTES)
+                .await
+                .expect("write >1 MiB Chrome response");
+        });
+
+        let req = NmRequest::new(
+            "ax-large-1",
+            2000,
+            NmCommand::SendCdpCommand {
+                tab_id: "137750761".to_string(),
+                method: "Accessibility.getFullAXTree".to_string(),
+                params: serde_json::json!({}),
+            },
+        );
+        write_json_message(&mut pipe_client_tx, &req)
+            .await
+            .expect("send request");
+        drop(pipe_client_tx);
+
+        let resp: NmResponse =
+            read_json_message_with_limit(&mut pipe_client_rx, MAX_NM_CHROME_RESPONSE_BYTES)
+                .await
+                .expect("read >1 MiB response")
+                .expect("non-eof response");
+        assert!(resp.ok);
+        assert_eq!(resp.id, "ax-large-1");
+        assert!(resp.result.unwrap()["blob"].as_str().unwrap().len() > MAX_NM_MESSAGE_BYTES);
+
+        chrome_task.await.unwrap();
+        loop_task.await.unwrap().expect("clean shutdown");
     }
 }

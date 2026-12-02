@@ -729,6 +729,9 @@ fn main_button_role(id: isize, st: &MainAppState) -> ButtonRole {
     if (ID_MODEL_USE_BASE..ID_MODEL_USE_BASE + MAX_VISIBLE_MODEL_ROWS as isize).contains(&id) {
         let idx = (id - ID_MODEL_USE_BASE) as usize;
         if let Some(m) = st.visible_models.get(idx) {
+            if m.is_loading {
+                return ButtonRole::SubtleWarn;
+            }
             if m.is_configured {
                 return ButtonRole::Success;
             }
@@ -960,7 +963,7 @@ impl MainAppState {
             if let Some(m) = self.visible_models.get(idx) {
                 let row_y = models_top + 40 + (idx as i32) * 32;
                 let off_w = 66;
-                let use_w = 64;
+                let use_w = if m.is_loading { 72 } else { 64 };
                 mv(
                     row.btn_use,
                     width - pad - 14 - off_w - 6 - use_w,
@@ -975,12 +978,21 @@ impl MainAppState {
                     off_w,
                     24,
                 );
-                set_ctrl_text(row.btn_use, if m.is_configured { "Active" } else { "Use" });
+                set_ctrl_text(
+                    row.btn_use,
+                    if m.is_loading {
+                        "Loading"
+                    } else if m.is_configured {
+                        "Active"
+                    } else {
+                        "Use"
+                    },
+                );
                 unsafe {
                     let _ = ShowWindow(row.btn_use, SW_SHOW);
                     let _ = ShowWindow(row.btn_offload, SW_SHOW);
-                    let _ = EnableWindow(row.btn_use, !m.is_configured);
-                    let can_offload = m.is_loaded || m.is_configured;
+                    let _ = EnableWindow(row.btn_use, !m.is_configured && !m.is_loading);
+                    let can_offload = m.is_loaded || m.is_configured || m.is_loading;
                     let _ = EnableWindow(row.btn_offload, can_offload);
                 }
             } else {
@@ -1503,12 +1515,20 @@ fn paint_voice_overlay_pill(hwnd: HWND, st: &MainAppState) {
         SetBkMode(hdc, TRANSPARENT);
         let old_f = SelectObject(hdc, HGDIOBJ(st.gdi.font_section.0));
         SetTextColor(hdc, CLR_TEXT);
-        let status_label = if st.last_snapshot.listening {
-            "Listening... speak now"
-        } else if !st.last_snapshot.live_transcript.trim().is_empty() {
-            st.last_snapshot.live_transcript.as_str()
-        } else {
-            st.last_snapshot.phase.label()
+        let status_label = match st.last_snapshot.phase {
+            RuntimePhase::Listening => "Listening... speak now",
+            RuntimePhase::Recognizing => "Recognizing speech...",
+            RuntimePhase::Interpreting
+            | RuntimePhase::WaitingForApplication
+            | RuntimePhase::Executing => {
+                if !st.last_snapshot.live_transcript.trim().is_empty() {
+                    st.last_snapshot.live_transcript.as_str()
+                } else {
+                    st.last_snapshot.current_step.as_str()
+                }
+            }
+            _ if st.last_snapshot.listening => "Listening... speak now",
+            _ => st.last_snapshot.phase.label(),
         };
         let mut trc = RECT {
             left: 102,
@@ -1695,7 +1715,9 @@ unsafe extern "system" fn main_wnd_proc(
                 st.visible_models
                     .get(idx)
                     .map(|m| {
-                        if m.is_loaded {
+                        if m.is_loading {
+                            CLR_WARN_BG
+                        } else if m.is_loaded {
                             CLR_ROW_LOADED
                         } else if m.is_configured {
                             CLR_ROW_ACTIVE
@@ -2017,12 +2039,26 @@ fn paint_main_window(hwnd: HWND, st: &MainAppState) {
                 },
             ),
             (
-                if d.ollama_daemon_running {
+                if st.last_snapshot.loading_model_label.is_some()
+                    || d.models.iter().any(|m| m.is_loading)
+                {
+                    "Loading Model..."
+                } else if d.reasoning_ready {
+                    if d.reasoning_backend == "ollama" {
+                        "Ollama Ready"
+                    } else {
+                        "GGUF Ready"
+                    }
+                } else if d.ollama_daemon_running {
                     "Ollama Running"
                 } else {
                     "Deterministic Mode"
                 },
-                if d.ollama_daemon_running {
+                if st.last_snapshot.loading_model_label.is_some()
+                    || d.models.iter().any(|m| m.is_loading)
+                {
+                    CLR_DOT_WARN
+                } else if d.reasoning_ready || d.ollama_daemon_running {
                     CLR_DOT_OK
                 } else {
                     CLR_DOT_OFF
@@ -2188,6 +2224,10 @@ fn paint_main_window(hwnd: HWND, st: &MainAppState) {
         SelectObject(hdc, HGDIOBJ(st.gdi.font_micro.0));
         let (summary_clr, summary_line) = if let Some(err) = &st.last_snapshot.last_error {
             (CLR_ERR_TEXT, format!("Error: {err}"))
+        } else if let Some(loading_lbl) = &st.last_snapshot.loading_model_label
+            && st.last_snapshot.live_transcript.is_empty()
+        {
+            (CLR_DOT_WARN, loading_lbl.clone())
         } else if !st.last_snapshot.live_transcript.is_empty()
             || !st.last_snapshot.interpreted_command.is_empty()
         {
@@ -2272,7 +2312,9 @@ fn paint_main_window(hwnd: HWND, st: &MainAppState) {
         } else {
             for (idx, m) in st.visible_models.iter().enumerate() {
                 let row_y = models_top + 40 + (idx as i32) * 32;
-                let (row_fill, row_border, dot_clr) = if m.is_loaded {
+                let (row_fill, row_border, dot_clr) = if m.is_loading {
+                    (CLR_WARN_BG, CLR_WARN_BORDER, CLR_DOT_WARN)
+                } else if m.is_loaded {
                     (CLR_ROW_LOADED, CLR_SUCCESS_BORDER, CLR_DOT_OK)
                 } else if m.is_configured {
                     (CLR_ROW_ACTIVE, CLR_BORDER_ACTIVE, CLR_ACCENT_BORDER)

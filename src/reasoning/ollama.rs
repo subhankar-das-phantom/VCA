@@ -14,6 +14,7 @@ use reqwest::header::CONTENT_TYPE;
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 use url::Url;
@@ -423,6 +424,8 @@ pub struct OllamaManager {
     http_client: Result<reqwest::Client, String>,
     inference_gate: Mutex<()>,
     spawned_child: std::sync::Mutex<Option<OwnedOllamaChild>>,
+    warmed: AtomicBool,
+    last_completed_at: std::sync::Mutex<Option<Instant>>,
     #[cfg(test)]
     test_binary_override: Option<(PathBuf, Vec<String>, bool)>,
 }
@@ -442,8 +445,36 @@ impl OllamaManager {
             http_client,
             inference_gate: Mutex::new(()),
             spawned_child: std::sync::Mutex::new(None),
+            warmed: AtomicBool::new(false),
+            last_completed_at: std::sync::Mutex::new(None),
             #[cfg(test)]
             test_binary_override: None,
+        }
+    }
+
+    fn is_likely_cold(&self) -> bool {
+        if !self.warmed.load(Ordering::Acquire) {
+            return true;
+        }
+        let Some(ttl) = parse_keep_alive_duration(self.effective_keep_alive()) else {
+            return false;
+        };
+        if ttl.is_zero() {
+            return true;
+        }
+        let Ok(guard) = self.last_completed_at.lock() else {
+            return true;
+        };
+        let Some(last) = *guard else {
+            return true;
+        };
+        last.elapsed() >= ttl.mul_f32(0.85)
+    }
+
+    fn mark_warm_completed(&self) {
+        self.warmed.store(true, Ordering::Release);
+        if let Ok(mut guard) = self.last_completed_at.lock() {
+            *guard = Some(Instant::now());
         }
     }
 
@@ -874,6 +905,7 @@ impl ReasoningProvider for OllamaManager {
                 }
                 res = resp.bytes() => res.map_err(|err| ReasoningError::Transport(err.to_string()))?,
             };
+            self.mark_warm_completed();
             Ok(())
         })
     }
@@ -887,7 +919,18 @@ impl ReasoningProvider for OllamaManager {
             check_token(Some(&request.token), "ollama_propose_actions")?;
 
             let total_start = Instant::now();
-            let config_timeout = Duration::from_millis(self.config.request_timeout_ms.max(1));
+            // Cold loads / post-keep_alive reloads need startup_timeout_ms rather than failing
+            // on the first request and forcing users to retry on a warm second attempt.
+            let config_timeout = if self.is_likely_cold() {
+                Duration::from_millis(
+                    self.config
+                        .startup_timeout_ms
+                        .max(self.config.request_timeout_ms)
+                        .max(1),
+                )
+            } else {
+                Duration::from_millis(self.config.request_timeout_ms.max(1))
+            };
             let effective_timeout = if request.timeout.is_zero() {
                 config_timeout
             } else {
@@ -1013,6 +1056,7 @@ impl ReasoningProvider for OllamaManager {
             .await?;
 
             check_token(Some(&request.token), "ollama_propose_actions_complete")?;
+            self.mark_warm_completed();
             let proposal = validate_proposal_json(&stream.raw_output)?;
 
             Ok(ReasoningResponse {
@@ -1035,10 +1079,37 @@ impl ReasoningProvider for OllamaManager {
 
     fn shutdown(&self) -> ReasoningFuture<'_, Result<(), ReasoningError>> {
         Box::pin(async move {
+            self.warmed.store(false, Ordering::Release);
+            if let Ok(mut guard) = self.last_completed_at.lock() {
+                *guard = None;
+            }
             self.kill_spawned_child();
             Ok(())
         })
     }
+}
+
+fn parse_keep_alive_duration(raw: &str) -> Option<Duration> {
+    let s = raw.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return None;
+    }
+    if s == "0" || s == "0s" || s == "0m" {
+        return Some(Duration::ZERO);
+    }
+    if s.starts_with('-') {
+        return None;
+    }
+    if let Some(mins) = s.strip_suffix('m').and_then(|v| v.parse::<u64>().ok()) {
+        return Some(Duration::from_secs(mins.saturating_mul(60)));
+    }
+    if let Some(secs) = s.strip_suffix('s').and_then(|v| v.parse::<u64>().ok()) {
+        return Some(Duration::from_secs(secs));
+    }
+    if let Some(hours) = s.strip_suffix('h').and_then(|v| v.parse::<u64>().ok()) {
+        return Some(Duration::from_secs(hours.saturating_mul(3600)));
+    }
+    s.parse::<u64>().ok().map(Duration::from_secs)
 }
 
 impl Drop for OllamaManager {
@@ -1720,5 +1791,72 @@ mod tests {
             .unwrap_err();
         assert!(matches!(bad_err, ReasoningError::InvalidJson(_)));
         bad_srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn first_cold_request_honors_startup_timeout_before_marking_warm() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            // Request 1: slower than request_timeout_ms (120ms) to simulate cold model load (280ms),
+            // but well within startup_timeout_ms (2000ms). Must succeed on FIRST try!
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            tokio::time::sleep(Duration::from_millis(280)).await;
+            let body = concat!(
+                r#"{"message":{"content":"{\"status\":\"resolved\",\"actions\":[{\"kind\":\"open_application\",\"target\":\"chrome\",\"arguments\":{}}],\"clarification\":null}"},"done":false}"#,
+                "\n",
+                r#"{"message":{"content":""},"done":true,"prompt_eval_count":10,"eval_count":5}"#,
+                "\n"
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+
+            // Request 2 (now warm): slow response (300ms) must enforce steady request_timeout_ms (120ms).
+            let (mut sock2, _) = listener.accept().await.unwrap();
+            let _ = sock2.read(&mut buf).await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        });
+
+        let mut cfg = test_ollama_config(port);
+        cfg.request_timeout_ms = 120;
+        cfg.startup_timeout_ms = 2000;
+        let mgr = OllamaManager::new(cfg);
+        let cancel = CancellationController::new();
+
+        // Duration::ZERO delegates cold-vs-warm budget selection to provider (as VcaSession does).
+        let first = mgr
+            .propose_actions(ReasoningRequest {
+                utterance: "open chrome".to_string(),
+                context: ReasoningContextSummary::default(),
+                token: cancel.begin_task(None),
+                timeout: Duration::ZERO,
+            })
+            .await
+            .expect("first cold request must succeed under startup_timeout_ms");
+        assert_eq!(
+            first.candidate.proposal.actions[0].target.as_deref(),
+            Some("chrome")
+        );
+
+        let second_err = mgr
+            .propose_actions(ReasoningRequest {
+                utterance: "open chrome".to_string(),
+                context: ReasoningContextSummary::default(),
+                token: cancel.begin_task(None),
+                timeout: Duration::ZERO,
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(second_err, ReasoningError::Timeout { timeout_ms: 120 }),
+            "expected steady 120ms timeout after warm completion, got {second_err:?}"
+        );
+        srv.await.unwrap();
     }
 }

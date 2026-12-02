@@ -548,12 +548,13 @@ impl<P: PlatformAutomation> VcaSession<P> {
         let reasoning_token = self
             .cancellation
             .begin_task(Some("phase6 reasoning fallback"));
-        let timeout = Duration::from_millis(provider.config().request_timeout_ms.max(250));
+        // Let ReasoningProvider choose cold startup_timeout_ms vs steady request_timeout_ms
+        // so first-ever inference on a cold model does not spuriously fail and require a retry.
         let request = ReasoningRequest {
             utterance: utterance.to_string(),
             context: summary,
             token: reasoning_token.clone(),
-            timeout,
+            timeout: Duration::ZERO,
         };
 
         let response = match provider.propose_actions(request).await {
@@ -1521,6 +1522,9 @@ impl<P: PlatformAutomation> VcaSession<P> {
         if self.engine.browser().is_none() {
             return actions;
         }
+        let has_wait_for_elem = actions
+            .iter()
+            .any(|a| matches!(a, ActionKind::WaitForElement { .. }));
         let already_handles_prompt = actions.iter().any(|a| {
             matches!(
                 a,
@@ -1530,6 +1534,45 @@ impl<P: PlatformAutomation> VcaSession<P> {
             )
         });
         if already_handles_prompt {
+            // Even when the user explicitly wrote "Open Gemini and type X", ensure WaitForElement
+            // runs after navigating to the AI page so the editor is mounted before typing.
+            if !has_wait_for_elem
+                && actions.iter().any(|a| {
+                    matches!(
+                        a,
+                        ActionKind::NavigateBrowser { url, .. }
+                            if url.contains("gemini.google.com") || url.contains("chatgpt.com")
+                    )
+                })
+            {
+                let mut ready_actions = Vec::with_capacity(actions.len() + 1);
+                let mut seen_ai_nav = false;
+                let mut inserted_wait = false;
+                for act in actions {
+                    if !inserted_wait
+                        && seen_ai_nav
+                        && matches!(
+                            act,
+                            ActionKind::TypeText { .. } | ActionKind::SubmitPrompt { .. }
+                        )
+                    {
+                        inserted_wait = true;
+                        ready_actions.push(ActionKind::WaitForElement {
+                            selector: String::new(),
+                            timeout_ms: 8_000,
+                        });
+                    }
+                    if matches!(
+                        &act,
+                        ActionKind::NavigateBrowser { url, .. }
+                            if url.contains("gemini.google.com") || url.contains("chatgpt.com")
+                    ) {
+                        seen_ai_nav = true;
+                    }
+                    ready_actions.push(act);
+                }
+                return ready_actions;
+            }
             return actions;
         }
 
@@ -1588,12 +1631,30 @@ fn extract_ai_query_if_present(utterance: &str) -> Option<String> {
     let aliased = crate::intent::parser::normalize_command_stt_aliases(utterance);
     let trimmed = aliased.trim();
     let lower = trimmed.to_ascii_lowercase();
-    for prefix in ["ask gemini ", "ask chatgpt ", "ask chat gpt "] {
+    for prefix in [
+        "ask gemini ",
+        "tell gemini ",
+        "prompt gemini ",
+        "ask chatgpt ",
+        "ask chat gpt ",
+        "tell chatgpt ",
+        "tell chat gpt ",
+        "prompt chatgpt ",
+        "prompt chat gpt ",
+    ] {
         if let Some(idx) = lower.find(prefix) {
-            let rest = trimmed[idx + prefix.len()..]
+            let mut rest = trimmed[idx + prefix.len()..]
                 .trim()
                 .trim_end_matches(['.', '!', '?'])
                 .trim();
+            if let Some(after_to) = rest
+                .get(..3)
+                .filter(|p| p.eq_ignore_ascii_case("to "))
+                .map(|_| rest[3..].trim())
+                .filter(|s| !s.is_empty())
+            {
+                rest = after_to;
+            }
             if !rest.is_empty() && !is_generic_query_reference(rest) {
                 return Some(rest.to_string());
             }
@@ -1604,7 +1665,14 @@ fn extract_ai_query_if_present(utterance: &str) -> Option<String> {
         if let Some(s_idx) = lower.find(search_prefix) {
             let after = trimmed[s_idx + search_prefix.len()..].trim();
             let after_lower = after.to_ascii_lowercase();
-            for suffix in [" on gemini", " on chatgpt", " on chat gpt"] {
+            for suffix in [
+                " on gemini",
+                " in gemini",
+                " on chatgpt",
+                " on chat gpt",
+                " in chatgpt",
+                " in chat gpt",
+            ] {
                 if let Some(end_idx) = after_lower.find(suffix) {
                     let q = after[..end_idx]
                         .trim()
@@ -2327,6 +2395,40 @@ mod tests {
                     expected_app_id: Some("chrome".to_string()),
                 },
                 ActionKind::SubmitPrompt {
+                    expected_app_id: Some("chrome".to_string()),
+                },
+            ]
+        );
+
+        // Explicit "Open ChatGPT and type ..." inserts WaitForElement before TypeText.
+        let explicit_nav_and_type = vec![
+            ActionKind::NavigateBrowser {
+                url: "https://chatgpt.com/".to_string(),
+                browser_id: "chrome".to_string(),
+            },
+            ActionKind::TypeText {
+                text: "explain Rust lifetimes".to_string(),
+                expected_app_id: Some("chrome".to_string()),
+            },
+        ];
+        let ready = with_bc.enrich_ai_destination_prompt_actions(
+            "Open ChatGPT and type explain Rust lifetimes",
+            explicit_nav_and_type,
+            None,
+        );
+        assert_eq!(
+            ready,
+            vec![
+                ActionKind::NavigateBrowser {
+                    url: "https://chatgpt.com/".to_string(),
+                    browser_id: "chrome".to_string(),
+                },
+                ActionKind::WaitForElement {
+                    selector: String::new(),
+                    timeout_ms: 8_000,
+                },
+                ActionKind::TypeText {
+                    text: "explain Rust lifetimes".to_string(),
                     expected_app_id: Some("chrome".to_string()),
                 },
             ]

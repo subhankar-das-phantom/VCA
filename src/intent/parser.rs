@@ -325,7 +325,15 @@ fn parse_single_clause(
             browser_id: active_browser.to_string(),
         }]);
     }
-    if matches!(norm.as_str(), "ask gemini" | "ask chatgpt" | "ask chat gpt") {
+    if matches!(
+        norm.as_str(),
+        "ask gemini"
+            | "ask chatgpt"
+            | "ask chat gpt"
+            | "open gemini"
+            | "open chatgpt"
+            | "open chat gpt"
+    ) {
         let dest = if norm.contains("gemini") {
             AiDestination::Gemini
         } else {
@@ -775,6 +783,22 @@ fn parse_single_clause(
         }
     }
 
+    // "use chatgpt" / "use gemini" outside correction/instead mode
+    if let Some(target) = strip_any_prefix(&norm, &["use "]) {
+        if let Some(dest) = parse_ai_destination_name(&clean_target_phrase(target)) {
+            return Some(vec![ActionKind::NavigateBrowser {
+                url: dest.url_for_query(None),
+                browser_id: active_browser.to_string(),
+            }]);
+        }
+        if let Some(site_url) = well_known_site_url(&clean_target_phrase(target)) {
+            return Some(vec![ActionKind::NavigateBrowser {
+                url: site_url,
+                browser_id: active_browser.to_string(),
+            }]);
+        }
+    }
+
     None
 }
 
@@ -1095,25 +1119,56 @@ fn is_repeat_last_phrase(norm: &str) -> bool {
 }
 
 fn parse_ask_ai_prefix(norm: &str) -> Option<(AiDestination, &str)> {
-    if let Some(rest) = strip_any_prefix(norm, &["ask gemini "]) {
-        Some((AiDestination::Gemini, rest.trim()))
-    } else if let Some(rest) = strip_any_prefix(norm, &["ask chatgpt ", "ask chat gpt "]) {
-        Some((AiDestination::ChatGpt, rest.trim()))
-    } else {
-        None
+    let raw_match = strip_any_prefix(norm, &["ask gemini ", "tell gemini ", "prompt gemini "])
+        .map(|rest| (AiDestination::Gemini, rest))
+        .or_else(|| {
+            strip_any_prefix(
+                norm,
+                &[
+                    "ask chatgpt ",
+                    "ask chat gpt ",
+                    "tell chatgpt ",
+                    "tell chat gpt ",
+                    "prompt chatgpt ",
+                    "prompt chat gpt ",
+                ],
+            )
+            .map(|rest| (AiDestination::ChatGpt, rest))
+        });
+
+    raw_match.map(|(dest, rest)| {
+        let trimmed = rest.trim();
+        let without_to = strip_any_prefix(trimmed, &["to "])
+            .filter(|after| !after.trim().is_empty())
+            .unwrap_or(trimmed);
+        (dest, without_to.trim())
+    })
+}
+
+fn strip_web_noun_suffix(raw: &str) -> &str {
+    let mut cur = raw.trim();
+    for suffix in [" website", " web site", " site", " page", " tab"] {
+        if let Some(stripped) = cur.strip_suffix(suffix) {
+            let trimmed = stripped.trim();
+            if !trimmed.is_empty() {
+                cur = trimmed;
+                break;
+            }
+        }
     }
+    cur
 }
 
 fn parse_ai_destination_name(norm: &str) -> Option<AiDestination> {
-    match norm.trim() {
-        "gemini" => Some(AiDestination::Gemini),
-        "chatgpt" | "chat gpt" => Some(AiDestination::ChatGpt),
+    match strip_web_noun_suffix(norm) {
+        "gemini" | "google gemini" => Some(AiDestination::Gemini),
+        "chatgpt" | "chat gpt" | "openai chatgpt" => Some(AiDestination::ChatGpt),
         _ => None,
     }
 }
 
 fn well_known_site_url(norm: &str) -> Option<String> {
-    let url = match norm.trim() {
+    let url = match strip_web_noun_suffix(norm) {
         "github" | "git hub" => "https://github.com/",
         "youtube" | "you tube" => "https://www.youtube.com/",
         "gmail" | "g mail" => "https://mail.google.com/",
@@ -1131,7 +1186,10 @@ fn split_ai_destination_suffix(query: &str) -> Option<(&str, AiDestination)> {
     for (suffix, dest) in [
         (" on chatgpt", AiDestination::ChatGpt),
         (" on chat gpt", AiDestination::ChatGpt),
+        (" in chatgpt", AiDestination::ChatGpt),
+        (" in chat gpt", AiDestination::ChatGpt),
         (" on gemini", AiDestination::Gemini),
+        (" in gemini", AiDestination::Gemini),
     ] {
         if let Some(prefix) = strip_trailing_ci(query, suffix) {
             return Some((prefix, dest));
@@ -1467,6 +1525,7 @@ fn starts_with_compound_command_verb(raw: &str) -> bool {
     strip_any_prefix(
         &norm,
         &[
+            "use ",
             "open ",
             "launch ",
             "start ",
@@ -1488,6 +1547,8 @@ fn starts_with_compound_command_verb(raw: &str) -> bool {
             "find ",
             "type ",
             "ask ",
+            "tell ",
+            "prompt ",
             "click ",
             "press ",
             "hit ",
@@ -1697,6 +1758,12 @@ fn starts_with_payload_verb(lower: &str) -> bool {
         "ask gemini ",
         "ask chatgpt ",
         "ask chat gpt ",
+        "tell gemini ",
+        "tell chatgpt ",
+        "tell chat gpt ",
+        "prompt gemini ",
+        "prompt chatgpt ",
+        "prompt chat gpt ",
         "run command ",
         "run shell ",
         "execute shell ",
@@ -1793,16 +1860,40 @@ pub fn normalize_command_stt_aliases(raw: &str) -> String {
         ("jammy-night", "gemini"),
         ("jammy night", "gemini"),
         ("jemini", "gemini"),
+        ("chat gee pee tee", "chatgpt"),
+        ("chat jee pee tee", "chatgpt"),
         ("charger pretty", "chatgpt"),
-        ("chat g p t", "chatgpt"),
+        ("chat g. p. t.", "chatgpt"),
         ("chat g.p.t.", "chatgpt"),
         ("chat g.p.t", "chatgpt"),
-        ("chat g. p. t.", "chatgpt"),
+        ("chat g p t", "chatgpt"),
+        ("chat jeep t", "chatgpt"),
+        ("chat g pt", "chatgpt"),
+        ("chat gp t", "chatgpt"),
+        ("chat gpt", "chatgpt"),
+        ("chat-gpt", "chatgpt"),
+        ("chat jippity", "chatgpt"),
+        ("chat jipiti", "chatgpt"),
+        ("chat jibity", "chatgpt"),
+        ("chat jeebity", "chatgpt"),
+        ("chat gipiti", "chatgpt"),
+        ("chat chippy", "chatgpt"),
+        ("chat zippy", "chatgpt"),
+        ("charge gpt", "chatgpt"),
+        ("chargept", "chatgpt"),
+        ("check gpt", "chatgpt"),
+        ("chet gpt", "chatgpt"),
         ("chat gbt", "chatgpt"),
         ("chat jpt", "chatgpt"),
         ("chatgtp", "chatgpt"),
+        ("chat gptt", "chatgpt"),
+        ("chat gpp", "chatgpt"),
+        ("chat gdp", "chatgpt"),
+        ("chat gtp", "chatgpt"),
+        ("chat gp", "chatgpt"),
         ("chad gpt", "chatgpt"),
-        ("chat-gpt", "chatgpt"),
+        ("chad-gpt", "chatgpt"),
+        ("chadgpt", "chatgpt"),
     ];
 
     let mut out = raw.to_string();
@@ -2535,6 +2626,9 @@ mod tests {
             "Open Chrome, open ChatGPT.",
             "Open Chrome then open chat gbt",
             "Open Chrome then open chat g.p.t.",
+            "Open Chrome then use chat jipiti",
+            "Open Chrome. Open chat chippy.",
+            "Open Chrome then open the charge gpt website",
         ] {
             assert_eq!(
                 DeterministicParser::parse(phrase, false, &ctx, &reg, "chrome"),
@@ -2552,6 +2646,26 @@ mod tests {
                     supersedes_active: false,
                 },
                 "failed for compound chatgpt phrase `{phrase}`"
+            );
+        }
+
+        // Single-clause ChatGPT navigation + prompt recognition across STT variants & connectors.
+        for phrase in [
+            "use chatgpt",
+            "open chatgpt website",
+            "go to chat g.p.t. page",
+            "open chat jippity",
+        ] {
+            assert_eq!(
+                DeterministicParser::parse(phrase, false, &ctx, &reg, "chrome"),
+                ParsedIntent::Actions {
+                    actions: vec![ActionKind::NavigateBrowser {
+                        url: "https://chatgpt.com/".to_string(),
+                        browser_id: "chrome".to_string(),
+                    }],
+                    supersedes_active: false,
+                },
+                "failed for chatgpt open phrase `{phrase}`"
             );
         }
     }

@@ -23,8 +23,9 @@
 ## 2. Git History & Current Repository State
 
 ```text
-Branch: main (clean working tree as of commit f018675; gitignored config/local.toml & models/ preserved)
+Branch: main
 Recent timeline (newest -> baseline):
+  d89ed66  docs: merge complete Phases 0-8 history and current state into Vca Context Handoff.md
   f018675  Complete Phases 6B-8: Ollama iGPU runtime, Fluent Dark Win32 UI, model management, installer & docs
   4bdfd5d  phase6: allow concise topic drafting in ReasoningContext system prompt
   76062a2  phase6: auto-load config/local.toml and warm reasoning in listen mode
@@ -41,12 +42,7 @@ Recent timeline (newest -> baseline):
   0e96926  Fix search bar button trigger fallback and non-browser foreground routing (Phases 0-5 + Unified baseline)
 ```
 
-> **Pending Local Release Binary Refresh (Operational Note):** While a previously launched user GUI process (`target\release\vca.exe`, observed PID `20156`) remains running, Windows holds a file lock on `target\release\vca.exe`. Exit the VCA window/tray icon cleanly, then run:
-> ```powershell
-> cargo build --release
-> powershell -ExecutionPolicy Bypass -File installer\build_installer_bundle.ps1
-> .\target\release\vca_setup.exe install --quiet
-> ```
+> **Pending Installed Copy Refresh (Operational Note):** `target\release\vca.exe`, `target\release\vca_setup.exe`, and `dist\VCA-0.1.0-win64.zip` are built and smoke-tested cleanly (`exit 0`). Only refreshing `%LOCALAPPDATA%\Programs\VCA\vca.exe` waits for closing the running installed VCA GUI + Chrome Native Messaging host (`vca.exe`) before running `.\target\release\vca_setup.exe install --quiet`.
 
 ---
 
@@ -122,11 +118,11 @@ Recent timeline (newest -> baseline):
 
 ---
 
-## 4. Verified Test Suite (As of Commit `f018675`)
+## 4. Verified Test Suite (Latest Verified Run)
 
 | Check / Test Target | Result | Notes |
 |---|---|---|
-| `src/lib.rs` unit tests | **250 passed** | Zero mocks touching real hardware |
+| `src/lib.rs` unit tests | **252 passed** | Includes >1 MiB Chrome AX/DOM NM framing + Ollama cold first-request budget tests |
 | `src/bin/vca_setup.rs` unit tests | **1 passed** | Installer CLI / path resolution |
 | `browser_adversarial_tests` | **17 passed** | |
 | `cancellation_tests` | **1 passed** | |
@@ -137,7 +133,7 @@ Recent timeline (newest -> baseline):
 | `phase3_integration_tests` | **18 passed** | |
 | `phase4_integration_tests` | **18 passed** | |
 | `phase5_integration_tests` | **6 passed** | |
-| `phase7_runtime_ui_tests` | **5 passed** | GUI HWND smoke, voice cycle, model Switch/Offload, empty GGUF adoption |
+| `phase7_runtime_ui_tests` | **6 passed** | GUI HWND smoke, voice cycle, non-blocking model loading state & stale caption clear, Switch/Offload, empty GGUF adoption |
 | `phase8_security_audit_tests` | **2 passed** | OpenFolder policy, Settings integrity, redaction |
 | `reasoning_adversarial_tests` | **9 passed** | Prompt injection, schema abuse, timeout/crash |
 | `reasoning_safety_tests` | **8 passed** | Dictation exclusion, registry/SafetyPolicy |
@@ -148,12 +144,12 @@ Recent timeline (newest -> baseline):
 | `unified_integration_tests` | **9 passed** | |
 | `unified_safety_tests` | **7 passed** | |
 | `windows_integration` | **1 passed, 10 ignored** | 10 live hardware/desktop tests are `#[ignore]` opt-in |
-| **TOTAL (`cargo test -j 2`)** | **395 passed, 0 failed, 10 ignored** | Run cleanly with `cargo fmt --all -- --check` & `cargo clippy --all-targets -j 2 -- -D warnings` (0 warnings) |
+| **TOTAL (`cargo test -j 2`)** | **398 passed, 0 failed, 10 ignored** | Run cleanly with `cargo fmt --all -- --check` & `cargo clippy --all-targets -j 2 -- -D warnings` (0 warnings) |
 
-Additional verified runtime checks on latest code (`f018675`):
-- `cargo build -j 2 --bin vca`: passed
-- `.\target\debug\vca.exe status | Out-String`: exited `0` (`Speech: Ready (Moonshine base int8)`, `Reasoning: Ready (ollama: q35-2b-igpu:latest)`, `Discovered Models: 9 local`, `Apps: 8`)
-- `.\target\debug\vca.exe gui --smoke-ms 250 | Out-String`: exited `0` (`Starting VCA Desktop GUI v0.1.0`)
+Additional verified runtime checks on latest code:
+- `cargo build -j 2 --bin vca` & `cargo build --release`: passed (`vca.exe` = `11,736,576` B, `vca_setup.exe` = `827,392` B, `dist\VCA-0.1.0-win64.zip` = `79,371,986` B)
+- `.\target\release\vca.exe status | Out-String`: exited `0` (`Speech: Ready (Moonshine base int8)`, `Reasoning: Ready (ollama: q35-2b-igpu:latest)`, `Chrome Bridge: Connected (Chrome extension live)`, `Discovered Models: 9 local`, `Apps: 8`)
+- `.\target\release\vca.exe gui --smoke-ms 250 | Out-String`: exited `0` (`Starting VCA Desktop GUI v0.1.0`)
 
 ---
 
