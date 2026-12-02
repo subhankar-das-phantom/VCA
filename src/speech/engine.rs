@@ -1,7 +1,7 @@
 use crate::config::SpeechConfig;
 use crate::speech::SpeechError;
 use crate::speech::model_manager::{
-    resolve_ort_dll_path, validate_onnx_file, validate_tokenizer_json,
+    resolve_ort_dll_path, validate_onnx_file, validate_tokenizer_json, validate_vocab_txt,
 };
 use crate::speech::vad::TARGET_SAMPLE_RATE_HZ;
 use std::path::{Path, PathBuf};
@@ -9,6 +9,7 @@ use std::sync::OnceLock;
 use std::time::Instant;
 use transcribe_rs::onnx::Quantization;
 use transcribe_rs::onnx::moonshine::{MoonshineModel, MoonshineVariant};
+use transcribe_rs::onnx::parakeet::{ParakeetModel, ParakeetParams};
 use transcribe_rs::{SpeechModel, TranscribeOptions};
 
 static ORT_INIT_RESULT: OnceLock<Result<(), String>> = OnceLock::new();
@@ -192,6 +193,131 @@ impl TranscriptionEngine for MoonshineOnnxEngine {
     }
 }
 
+/// NVIDIA Parakeet TDT 0.6B v3 ONNX local CPU engine backed by `transcribe-rs`.
+pub struct ParakeetOnnxEngine {
+    model: ParakeetModel,
+    model_label: String,
+    warmed: bool,
+}
+
+impl ParakeetOnnxEngine {
+    /// Loads Parakeet TDT ONNX weights once from `model_dir`, returning explicit errors if missing.
+    pub fn load(model_dir: &Path, cfg: &SpeechConfig) -> Result<Self, SpeechError> {
+        let quant = parse_quantization(&cfg.quantization)?;
+        let encoder_expected = expected_onnx_name("encoder-model", &quant);
+        let decoder_expected = expected_onnx_name("decoder_joint-model", &quant);
+        let preprocessor_path = model_dir.join("nemo128.onnx");
+        let vocab_path = model_dir.join("vocab.txt");
+
+        let encoder_path =
+            resolve_onnx_candidate(model_dir, &encoder_expected, "encoder-model.onnx").ok_or_else(
+                || {
+                    SpeechError::ModelsMissing(format!(
+                        "missing Parakeet encoder ({encoder_expected}) in {}",
+                        model_dir.display()
+                    ))
+                },
+            )?;
+        let decoder_path =
+            resolve_onnx_candidate(model_dir, &decoder_expected, "decoder_joint-model.onnx")
+                .ok_or_else(|| {
+                    SpeechError::ModelsMissing(format!(
+                        "missing Parakeet decoder ({decoder_expected}) in {}",
+                        model_dir.display()
+                    ))
+                })?;
+        if !preprocessor_path.is_file() {
+            return Err(SpeechError::ModelsMissing(format!(
+                "missing nemo128.onnx in {}",
+                model_dir.display()
+            )));
+        }
+        if !vocab_path.is_file() {
+            return Err(SpeechError::ModelsMissing(format!(
+                "missing vocab.txt in {}",
+                model_dir.display()
+            )));
+        }
+
+        validate_onnx_file(&encoder_path, "Parakeet encoder")?;
+        validate_onnx_file(&decoder_path, "Parakeet decoder")?;
+        validate_onnx_file(&preprocessor_path, "Parakeet preprocessor")?;
+        validate_vocab_txt(&vocab_path)?;
+
+        let ort_dll = resolve_ort_dll_path(&cfg.models_dir).ok_or_else(|| {
+            SpeechError::ModelsMissing(format!(
+                "onnxruntime.dll not found in '{}' or executable dir (run `vca models download`)",
+                cfg.models_dir.display()
+            ))
+        })?;
+        init_ort_runtime(&ort_dll, cfg.ort_intra_threads)?;
+
+        let model = ParakeetModel::load(model_dir, &quant)
+            .map_err(|e| SpeechError::ModelInit(format!("Parakeet load failed: {e}")))?;
+
+        Ok(Self {
+            model,
+            model_label: format!("parakeet-v3-{}", cfg.quantization),
+            warmed: false,
+        })
+    }
+}
+
+impl TranscriptionEngine for ParakeetOnnxEngine {
+    fn model_name(&self) -> &str {
+        &self.model_label
+    }
+
+    fn warm_up(&mut self) -> Result<f64, SpeechError> {
+        let t0 = Instant::now();
+        let dummy = vec![0.0f32; (TARGET_SAMPLE_RATE_HZ as usize) / 3];
+        let _ = self
+            .model
+            .transcribe_with(&dummy, &ParakeetParams::default())
+            .map_err(|e| SpeechError::InferenceFailure(format!("Parakeet warmup failed: {e}")))?;
+        self.warmed = true;
+        Ok(t0.elapsed().as_secs_f64() * 1000.0)
+    }
+
+    fn transcribe(&mut self, samples_16k: &[f32]) -> Result<TranscriptionOutcome, SpeechError> {
+        let duration_secs = samples_16k.len() as f64 / f64::from(TARGET_SAMPLE_RATE_HZ);
+        if duration_secs < 0.1 {
+            return Err(SpeechError::InferenceFailure(format!(
+                "audio clip too short ({duration_secs:.3}s < 0.1s)"
+            )));
+        }
+        if duration_secs > 120.0 {
+            return Err(SpeechError::InferenceFailure(format!(
+                "audio clip exceeds 120.0s Parakeet bound ({duration_secs:.2}s)"
+            )));
+        }
+
+        let was_cold = !self.warmed;
+        let t0 = Instant::now();
+        let res = self
+            .model
+            .transcribe_with(samples_16k, &ParakeetParams::default())
+            .map_err(|e| SpeechError::InferenceFailure(e.to_string()))?;
+        let inference_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        self.warmed = true;
+
+        let audio_duration_ms = duration_secs * 1000.0;
+        let rtf = if audio_duration_ms > 0.0 {
+            inference_ms / audio_duration_ms
+        } else {
+            0.0
+        };
+
+        Ok(TranscriptionOutcome {
+            text: res.text.trim().to_string(),
+            inference_ms,
+            audio_duration_ms,
+            rtf,
+            was_cold,
+        })
+    }
+}
+
 fn parse_variant(raw: &str) -> Result<MoonshineVariant, SpeechError> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "tiny" => Ok(MoonshineVariant::Tiny),
@@ -290,6 +416,41 @@ mod tests {
         assert!(
             matches!(err_corrupt, Err(SpeechError::ModelInit(ref msg)) if msg.contains("corrupt")),
             "expected ModelInit for corrupt decoder .onnx"
+        );
+    }
+
+    #[test]
+    fn parakeet_load_rejects_missing_and_corrupt_assets() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = SpeechConfig {
+            models_dir: tmp.path().to_path_buf(),
+            moonshine_variant: "parakeet-v3".to_string(),
+            quantization: "int8".to_string(),
+            ..Default::default()
+        };
+        let model_dir = tmp.path().join("parakeet-tdt-0.6b-v3-int8");
+        std::fs::create_dir_all(&model_dir).unwrap();
+
+        let err_missing = ParakeetOnnxEngine::load(&model_dir, &cfg);
+        assert!(matches!(err_missing, Err(SpeechError::ModelsMissing(_))));
+
+        std::fs::write(
+            model_dir.join("encoder-model.int8.onnx"),
+            [0x08, 0x07, 0x12, 0x02, 0x08, 0x01],
+        )
+        .unwrap();
+        std::fs::write(
+            model_dir.join("decoder_joint-model.int8.onnx"),
+            [0x08, 0x09, 0x12, 0x02, 0x08, 0x01],
+        )
+        .unwrap();
+        std::fs::write(model_dir.join("nemo128.onnx"), b"corrupt-preprocessor").unwrap();
+        std::fs::write(model_dir.join("vocab.txt"), b"hello 0\n<blk> 1\n").unwrap();
+
+        let err_pre = ParakeetOnnxEngine::load(&model_dir, &cfg).err().unwrap();
+        assert!(
+            matches!(err_pre, SpeechError::ModelInit(ref msg) if msg.contains("corrupt")),
+            "expected ModelInit for corrupt nemo128.onnx, got {err_pre:?}"
         );
     }
 }

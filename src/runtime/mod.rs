@@ -380,10 +380,7 @@ pub async fn collect_first_run_diagnostics(
     let stt_status = if !config.speech.enabled {
         "Disabled in config".to_string()
     } else if model_status.all_ready() {
-        format!(
-            "Ready (Moonshine {} {})",
-            config.speech.moonshine_variant, config.speech.quantization
-        )
+        format!("Ready ({})", config.speech.model_display_name())
     } else {
         "Speech models missing (run `vca models download` or use text/CLI mode)".to_string()
     };
@@ -520,25 +517,31 @@ async fn discover_available_models(
 ) -> (bool, Vec<DiscoveredModelInfo>) {
     let mut models = Vec::new();
 
-    // 1. Local Speech ONNX variants (`moonshine-base`, `moonshine-tiny`)
-    for variant in ["base", "tiny"] {
+    // 1. Local Speech ONNX variants (`parakeet-v3`, `moonshine-base`, `moonshine-tiny`)
+    for variant in ["parakeet-v3", "base", "tiny"] {
         let mut probe_cfg = config.speech.clone();
         probe_cfg.moonshine_variant = variant.to_string();
         let status = inspect_models(&probe_cfg);
-        if status.encoder_present && status.decoder_present && status.tokenizer_present {
+        let weights_present = status.encoder_present
+            && status.decoder_present
+            && status.tokenizer_present
+            && (status.paths.preprocessor_path.is_none() || status.preprocessor_present);
+        if weights_present {
             let total_bytes = status.vad_bytes
                 + status.encoder_bytes
                 + status.decoder_bytes
-                + status.tokenizer_bytes;
+                + status.tokenizer_bytes
+                + status.preprocessor_bytes;
             let is_configured = config.speech.enabled
-                && config
-                    .speech
-                    .moonshine_variant
-                    .eq_ignore_ascii_case(variant);
+                && ((probe_cfg.is_parakeet() && config.speech.is_parakeet())
+                    || config
+                        .speech
+                        .moonshine_variant
+                        .eq_ignore_ascii_case(variant));
             let is_loaded = is_configured && speech_loaded_hint;
             models.push(DiscoveredModelInfo {
                 id: variant.to_string(),
-                display_name: format!("Moonshine {variant} ({})", config.speech.quantization),
+                display_name: probe_cfg.model_display_name(),
                 kind: ManagedModelKind::Speech,
                 size_label: fmt_bytes_human(total_bytes),
                 is_configured,
@@ -1025,11 +1028,12 @@ where
                                 ManagedModelKind::Speech => {
                                     coord.session.config.speech.enabled = true;
                                     coord.session.config.speech.moonshine_variant = id.clone();
+                                    let speech_label = coord.session.config.speech.model_display_name();
                                     {
                                         let mut s = snap_ref.lock().unwrap_or_else(|p| p.into_inner());
                                         s.last_error = None;
-                                        s.loading_model_label = Some(format!("Loading Moonshine {id}..."));
-                                        s.diagnostics.stt_status = format!("Loading Moonshine {id}...");
+                                        s.loading_model_label = Some(format!("Loading {speech_label}..."));
+                                        s.diagnostics.stt_status = format!("Loading {speech_label}...");
                                         for m in &mut s.diagnostics.models {
                                             if m.kind == ManagedModelKind::Speech {
                                                 let match_row = m.id.eq_ignore_ascii_case(&id);
@@ -1044,7 +1048,7 @@ where
                                             }
                                         }
                                         let phase = s.phase;
-                                        s.push_activity(phase, format!("Loading speech model: Moonshine {id}..."));
+                                        s.push_activity(phase, format!("Loading speech model: {speech_label}..."));
                                     }
                                     emit_event(&events_tx, &wake_ref, RuntimeEvent::DiagnosticsUpdated);
 
@@ -1072,7 +1076,7 @@ where
                                             s.diagnostics = diag;
                                             s.active_config = coord.session.config.clone();
                                             s.last_error = None;
-                                            s.push_activity(RuntimePhase::Idle, format!("Activated speech model: Moonshine {id}"));
+                                            s.push_activity(RuntimePhase::Idle, format!("Activated speech model: {speech_label}"));
                                             emit_event(&events_tx, &wake_ref, RuntimeEvent::DiagnosticsUpdated);
                                         }
                                         Err(e) => {

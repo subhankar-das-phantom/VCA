@@ -2,7 +2,9 @@ use crate::audio::resampler::{AudioFormatSpec, MonoResampler, normalize_speech_f
 use crate::config::{AudioConfig, SpeechConfig};
 use crate::execution::cancellation::TaskToken;
 use crate::speech::SpeechError;
-use crate::speech::engine::{MoonshineOnnxEngine, TranscriptionEngine, TranscriptionOutcome};
+use crate::speech::engine::{
+    MoonshineOnnxEngine, ParakeetOnnxEngine, TranscriptionEngine, TranscriptionOutcome,
+};
 use crate::speech::model_manager::verify_model_files;
 use crate::speech::vad::{
     SileroVadBackend, SpeechVad, TARGET_SAMPLE_RATE_HZ, VadTrimConfig, VadTrimResult, trim_with_vad,
@@ -425,11 +427,15 @@ fn load_and_warm_models(speech_cfg: &SpeechConfig) -> Result<ModelLoadResult, Sp
         speech_cfg.vad_threshold,
         speech_cfg.ort_intra_threads,
     )?;
-    let mut engine = MoonshineOnnxEngine::load(&paths.moonshine_dir, speech_cfg)?;
+    let mut engine: Box<dyn TranscriptionEngine> = if speech_cfg.is_parakeet() {
+        Box::new(ParakeetOnnxEngine::load(&paths.moonshine_dir, speech_cfg)?)
+    } else {
+        Box::new(MoonshineOnnxEngine::load(&paths.moonshine_dir, speech_cfg)?)
+    };
     let model_load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
     let warmup_ms = engine.warm_up()?;
     Ok(ModelLoadResult {
-        backends: (Box::new(vad), Box::new(engine)),
+        backends: (Box::new(vad), engine),
         model_load_ms,
         warmup_ms,
     })

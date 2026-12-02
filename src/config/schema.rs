@@ -113,6 +113,37 @@ pub struct SpeechConfig {
     pub language: String,
 }
 
+impl SpeechConfig {
+    /// Returns true when the configured local speech engine targets NVIDIA Parakeet TDT ONNX.
+    pub fn is_parakeet(&self) -> bool {
+        matches!(
+            self.moonshine_variant.trim().to_ascii_lowercase().as_str(),
+            "parakeet" | "parakeet-v3" | "parakeet-tdt-0.6b-v3"
+        )
+    }
+
+    /// Directory name under `models_dir` for the selected speech model weights.
+    pub fn speech_model_dir_name(&self) -> String {
+        if self.is_parakeet() {
+            "parakeet-tdt-0.6b-v3-int8".to_string()
+        } else {
+            format!("moonshine-{}", self.moonshine_variant)
+        }
+    }
+
+    /// Human-readable speech model label shown in diagnostics and the desktop UI.
+    pub fn model_display_name(&self) -> String {
+        if self.is_parakeet() {
+            format!("Parakeet TDT 0.6B v3 ({})", self.quantization)
+        } else {
+            format!(
+                "Moonshine {} ({})",
+                self.moonshine_variant, self.quantization
+            )
+        }
+    }
+}
+
 impl Default for SpeechConfig {
     fn default() -> Self {
         Self {

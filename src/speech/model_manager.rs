@@ -17,8 +17,14 @@ pub const MOONSHINE_BASE_ENCODER_INT8_URL: &str = "https://huggingface.co/onnx-c
 pub const MOONSHINE_BASE_DECODER_INT8_URL: &str = "https://huggingface.co/onnx-community/moonshine-base-ONNX/resolve/main/onnx/decoder_model_merged_int8.onnx";
 pub const MOONSHINE_BASE_TOKENIZER_URL: &str =
     "https://huggingface.co/onnx-community/moonshine-base-ONNX/resolve/main/tokenizer.json";
+pub const PARAKEET_V3_ENCODER_INT8_URL: &str = "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/main/encoder-model.int8.onnx";
+pub const PARAKEET_V3_DECODER_INT8_URL: &str = "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/main/decoder_joint-model.int8.onnx";
+pub const PARAKEET_V3_PREPROCESSOR_URL: &str =
+    "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/main/nemo128.onnx";
+pub const PARAKEET_V3_VOCAB_URL: &str =
+    "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/main/vocab.txt";
 
-/// Resolved local paths for ONNX Runtime DLL, Silero VAD v4, and Moonshine ONNX assets.
+/// Resolved local paths for ONNX Runtime DLL, Silero VAD v4, and local STT ONNX assets.
 #[derive(Debug, Clone)]
 pub struct ModelPaths {
     pub ort_dll_path: PathBuf,
@@ -27,6 +33,7 @@ pub struct ModelPaths {
     pub encoder_path: PathBuf,
     pub decoder_path: PathBuf,
     pub tokenizer_path: PathBuf,
+    pub preprocessor_path: Option<PathBuf>,
 }
 
 /// Presence and disk-size report for optional local speech runtime & models.
@@ -43,6 +50,8 @@ pub struct ModelStatus {
     pub decoder_bytes: u64,
     pub tokenizer_present: bool,
     pub tokenizer_bytes: u64,
+    pub preprocessor_present: bool,
+    pub preprocessor_bytes: u64,
 }
 
 impl ModelStatus {
@@ -52,6 +61,7 @@ impl ModelStatus {
             && self.encoder_present
             && self.decoder_present
             && self.tokenizer_present
+            && (self.paths.preprocessor_path.is_none() || self.preprocessor_present)
     }
 }
 
@@ -81,7 +91,7 @@ pub fn resolve_ort_dll_path(models_dir: &Path) -> Option<PathBuf> {
 /// Inspects local runtime and model paths without performing any network requests.
 pub fn inspect_models(cfg: &SpeechConfig) -> ModelStatus {
     let base = &cfg.models_dir;
-    let moonshine_dir = base.join(format!("moonshine-{}", cfg.moonshine_variant));
+    let model_dir = base.join(cfg.speech_model_dir_name());
     let quant_suffix = match cfg.quantization.to_ascii_lowercase().as_str() {
         "fp32" => "".to_string(),
         q => format!(".{q}"),
@@ -89,24 +99,41 @@ pub fn inspect_models(cfg: &SpeechConfig) -> ModelStatus {
 
     let ort_dll_path = resolve_ort_dll_path(base).unwrap_or_else(|| base.join("onnxruntime.dll"));
     let vad_path = base.join("silero_vad_v4.onnx");
-    let encoder_path = moonshine_dir.join(format!("encoder_model{quant_suffix}.onnx"));
-    let decoder_path = moonshine_dir.join(format!("decoder_model_merged{quant_suffix}.onnx"));
-    let tokenizer_path = moonshine_dir.join("tokenizer.json");
+    let (encoder_path, decoder_path, tokenizer_path, preprocessor_path) = if cfg.is_parakeet() {
+        (
+            model_dir.join(format!("encoder-model{quant_suffix}.onnx")),
+            model_dir.join(format!("decoder_joint-model{quant_suffix}.onnx")),
+            model_dir.join("vocab.txt"),
+            Some(model_dir.join("nemo128.onnx")),
+        )
+    } else {
+        (
+            model_dir.join(format!("encoder_model{quant_suffix}.onnx")),
+            model_dir.join(format!("decoder_model_merged{quant_suffix}.onnx")),
+            model_dir.join("tokenizer.json"),
+            None,
+        )
+    };
 
     let (ort_dll_present, ort_dll_bytes) = file_status(&ort_dll_path);
     let (vad_present, vad_bytes) = file_status(&vad_path);
     let (encoder_present, encoder_bytes) = file_status(&encoder_path);
     let (decoder_present, decoder_bytes) = file_status(&decoder_path);
     let (tokenizer_present, tokenizer_bytes) = file_status(&tokenizer_path);
+    let (preprocessor_present, preprocessor_bytes) = preprocessor_path
+        .as_deref()
+        .map(file_status)
+        .unwrap_or((true, 0));
 
     ModelStatus {
         paths: ModelPaths {
             ort_dll_path,
             vad_path,
-            moonshine_dir,
+            moonshine_dir: model_dir,
             encoder_path,
             decoder_path,
             tokenizer_path,
+            preprocessor_path,
         },
         ort_dll_present,
         ort_dll_bytes,
@@ -118,6 +145,8 @@ pub fn inspect_models(cfg: &SpeechConfig) -> ModelStatus {
         decoder_bytes,
         tokenizer_present,
         tokenizer_bytes,
+        preprocessor_present,
+        preprocessor_bytes,
     }
 }
 
@@ -137,12 +166,24 @@ pub struct ModelVerification {
 pub fn verify_model_files(cfg: &SpeechConfig) -> Result<ModelVerification, SpeechError> {
     let status = inspect_models(cfg);
     let paths = &status.paths;
+    let model_kind = if cfg.is_parakeet() {
+        "Parakeet"
+    } else {
+        "Moonshine"
+    };
 
     ensure_non_empty_file(&paths.ort_dll_path, "ONNX Runtime DLL")?;
     validate_onnx_file(&paths.vad_path, "Silero VAD v4")?;
-    validate_onnx_file(&paths.encoder_path, "Moonshine encoder")?;
-    validate_onnx_file(&paths.decoder_path, "Moonshine decoder")?;
-    validate_tokenizer_json(&paths.tokenizer_path)?;
+    validate_onnx_file(&paths.encoder_path, &format!("{model_kind} encoder"))?;
+    validate_onnx_file(&paths.decoder_path, &format!("{model_kind} decoder"))?;
+    if let Some(ref pre) = paths.preprocessor_path {
+        validate_onnx_file(pre, "Parakeet preprocessor")?;
+    }
+    if cfg.is_parakeet() {
+        validate_vocab_txt(&paths.tokenizer_path)?;
+    } else {
+        validate_tokenizer_json(&paths.tokenizer_path)?;
+    }
 
     let vad_sha256 = sha256_file(&paths.vad_path)?;
     if vad_sha256 != SILERO_VAD_V4_SHA256 {
@@ -224,57 +265,85 @@ pub async fn download_default_models(cfg: &SpeechConfig) -> Result<ModelStatus, 
         );
     }
 
-    let (encoder_url, decoder_url, tokenizer_url, variant_label) = match cfg
-        .moonshine_variant
-        .trim()
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "tiny" => (
-            MOONSHINE_TINY_ENCODER_INT8_URL,
-            MOONSHINE_TINY_DECODER_INT8_URL,
-            MOONSHINE_TINY_TOKENIZER_URL,
-            "Tiny",
-        ),
-        "base" => (
-            MOONSHINE_BASE_ENCODER_INT8_URL,
-            MOONSHINE_BASE_DECODER_INT8_URL,
-            MOONSHINE_BASE_TOKENIZER_URL,
-            "Base",
-        ),
-        other => {
-            return Err(SpeechError::ModelInit(format!(
-                "unsupported moonshine_variant '{other}' for download (expected 'tiny' or 'base')"
-            )));
-        }
-    };
+    let mut downloads: Vec<(&str, &PathBuf, String, Option<&str>)> = Vec::new();
+    downloads.push((
+        SILERO_VAD_V4_URL,
+        &status.paths.vad_path,
+        "Silero VAD v4 (MIT)".to_string(),
+        Some(SILERO_VAD_V4_SHA256),
+    ));
 
-    let downloads = [
-        (
-            SILERO_VAD_V4_URL,
-            &status.paths.vad_path,
-            "Silero VAD v4 (MIT)".to_string(),
-            Some(SILERO_VAD_V4_SHA256),
-        ),
-        (
+    if cfg.is_parakeet() {
+        downloads.push((
+            PARAKEET_V3_ENCODER_INT8_URL,
+            &status.paths.encoder_path,
+            "Parakeet TDT 0.6B v3 INT8 Encoder (CC-BY-4.0)".to_string(),
+            None,
+        ));
+        downloads.push((
+            PARAKEET_V3_DECODER_INT8_URL,
+            &status.paths.decoder_path,
+            "Parakeet TDT 0.6B v3 INT8 Decoder (CC-BY-4.0)".to_string(),
+            None,
+        ));
+        downloads.push((
+            PARAKEET_V3_VOCAB_URL,
+            &status.paths.tokenizer_path,
+            "Parakeet TDT 0.6B v3 Vocab (CC-BY-4.0)".to_string(),
+            None,
+        ));
+        if let Some(ref pre) = status.paths.preprocessor_path {
+            downloads.push((
+                PARAKEET_V3_PREPROCESSOR_URL,
+                pre,
+                "Parakeet NeMo128 Preprocessor (CC-BY-4.0)".to_string(),
+                None,
+            ));
+        }
+    } else {
+        let (encoder_url, decoder_url, tokenizer_url, variant_label) = match cfg
+            .moonshine_variant
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "tiny" => (
+                MOONSHINE_TINY_ENCODER_INT8_URL,
+                MOONSHINE_TINY_DECODER_INT8_URL,
+                MOONSHINE_TINY_TOKENIZER_URL,
+                "Tiny",
+            ),
+            "base" => (
+                MOONSHINE_BASE_ENCODER_INT8_URL,
+                MOONSHINE_BASE_DECODER_INT8_URL,
+                MOONSHINE_BASE_TOKENIZER_URL,
+                "Base",
+            ),
+            other => {
+                return Err(SpeechError::ModelInit(format!(
+                    "unsupported speech variant '{other}' for download (expected 'parakeet-v3', 'base', or 'tiny')"
+                )));
+            }
+        };
+        downloads.push((
             encoder_url,
             &status.paths.encoder_path,
             format!("Moonshine {variant_label} INT8 Encoder (MIT)"),
             None,
-        ),
-        (
+        ));
+        downloads.push((
             decoder_url,
             &status.paths.decoder_path,
             format!("Moonshine {variant_label} INT8 Decoder (MIT)"),
             None,
-        ),
-        (
+        ));
+        downloads.push((
             tokenizer_url,
             &status.paths.tokenizer_path,
             format!("Moonshine {variant_label} Tokenizer (MIT)"),
             None,
-        ),
-    ];
+        ));
+    }
 
     for (url, dest, label, expected_sha256) in downloads {
         if file_status(dest).0 {
@@ -513,6 +582,24 @@ pub(crate) fn validate_tokenizer_json(path: &Path) -> Result<(), SpeechError> {
     if !val.is_object() {
         return Err(SpeechError::ModelInit(format!(
             "corrupt tokenizer.json at {}: expected top-level JSON object",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Validates that Parakeet `vocab.txt` exists, is valid UTF-8, and contains `<blk>`.
+pub(crate) fn validate_vocab_txt(path: &Path) -> Result<(), SpeechError> {
+    ensure_non_empty_file(path, "Parakeet vocab.txt")?;
+    let content = std::fs::read_to_string(path).map_err(|e| {
+        SpeechError::ModelInit(format!(
+            "corrupt Parakeet vocab.txt at {}: {e}",
+            path.display()
+        ))
+    })?;
+    if !content.contains("<blk>") {
+        return Err(SpeechError::ModelInit(format!(
+            "corrupt Parakeet vocab.txt at {}: missing <blk> blank token",
             path.display()
         )));
     }
@@ -802,5 +889,56 @@ mod tests {
             err_tok,
             SpeechError::ModelInit(ref msg) if msg.contains("corrupt tokenizer.json")
         ));
+    }
+
+    #[test]
+    fn parakeet_v3_inspect_and_verify_check_preprocessor_and_vocab() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = SpeechConfig {
+            models_dir: tmp.path().to_path_buf(),
+            moonshine_variant: "parakeet-v3".to_string(),
+            quantization: "int8".to_string(),
+            ..Default::default()
+        };
+        assert!(cfg.is_parakeet());
+        let status = inspect_models(&cfg);
+        assert_eq!(
+            status.paths.moonshine_dir,
+            tmp.path().join("parakeet-tdt-0.6b-v3-int8")
+        );
+        assert!(status.paths.preprocessor_path.is_some());
+        assert!(!status.all_ready());
+
+        std::fs::create_dir_all(&status.paths.moonshine_dir).unwrap();
+        std::fs::write(&status.paths.ort_dll_path, b"MZ-dummy-ort").unwrap();
+        std::fs::write(&status.paths.vad_path, [0x08, 0x08, 0x12, 0x02, 0x08, 0x01]).unwrap();
+        std::fs::write(
+            &status.paths.encoder_path,
+            [0x08, 0x07, 0x12, 0x02, 0x08, 0x01],
+        )
+        .unwrap();
+        std::fs::write(
+            &status.paths.decoder_path,
+            [0x08, 0x09, 0x12, 0x02, 0x08, 0x01],
+        )
+        .unwrap();
+        std::fs::write(status.paths.tokenizer_path.as_path(), b"a 0\nb 1\n").unwrap();
+
+        // Missing nemo128.onnx preprocessor fails cleanly.
+        let err_pre = verify_model_files(&cfg).unwrap_err();
+        assert!(matches!(err_pre, SpeechError::ModelsMissing(_)));
+
+        // Present valid-header nemo128.onnx, invalid vocab without <blk> -> ModelInit.
+        std::fs::write(
+            status.paths.preprocessor_path.as_ref().unwrap(),
+            [0x08, 0x07, 0x12, 0x02, 0x08, 0x01],
+        )
+        .unwrap();
+        assert!(inspect_models(&cfg).all_ready());
+        let err_vocab = verify_model_files(&cfg).unwrap_err();
+        assert!(
+            matches!(err_vocab, SpeechError::ModelInit(ref msg) if msg.contains("missing <blk>")),
+            "expected missing <blk> error, got {err_vocab:?}"
+        );
     }
 }
