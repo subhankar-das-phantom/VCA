@@ -171,7 +171,7 @@ impl ReasoningContext {
              option, desired, timeout_ms, max_chars, reason, selector, target_app_id.\n\
              Rules:\n\
              1. known_apps/known_folders are 'id (Name)'. Put ONLY canonical 'id' in target/browser_id/expected_app_id. open_application/close_application/focus_application ALWAYS need target=<app_id> (never null; use Context.active_app for 'current window').\n\
-             2. Use open_folder ONLY for known_folders; open_application ONLY for known_apps. If unlisted, return needs_clarification or unsupported. Never pass an app name to navigate_browser (needs arguments.url \"https://...\"). Never invent apps/folders/paths/shell/JS.\n\
+             2. Use open_folder ONLY for known_folders; open_application ONLY for known_apps. ChatGPT (https://chatgpt.com/) and Gemini (https://gemini.google.com/app) are websites: use navigate_browser, NEVER open_application. Never pass an app name to navigate_browser. Never invent apps/folders/paths/shell/JS.\n\
              3. Never emit actions:[] for resolved; use continue_workflow or cancel_task.\n\
              4. Populate args: search_web={\"query\"}, type_text={\"text\"}, navigate_browser={\"url\"}. Resolve 'that'/'same question' from Context.active_query.\n\
              5. If 2+ plausible targets exist in Context.recent_apps (e.g. vscode & antigravity), return needs_clarification.\n\

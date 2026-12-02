@@ -817,7 +817,7 @@ fn parse_single_clause(
             }]);
         }
 
-        if let Some(raw_rest) = strip_any_prefix(
+        let raw_prompt_rest = strip_any_prefix(
             clean_raw.trim(),
             &[
                 "ask it ",
@@ -826,7 +826,15 @@ fn parse_single_clause(
                 "ask that ",
                 "tell that ",
             ],
-        ) {
+        )
+        .or_else(|| {
+            if active_app.is_some_and(is_browser_id) {
+                strip_any_prefix(clean_raw.trim(), &["ask ", "prompt "])
+            } else {
+                None
+            }
+        });
+        if let Some(raw_rest) = raw_prompt_rest {
             let trimmed_rest = trim_trailing_sentence_punct(raw_rest)
                 .trim()
                 .trim_start_matches([':', '-'])
@@ -1420,12 +1428,19 @@ fn strip_polite_prefixes(input: &str) -> &str {
         "would you",
         "will you",
         "can you",
+        "okay so",
+        "ok so",
+        "alright so",
         "please",
+        "alright",
         "hello",
         "okay",
         "just",
+        "well",
+        "now",
         "hey",
         "hi",
+        "so",
         "ok",
     ];
 
@@ -3362,6 +3377,43 @@ mod tests {
         assert_eq!(
             DeterministicParser::parse(
                 "Can you open the chrome then charge a bit and ask it what day is today",
+                false,
+                &ctx,
+                &reg,
+                "chrome",
+            ),
+            ParsedIntent::Actions {
+                actions: vec![
+                    ActionKind::OpenApplication {
+                        app_id: "chrome".to_string(),
+                        args: vec![],
+                    },
+                    ActionKind::NavigateBrowser {
+                        url: "https://chatgpt.com/".to_string(),
+                        browser_id: "chrome".to_string(),
+                    },
+                    ActionKind::WaitForWindow {
+                        app_id: "chrome".to_string(),
+                        timeout_ms: 0,
+                    },
+                    ActionKind::FocusApplication {
+                        app_id: "chrome".to_string(),
+                    },
+                    ActionKind::TypeText {
+                        text: "what day is today".to_string(),
+                        expected_app_id: Some("chrome".to_string()),
+                    },
+                    ActionKind::SubmitPrompt {
+                        expected_app_id: Some("chrome".to_string()),
+                    },
+                ],
+                supersedes_active: false,
+            }
+        );
+
+        assert_eq!(
+            DeterministicParser::parse(
+                "Okay so open the chrome then open chat gpt and ask what day is today",
                 false,
                 &ctx,
                 &reg,

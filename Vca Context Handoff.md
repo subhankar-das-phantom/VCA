@@ -1,5 +1,5 @@
 # VCA Project — Full Context Handoff (Complete Master History & Current State)
-*Updated: 2026-12-02T13:05:00+05:30 | Preserves the full Phases 0–5 foundation AND documents Phases 6, 6B, 7, 8, Desktop Polish, bugfixes, and installed live-verified release status.*
+*Updated: 2026-12-02T13:17:00+05:30 | Preserves the full Phases 0–5 foundation AND documents Phases 6, 6B, 7, 8, Desktop Polish, bugfixes, and installed live-verified release status.*
 
 ---
 
@@ -123,7 +123,7 @@ Recent timeline (newest -> baseline):
 
 | Check / Test Target | Result | Notes |
 |---|---|---|
-| `src/lib.rs` unit tests | **253 passed** | Includes >1 MiB Chrome AX/DOM NM framing, `"charge a bit"` -> `"chatgpt"` + compound `"ask it <prompt>"`, and Ollama cold first-request budget tests |
+| `src/lib.rs` unit tests | **254 passed** | Includes >1 MiB Chrome AX/DOM NM framing, `"charge a bit"` / `"okay so"` / `"ask <prompt>"` chains, AI web `open_application` -> `navigate_browser` fallback, and Ollama cold first-request budget tests |
 | `src/bin/vca_setup.rs` unit tests | **2 passed** | Installer CLI / path resolution + locked-target `.old.<pid>` rename upgrade & backup cleanup |
 | `browser_adversarial_tests` | **17 passed** | |
 | `cancellation_tests` | **1 passed** | |
@@ -145,10 +145,10 @@ Recent timeline (newest -> baseline):
 | `unified_integration_tests` | **9 passed** | |
 | `unified_safety_tests` | **7 passed** | |
 | `windows_integration` | **1 passed, 10 ignored** | 10 live hardware/desktop tests are `#[ignore]` opt-in |
-| **TOTAL (`cargo test -j 2`)** | **401 passed, 0 failed, 10 ignored** | Run cleanly with `cargo fmt --all -- --check` & `cargo clippy --all-targets -j 2 -- -D warnings` (0 warnings) |
+| **TOTAL (`cargo test -j 2`)** | **402 passed, 0 failed, 10 ignored** | Run cleanly with `cargo fmt --all -- --check` & `cargo clippy --all-targets -j 2 -- -D warnings` (0 warnings) |
 
 Additional verified runtime checks on latest code:
-- `cargo build --release`: passed (`vca.exe` = `11,750,912` B, `vca_setup.exe` = `848,896` B, `dist\VCA-0.1.0-win64.zip` = `79,382,833` B)
+- `cargo build --release`: passed (`vca.exe` = `11,756,032` B, `vca_setup.exe` = `848,896` B, `dist\VCA-0.1.0-win64.zip` = `79,384,394` B)
 - `.\target\release\vca_setup.exe install --quiet | Out-String`: exited `0` (upgraded `%LOCALAPPDATA%\Programs\VCA\vca.exe` & `uninstall.exe` over running processes)
 - `& "$env:LOCALAPPDATA\Programs\VCA\vca.exe" status | Out-String`: exited `0` (`Speech: Ready (Moonshine base int8)`, `Chrome Bridge: Connected (Chrome extension live)`, `Discovered Models: 9 local`, `Apps: 8`)
 - `.\target\release\vca.exe chrome-bridge-test --live | Out-String`: exited `0` (`Extension GetStatus OK`, live Chrome tab attached, discovered DOM elements, detached cleanly)

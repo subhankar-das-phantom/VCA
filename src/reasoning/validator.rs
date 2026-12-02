@@ -337,13 +337,23 @@ fn convert_action(
 ) -> Result<ActionKind, ReasoningError> {
     let args = &action.arguments;
     match action.kind {
-        ProposedActionKind::OpenApplication => {
-            let app_id = resolve_target_app(action, registry)?;
-            Ok(ActionKind::OpenApplication {
+        ProposedActionKind::OpenApplication => match resolve_target_app(action, registry) {
+            Ok(app_id) => Ok(ActionKind::OpenApplication {
                 app_id,
                 args: Vec::new(),
-            })
-        }
+            }),
+            Err(err) => {
+                if let Some(raw_target) = non_empty(action.target.as_deref())
+                    .or_else(|| non_empty(args.target_app_id.as_deref()))
+                    && let Some(url) = canonical_ai_site_url(&raw_target)
+                {
+                    let browser_id =
+                        resolve_browser_id(args.browser_id.as_deref(), registry, default_browser)?;
+                    return Ok(ActionKind::NavigateBrowser { url, browser_id });
+                }
+                Err(err)
+            }
+        },
         ProposedActionKind::CloseApplication => {
             let app_id = resolve_target_app(action, registry)?;
             Ok(ActionKind::CloseApplication { app_id })
@@ -657,6 +667,27 @@ fn resolve_target_app(
             ))
         })?;
     resolve_registered_app(&raw, registry)
+}
+
+fn canonical_ai_site_url(raw: &str) -> Option<String> {
+    let norm: String = raw
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { ' ' })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    match norm.as_str() {
+        "chatgpt" | "chat gpt" | "openai chatgpt" => {
+            Some(crate::conversation::context::AiDestination::ChatGpt.url_for_query(None))
+        }
+        "gemini" | "google gemini" => {
+            Some(crate::conversation::context::AiDestination::Gemini.url_for_query(None))
+        }
+        _ => None,
+    }
 }
 
 fn resolve_registered_app(
@@ -1843,5 +1874,61 @@ mod tests {
                 continue_workflow: false,
             }
         );
+    }
+
+    #[test]
+    fn maps_unregistered_ai_web_open_application_to_navigate_browser() {
+        let reg = test_registry();
+        let proposal = ActionProposal {
+            status: ProposalStatus::Resolved,
+            actions: vec![
+                ProposedAction {
+                    kind: ProposedActionKind::OpenApplication,
+                    target: Some("chatgpt".to_string()),
+                    arguments: ProposedArguments::default(),
+                },
+                ProposedAction {
+                    kind: ProposedActionKind::TypeText,
+                    target: None,
+                    arguments: ProposedArguments {
+                        text: Some("what day is today".to_string()),
+                        expected_app_id: Some("chrome".to_string()),
+                        ..Default::default()
+                    },
+                },
+            ],
+            clarification: None,
+        };
+
+        assert_eq!(
+            validate_proposal_with_registry(&proposal, &reg, "chrome").unwrap(),
+            ValidatedProposal::Resolved {
+                actions: vec![
+                    ActionKind::NavigateBrowser {
+                        url: "https://chatgpt.com/".to_string(),
+                        browser_id: "chrome".to_string(),
+                    },
+                    ActionKind::TypeText {
+                        text: "what day is today".to_string(),
+                        expected_app_id: Some("chrome".to_string()),
+                    },
+                ],
+                continue_workflow: false,
+            }
+        );
+
+        let unknown = ActionProposal {
+            status: ProposalStatus::Resolved,
+            actions: vec![ProposedAction {
+                kind: ProposedActionKind::OpenApplication,
+                target: Some("invented_app_xyz".to_string()),
+                arguments: ProposedArguments::default(),
+            }],
+            clarification: None,
+        };
+        assert!(matches!(
+            validate_proposal_with_registry(&unknown, &reg, "chrome"),
+            Err(ReasoningError::InvalidEntity(_))
+        ));
     }
 }
