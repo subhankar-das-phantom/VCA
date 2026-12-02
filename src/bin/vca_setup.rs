@@ -90,14 +90,143 @@ fn default_start_menu_dir() -> Option<PathBuf> {
     })
 }
 
+fn cleanup_stale_old_files_in_dir(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str.contains(".old") && entry.path().is_file() {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+fn cleanup_stale_old_files(install_dir: &Path) {
+    cleanup_stale_old_files_in_dir(install_dir);
+    cleanup_stale_old_files_in_dir(&install_dir.join("models"));
+}
+
+#[cfg(target_os = "windows")]
+fn stop_installed_vca_processes(install_dir: &Path) -> usize {
+    use std::os::windows::ffi::OsStringExt;
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::ProcessStatus::EnumProcesses;
+    use windows::Win32::System::Threading::{
+        OpenProcess, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+        PROCESS_TERMINATE, QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
+    };
+    use windows::core::PWSTR;
+
+    let target_exe = install_dir.join("vca.exe");
+    let target_norm = fs::canonicalize(&target_exe)
+        .unwrap_or(target_exe)
+        .to_string_lossy()
+        .trim_start_matches(r"\\?\")
+        .to_ascii_lowercase();
+
+    let mut pids = vec![0u32; 2048];
+    let mut bytes_returned = 0u32;
+    let ok = unsafe {
+        EnumProcesses(
+            pids.as_mut_ptr(),
+            (pids.len() * std::mem::size_of::<u32>()) as u32,
+            &mut bytes_returned,
+        )
+    };
+    if ok.is_err() {
+        return 0;
+    }
+
+    let count = (bytes_returned as usize) / std::mem::size_of::<u32>();
+    let self_pid = std::process::id();
+    let mut stopped = 0usize;
+
+    for &pid in &pids[..count] {
+        if pid == 0 || pid == self_pid {
+            continue;
+        }
+        let Ok(handle) = (unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | PROCESS_SYNCHRONIZE,
+                false,
+                pid,
+            )
+        }) else {
+            continue;
+        };
+
+        let mut buf = vec![0u16; 1024];
+        let mut len = buf.len() as u32;
+        let queried = unsafe {
+            QueryFullProcessImageNameW(
+                handle,
+                PROCESS_NAME_FORMAT(0),
+                PWSTR(buf.as_mut_ptr()),
+                &mut len,
+            )
+        };
+        if queried.is_ok() && len > 0 {
+            let exe_path = std::ffi::OsString::from_wide(&buf[..len as usize])
+                .to_string_lossy()
+                .trim_start_matches(r"\\?\")
+                .to_ascii_lowercase();
+            if exe_path == target_norm && unsafe { TerminateProcess(handle, 0) }.is_ok() {
+                let _ = unsafe { WaitForSingleObject(handle, 2_000) };
+                stopped += 1;
+            }
+        }
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+    }
+
+    stopped
+}
+
+#[cfg(not(target_os = "windows"))]
+fn stop_installed_vca_processes(_install_dir: &Path) -> usize {
+    0
+}
+
 fn copy_file_creating_parent(src: &Path, dst: &Path) -> Result<()> {
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent)
             .with_context(|| format!("failed to create dir {}", parent.display()))?;
     }
-    fs::copy(src, dst)
-        .with_context(|| format!("failed to copy {} -> {}", src.display(), dst.display()))?;
-    Ok(())
+    match fs::copy(src, dst) {
+        Ok(_) => Ok(()),
+        Err(first_err) if dst.exists() => {
+            // On Windows, a mapped binary/DLL (or freshly respawned Chrome nm-host)
+            // blocks in-place write (`ERROR_SHARING_VIOLATION`) but permits renaming aside.
+            let old_name = format!(
+                "{}.old.{}",
+                dst.file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("payload"),
+                std::process::id()
+            );
+            let backup = dst.with_file_name(old_name);
+            let _ = fs::remove_file(&backup);
+            if fs::rename(dst, &backup).is_ok() {
+                fs::copy(src, dst).with_context(|| {
+                    format!(
+                        "failed to copy {} -> {} after moving locked target aside to {}",
+                        src.display(),
+                        dst.display(),
+                        backup.display()
+                    )
+                })?;
+                let _ = fs::remove_file(&backup);
+                return Ok(());
+            }
+            Err(first_err)
+                .with_context(|| format!("failed to copy {} -> {}", src.display(), dst.display()))
+        }
+        Err(err) => Err(err)
+            .with_context(|| format!("failed to copy {} -> {}", src.display(), dst.display())),
+    }
 }
 
 fn copy_speech_dir_if_present(src_dir: &Path, dst_dir: &Path) -> Result<()> {
@@ -161,6 +290,11 @@ fn install_payload_files(
     fs::create_dir_all(log_dir)
         .with_context(|| format!("failed to create log dir {}", log_dir.display()))?;
 
+    // Stop any running processes launched from `install_dir\vca.exe` (both GUI and
+    // Chrome native-messaging hosts) and sweep stale `.old.*` backups before copying.
+    let _ = stop_installed_vca_processes(install_dir);
+    cleanup_stale_old_files(install_dir);
+
     // Locate vca.exe either directly in source_root or target\release\vca.exe
     let src_vca = if source_root.join("vca.exe").is_file() {
         source_root.join("vca.exe")
@@ -185,7 +319,7 @@ fn install_payload_files(
     {
         let target_uninstall = install_dir.join("uninstall.exe");
         if cur_exe != target_uninstall {
-            let _ = fs::copy(&cur_exe, &target_uninstall);
+            let _ = copy_file_creating_parent(&cur_exe, &target_uninstall);
         }
     }
 
@@ -363,6 +497,8 @@ fn remove_installed_files(
     user_config_dir: &Path,
     purge_config: bool,
 ) -> Result<()> {
+    let _ = stop_installed_vca_processes(install_dir);
+    cleanup_stale_old_files(install_dir);
     for rel in [
         "vca.exe",
         r"config\default.toml",
@@ -632,6 +768,46 @@ mod tests {
         remove_installed_files(&dst, &cfg, true).unwrap();
         assert!(!cfg.exists());
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn upgrade_replaces_file_locked_against_overwrite_via_rename_and_cleans_stale_backups() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        const FILE_SHARE_DELETE: u32 = 0x0000_0004;
+
+        let base = std::env::temp_dir().join(format!("vca-setup-lock-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let src = base.join("src");
+        let dst = base.join("install");
+        let cfg = base.join("user_cfg");
+        let logs = base.join("logs");
+
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&dst).unwrap();
+        fs::write(src.join("vca.exe"), b"MZ-MOCK-EXE-NEW").unwrap();
+        fs::write(dst.join("vca.exe"), b"MZ-MOCK-EXE-LOCKED").unwrap();
+        fs::write(dst.join("vca.exe.old.999999"), b"STALE-OLD").unwrap();
+
+        // Hold an open handle allowing rename/delete-on-close while blocking overwrite
+        // (matching how mapped Windows executables behave when running).
+        let locked_handle = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_DELETE)
+            .open(dst.join("vca.exe"))
+            .unwrap();
+
+        install_payload_files(&src, &dst, &cfg, &logs).unwrap();
+        assert_eq!(fs::read(dst.join("vca.exe")).unwrap(), b"MZ-MOCK-EXE-NEW");
+        assert!(
+            !dst.join("vca.exe.old.999999").exists(),
+            "stale .old backups should be cleaned during install"
+        );
+
+        drop(locked_handle);
+        cleanup_stale_old_files(&dst);
         let _ = fs::remove_dir_all(&base);
     }
 }

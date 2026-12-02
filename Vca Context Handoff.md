@@ -1,5 +1,5 @@
 # VCA Project — Full Context Handoff (Complete Master History & Current State)
-*Updated: 2026-12-01T23:55:30+05:30 | Preserves the full Phases 0–5 foundation AND documents Phases 6, 6B, 7, 8, Desktop Polish, and verified release status.*
+*Updated: 2026-12-02T12:46:00+05:30 | Preserves the full Phases 0–5 foundation AND documents Phases 6, 6B, 7, 8, Desktop Polish, bugfixes, and installed live-verified release status.*
 
 ---
 
@@ -25,6 +25,7 @@
 ```text
 Branch: main
 Recent timeline (newest -> baseline):
+  60a2fea  Fix Chrome >1MiB AXTree bridge, ChatGPT STT aliases, loading states, stale overlay captions & Ollama cold timeout
   d89ed66  docs: merge complete Phases 0-8 history and current state into Vca Context Handoff.md
   f018675  Complete Phases 6B-8: Ollama iGPU runtime, Fluent Dark Win32 UI, model management, installer & docs
   4bdfd5d  phase6: allow concise topic drafting in ReasoningContext system prompt
@@ -42,7 +43,7 @@ Recent timeline (newest -> baseline):
   0e96926  Fix search bar button trigger fallback and non-browser foreground routing (Phases 0-5 + Unified baseline)
 ```
 
-> **Pending Installed Copy Refresh (Operational Note):** `target\release\vca.exe`, `target\release\vca_setup.exe`, and `dist\VCA-0.1.0-win64.zip` are built and smoke-tested cleanly (`exit 0`). Only refreshing `%LOCALAPPDATA%\Programs\VCA\vca.exe` waits for closing the running installed VCA GUI + Chrome Native Messaging host (`vca.exe`) before running `.\target\release\vca_setup.exe install --quiet`.
+> **Installed Upgrade & Live Bridge Status:** `vca_setup.rs` stops running `%LOCALAPPDATA%\Programs\VCA\vca.exe` instances (`gui` + Chrome `nm-host`) and renames any still-locked target binary/DLL aside to `*.old.<pid>` before copying, then cleans stale backups. `.\target\release\vca_setup.exe install --quiet`, `%LOCALAPPDATA%\Programs\VCA\vca.exe status`, and `.\target\release\vca.exe chrome-bridge-test --live` all succeeded (`exit 0`).
 
 ---
 
@@ -123,7 +124,7 @@ Recent timeline (newest -> baseline):
 | Check / Test Target | Result | Notes |
 |---|---|---|
 | `src/lib.rs` unit tests | **252 passed** | Includes >1 MiB Chrome AX/DOM NM framing + Ollama cold first-request budget tests |
-| `src/bin/vca_setup.rs` unit tests | **1 passed** | Installer CLI / path resolution |
+| `src/bin/vca_setup.rs` unit tests | **2 passed** | Installer CLI / path resolution + locked-target `.old.<pid>` rename upgrade & backup cleanup |
 | `browser_adversarial_tests` | **17 passed** | |
 | `cancellation_tests` | **1 passed** | |
 | `chrome_bridge_tests` | **9 passed** | Pipe / NM / disconnect / cancel recovery |
@@ -144,12 +145,13 @@ Recent timeline (newest -> baseline):
 | `unified_integration_tests` | **9 passed** | |
 | `unified_safety_tests` | **7 passed** | |
 | `windows_integration` | **1 passed, 10 ignored** | 10 live hardware/desktop tests are `#[ignore]` opt-in |
-| **TOTAL (`cargo test -j 2`)** | **398 passed, 0 failed, 10 ignored** | Run cleanly with `cargo fmt --all -- --check` & `cargo clippy --all-targets -j 2 -- -D warnings` (0 warnings) |
+| **TOTAL (`cargo test -j 2`)** | **399 passed, 0 failed, 10 ignored** | Run cleanly with `cargo fmt --all -- --check` & `cargo clippy --all-targets -j 2 -- -D warnings` (0 warnings) |
 
 Additional verified runtime checks on latest code:
-- `cargo build -j 2 --bin vca` & `cargo build --release`: passed (`vca.exe` = `11,736,576` B, `vca_setup.exe` = `827,392` B, `dist\VCA-0.1.0-win64.zip` = `79,371,986` B)
-- `.\target\release\vca.exe status | Out-String`: exited `0` (`Speech: Ready (Moonshine base int8)`, `Reasoning: Ready (ollama: q35-2b-igpu:latest)`, `Chrome Bridge: Connected (Chrome extension live)`, `Discovered Models: 9 local`, `Apps: 8`)
-- `.\target\release\vca.exe gui --smoke-ms 250 | Out-String`: exited `0` (`Starting VCA Desktop GUI v0.1.0`)
+- `cargo build --release`: passed (`vca.exe` = `11,736,576` B, `vca_setup.exe` = `848,896` B, `dist\VCA-0.1.0-win64.zip` = `79,380,307` B)
+- `.\target\release\vca_setup.exe install --quiet | Out-String`: exited `0` (upgraded `%LOCALAPPDATA%\Programs\VCA\vca.exe` & `uninstall.exe` over running processes)
+- `& "$env:LOCALAPPDATA\Programs\VCA\vca.exe" status | Out-String`: exited `0` (`Speech: Ready (Moonshine base int8)`, `Chrome Bridge: Connected (Chrome extension live)`, `Discovered Models: 9 local`, `Apps: 8`)
+- `.\target\release\vca.exe chrome-bridge-test --live | Out-String`: exited `0` (`Extension GetStatus OK`, live Chrome tab attached, discovered DOM elements, detached cleanly)
 
 ---
 
