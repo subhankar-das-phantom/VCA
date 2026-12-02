@@ -179,11 +179,15 @@ pub(crate) async fn discover_elements_for_hint_with_transport(
         .await?;
 
     check_token(token, "before DOM.getDocument")?;
+    // Request a shallow root document (depth 2) rather than full-subtree `depth: -1`,
+    // which can exceed Chrome Native Messaging frame budgets or time out on massive SPAs
+    // like ChatGPT/Gemini. Per-candidate DOM attributes are fetched cleanly via
+    // targeted `DOM.describeNode` calls below for matching AX candidates only.
     let dom_resp = transport
         .send_command(
             session_id,
             "DOM.getDocument",
-            json!({ "depth": -1, "pierce": true }),
+            json!({ "depth": 2, "pierce": true }),
             token,
             timeout,
         )
@@ -256,9 +260,7 @@ pub(crate) async fn discover_elements_for_hint_with_transport(
                 if !maybe_editable {
                     continue;
                 }
-            } else if dom_meta.is_some()
-                && let Some(ref req_role) = spec.effective_role
-            {
+            } else if let Some(ref req_role) = spec.effective_role {
                 let pre = build_browser_element(
                     ax,
                     dom_meta.as_ref(),
@@ -456,6 +458,18 @@ pub fn resolve_elements(
             return Ok(editable_pool.into_iter().next().unwrap());
         }
         if editable_pool.len() > 1 {
+            if expected_target.url.contains("chatgpt.com")
+                || expected_target.url.contains("gemini.google.com")
+            {
+                let message_fields: Vec<BrowserElement> = editable_pool
+                    .iter()
+                    .filter(|e| e.role == BrowserElementRole::MessageField)
+                    .cloned()
+                    .collect();
+                if message_fields.len() == 1 {
+                    return Ok(message_fields.into_iter().next().unwrap());
+                }
+            }
             return evaluate_tier(editable_pool, &hint.query)
                 .map(|opt| opt.expect("editable_pool len > 1 returns AmbiguousElement"));
         }

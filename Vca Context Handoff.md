@@ -1,5 +1,5 @@
 # VCA Project — Full Context Handoff (Complete Master History & Current State)
-*Updated: 2026-12-02T13:46:00+05:30 | Preserves the full Phases 0–5 foundation AND documents Phases 6, 6B, 7, 8, Desktop Polish, Parakeet TDT 0.6B v3 INT8 upgrade, and installed live-verified release status.*
+*Updated: 2026-12-02T14:12:00+05:30 | Preserves the full Phases 0–5 foundation AND documents Phases 6, 6B, 7, 8, Desktop Polish, Parakeet TDT 0.6B v3 INT8, ChatGPT DOM discovery fix, and installed live-verified release status.*
 
 ---
 
@@ -148,9 +148,9 @@ Recent timeline (newest -> baseline):
 | **TOTAL (`cargo test -j 2`)** | **404 passed, 0 failed, 10 ignored** | Run cleanly with `cargo fmt --all -- --check` & `cargo clippy --all-targets -j 2 -- -D warnings` (0 warnings) |
 
 Additional verified runtime checks on latest code:
-- `cargo build --release`: passed (`vca.exe` = `12,514,816` B, `vca_setup.exe` = `848,896` B, `dist\VCA-0.1.0-win64.zip` = `79,694,539` B)
+- `cargo build --release`: passed (`vca.exe` = `12,516,352` B, `vca_setup.exe` = `848,896` B, `dist\VCA-0.1.0-win64.zip` = `79,695,056` B)
 - `.\target\release\vca_setup.exe install --quiet | Out-String`: exited `0` (upgraded `%LOCALAPPDATA%\Programs\VCA\vca.exe` & `uninstall.exe` over running processes)
-- `& "$env:LOCALAPPDATA\Programs\VCA\vca.exe" status | Out-String` & `gui --smoke-ms 500`: exited `0` (`Speech: Ready (Parakeet TDT 0.6B v3 (int8))`, `Chrome Bridge: Connected (Chrome extension live)`, `Discovered Models: 10 local`, `Apps: 8`)
+- `& "$env:LOCALAPPDATA\Programs\VCA\vca.exe" status | Out-String` & `.\target\release\vca.exe chrome-bridge-test --live`: exited `0` (`Speech: Ready (Parakeet TDT 0.6B v3 (int8))`, `Chrome Bridge: Connected (Chrome extension live)`, discovered 119 accessible/DOM elements on live `https://chatgpt.com/` tab `137750786` after shallow `DOM.getDocument { depth: 2 }` fix)
 
 ---
 

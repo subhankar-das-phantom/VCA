@@ -12,9 +12,9 @@
 | Static lint | `cargo clippy --all-targets -j 2 -- -D warnings` | Passed (`0` warnings) |
 | Unit & integration test suite | `cargo test -j 2` | **404 passed, 0 failed, 10 ignored** (`256` `src/lib.rs` including Parakeet TDT 0.6B v3 ONNX checks, `2` `src/bin/vca_setup.rs`, `145` non-Win-opt-in integration tests across 19 binaries including `10` `chrome_bridge_tests`, `1` default-run `windows_integration` test) |
 | Opt-in Windows integration checks verified individually | `cargo test -j 2 --test windows_integration -- --ignored wh_keyboard_ll_hook_lifecycle_installs_and_unhooks_cleanly` and `discovers_installed_windows_apps_without_hardcoded_paths` | Both passed (`1 passed; 0 failed` each) |
-| Installed status, Parakeet ONNX warmup & Extension bridge | `& "$env:LOCALAPPDATA\Programs\VCA\vca.exe" status`, `& "$env:LOCALAPPDATA\Programs\VCA\vca.exe" gui --smoke-ms 500` | Passed (`exit 0`, `stt=Ready (Parakeet TDT 0.6B v3 (int8))`, `Chrome Bridge: Connected (Chrome extension live)`, `Discovered Models: 10 local`) |
-| Release binaries | `cargo build --release` | Passed (`target\release\vca.exe` = `12,514,816` B [`WINDOWS_GUI`]; `target\release\vca_setup.exe` = `848,896` B [`WINDOWS_GUI`]) |
-| Release staging & zip package | `powershell -ExecutionPolicy Bypass -File installer\build_installer_bundle.ps1` | Passed (`dist\VCA-0.1.0-win64\`, `dist\VCA-0.1.0-win64\vca_setup.exe`, `dist\VCA-0.1.0-win64.zip` = `79,694,539` B) |
+| Installed status, Parakeet ONNX warmup & Extension bridge | `& "$env:LOCALAPPDATA\Programs\VCA\vca.exe" status`, `.\target\release\vca.exe chrome-bridge-test --live` | Passed (`exit 0`, `stt=Ready (Parakeet TDT 0.6B v3 (int8))`, `Chrome Bridge: Connected (Chrome extension live)`, discovered 119 accessible/DOM elements on live `https://chatgpt.com/` tab `137750786`, detached cleanly) |
+| Release binaries | `cargo build --release` | Passed (`target\release\vca.exe` = `12,516,352` B [`WINDOWS_GUI`]; `target\release\vca_setup.exe` = `848,896` B [`WINDOWS_GUI`]) |
+| Release staging & zip package | `powershell -ExecutionPolicy Bypass -File installer\build_installer_bundle.ps1` | Passed (`dist\VCA-0.1.0-win64\`, `dist\VCA-0.1.0-win64\vca_setup.exe`, `dist\VCA-0.1.0-win64.zip` = `79,695,056` B) |
 | Installed outside-repo upgrade | `.\target\release\vca_setup.exe install --quiet` | Passed (`exit 0`; cleanly stopped running `%LOCALAPPDATA%\Programs\VCA\vca.exe` processes, swept stale `.old.*` backups, installed updated `vca.exe` + `uninstall.exe`, preserved `%APPDATA%\VCA\config.toml`) |
 
 ---
