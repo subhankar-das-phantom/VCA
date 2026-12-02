@@ -14,17 +14,19 @@
 ## 2. Build, Format, Lint, Test & License Audit Commands
 
 ```powershell
-# Format check
+# Format & Chrome extension syntax check
 cargo fmt --all -- --check
+node --check extension\background.js
 
 # Clippy static analysis (warnings denied; `-j 2` recommended on 16 GB Windows systems)
 cargo clippy --all-targets -j 2 -- -D warnings
 
-# Unit & non-hardware integration suite (`395 passed, 0 failed, 10 ignored`)
+# Unit & non-hardware integration suite (`414 passed, 0 failed, 10 ignored`)
 cargo test -j 2
 
 # Inspect diagnostics or run non-blocking GUI smoke check (pipe `WINDOWS_GUI` binary output in PowerShell)
 .\target\debug\vca.exe status | Out-String
+.\target\debug\vca.exe chrome-bridge-test --live | Out-String
 .\target\debug\vca.exe gui --smoke-ms 250 | Out-String
 
 # Live Windows 11 integration tests (opt-in; launches Notepad & checks discovery)
@@ -101,8 +103,8 @@ cargo run --release -- listen
 
 ## 4. Phase 2–8 Deployment, UI & Packaging Notes
 
-- **ONNX Runtime Deployment & Model Discovery (Phase 2 & 7):** Release distributions place `onnxruntime.dll` (`MIT`), `silero_vad_v4.onnx`, and Moonshine ONNX assets alongside `vca.exe` in `models/` (resolved across CWD, `<exe_dir>\models`, and `%LOCALAPPDATA%\VCA\models/`), never downloading silently on startup. `vca.exe` and `vca_setup.exe` compile as `WINDOWS_GUI` binaries with `AttachConsole(ATTACH_PARENT_PROCESS)` (no console window flash when launched from UI shortcuts; pipe stdout in PowerShell when testing CLI subcommands).
-- **Browser Session & Logged-In Chrome Attach (Phase 5 / 6B.7):** Basic actions (*"Open Chrome"*, *"Search ..."*, *"Go to ..."*) prefer your active/default logged-in Chrome rather than launching a second empty profile. For full DOM/tab automation inside your normal logged-in Chrome without repeated external CDP approval dialogs, load `extension/` once in `chrome://extensions` (Developer mode -> Load unpacked) and run `vca install-nm-host`. Alternatively, VCA still supports loopback CDP via `chrome://inspect/#remote-debugging` (`DevToolsActivePort` / `127.0.0.1:9222`), or its dedicated persistent profile `%LOCALAPPDATA%\VCA\browser-profiles\<browser>`.
-- **Optional Local Reasoning Runtime (Phase 6):** Supports both local Ollama (`backend = "ollama"`, e.g. `q35-2b-igpu:latest` with configurable `auto_start_ollama`, `ollama_keep_alive`, and offline/live model discovery + **Use / Offload** controls) and `llama-server.exe` (`MIT`, `ggml-org/llama.cpp`) with local Qwen3 GGUF models. Reasoning remains disabled unless explicitly enabled by config and never runs on deterministic commands or during dictation.
+- **ONNX Runtime Deployment & Model Discovery (Phase 2 & 7 + Parakeet):** Release distributions place `onnxruntime.dll` (`MIT`), `silero_vad_v4.onnx`, and Moonshine ONNX assets alongside `vca.exe` in `models/` (resolved across CWD, `<exe_dir>\models`, and `%LOCALAPPDATA%\VCA\models/`), while local GUI discovery also detects `parakeet-tdt-0.6b-v3-int8`, Ollama manifests, and `models\llm\*.gguf` with live non-blocking **Use / Offload** transitions. Never downloads weights silently on startup. `vca.exe` and `vca_setup.exe` compile as `WINDOWS_GUI` binaries with `AttachConsole(ATTACH_PARENT_PROCESS)` (no console window flash when launched from UI shortcuts; pipe stdout via `| Out-String` in PowerShell when testing CLI subcommands or installers).
+- **Browser Session, Extension Bridge, Same-Chat Reuse & Incognito Isolation (Phase 5 / 6B.7+):** Normal browser actions prefer your active/default logged-in Chrome via the unpacked MV3 extension (`extension/`, ID `appenmknalkpliajihhbmolknikffipc`, `32 MiB` pipe responses, shallow `DOM.getDocument { depth: 2 }` + per-candidate `DOM.describeNode`, nested `contenteditable` typing, and `DOM.focus(Send) + Enter` submission fallback). Navigating to `chatgpt.com` or `gemini.google.com/app` reuses your existing conversation tab until you ask for `"new chat"` or `"open ... in a new tab"`, and incognito chains isolate `--incognito` / `-inprivate` flags cleanly from normal tabs. Loopback CDP (`chrome://inspect/#remote-debugging` / `DevToolsActivePort`) and `%LOCALAPPDATA%\VCA\browser-profiles\<browser>` remain supported fallbacks.
+- **Optional Local Reasoning Runtime (Phase 6):** Supports both local Ollama (`backend = "ollama"`, e.g. `q35-2b-igpu:latest` with configurable `auto_start_ollama`, `ollama_keep_alive`, cold-start budget, AI web `open_application` -> `navigate_browser` normalization, and offline/live model discovery + **Use / Offload** controls) and `llama-server.exe` (`MIT`, `ggml-org/llama.cpp`) with local Qwen3 GGUF models. Reasoning remains disabled unless explicitly enabled by config and never runs on deterministic commands or during dictation.
 - **Native Desktop GUI & System Tray (Phase 7):** Launching `vca.exe` with no arguments (or `vca.exe gui`) starts the Fluent Dark native Win32 desktop dashboard, topmost non-activating listening overlay pill (`VcaVoiceOverlayPill`), and tray icon (`Shell_NotifyIconW`) backed by `VcaRuntimeHandle`, persisting settings cleanly to `config/local.toml` (repo) or `%APPDATA%\VCA\config.toml` (installed) with zero SQLite dependencies.
-- **Release Installer & Bundle (Phase 8):** Build release binaries (`cargo build --release`) and assemble the standalone Windows distribution + `vca_setup.exe` native installer using `powershell -ExecutionPolicy Bypass -File installer\build_installer_bundle.ps1`. See [INSTALLATION.md](file:///d:/SIDE%20PROJECTS/VCA/docs/INSTALLATION.md).
+- **Release Installer & Bundle (Phase 8):** Build release binaries (`cargo build --release -j 2 --bin vca --bin vca_setup`), assemble `dist\VCA-0.1.0-win64\vca_setup.exe` using `powershell -ExecutionPolicy Bypass -File installer\build_installer_bundle.ps1`, and upgrade via `& .\dist\VCA-0.1.0-win64\vca_setup.exe install --quiet | Out-String`. See [INSTALLATION.md](file:///d:/SIDE%20PROJECTS/VCA/docs/INSTALLATION.md).

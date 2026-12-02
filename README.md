@@ -2,14 +2,14 @@
 
 Native Rust, local-first, low-latency desktop and browser automation assistant for Windows 11 x64 (`AMD Ryzen 5 4600G` target profile, zero mandatory cloud APIs, zero SQLite/Python/Electron dependencies, zero recurring costs).
 
-## Current Status (Phases 0–8 Implemented)
+## Current Status (Phases 0–8 + Live Desktop & Browser Polish Completed)
 
-- **Phases 0–5 (Completed):** Native Win32 launcher & focus verification (`ShellExecuteExW`, per-character `SendInput`, elevation checks), CPAL/WASAPI + Silero VAD v4 + Moonshine (`base`/`tiny`) ONNX local speech pipeline, deterministic natural-language parser & workflow coordinator (including punctuation-aware compound clauses & STT aliases), COM STA UI Automation (`WindowsUiaWorker`), and Chrome CDP automation.
-- **Phase 6 & 6B (Implemented; Live Normal-Profile Extension Verification Pending User Load):**
-  - Dual optional local reasoning providers (`OllamaManager` with `q35-2b-igpu:latest` on iGPU + Win32 Job-object cleanup + live/offline model inventory, and `LlamaServerManager` with `Qwen3-4B-Q4_K_M` on CPU), strictly advisory beneath Rust validation & `SafetyPolicy`.
-  - Chrome MV3 Extension (`extension/`, ID `appenmknalkpliajihhbmolknikffipc`) + Windows Named Pipe Native Messaging Host (`\\.\pipe\vca-chrome-bridge`). Simulated pipe/restart-recovery bridge suite and 15+8 Stage 6B.8 E2E workflows pass; live normal-profile Chrome verification (`vca chrome-bridge-test --live`) awaits manual one-time unpacked load in `chrome://extensions`.
-- **Phase 7 & Desktop Polish (Completed):** Shared `VcaRuntime` coordinator (`src/runtime/`) + Fluent Dark Native Win32 Desktop GUI (`WINDOWS_GUI` subsystem, zero console popup flash), non-activating floating Listening Waveform Overlay Pill (`VcaVoiceOverlayPill`), automatic local Speech/Ollama/GGUF discovery with **Use / Offload** controls, System Tray (`Shell_NotifyIconW`), TOML Settings persistence, interactive Safety Confirmation Modal, and First-Run Setup Diagnostics (`src/ui/`).
-- **Phase 8 (Completed):** Security audit & regression suite (**398 passed, 0 failed, 10 ignored** on `cargo test -j 2`), release Ryzen 5 4600G benchmarks, unified diagnostics (`vca status`), native Windows installer & uninstaller (`vca_setup.exe`), and release documentation.
+- **Phases 0–5 (Completed):** Native Win32 launcher & focus verification (`ShellExecuteExW`, per-character `SendInput`, elevation checks), CPAL/WASAPI + Silero VAD v4 + Moonshine (`base`/`tiny`) & **NVIDIA Parakeet TDT 0.6B v3 (`int8`)** ONNX local speech pipeline, deterministic natural-language parser & workflow coordinator (including punctuation-aware compound clauses, Turn-2 AI follow-ups, `"new chat"` / `"new tab"`, incognito/InPrivate phrases & CommandMode STT aliases), COM STA UI Automation (`WindowsUiaWorker`), and Chrome CDP automation.
+- **Phase 6 & 6B (Implemented & Live Verified):**
+  - Dual optional local reasoning providers (`OllamaManager` with `q35-2b-igpu:latest` on iGPU + Win32 Job-object cleanup + live/offline model inventory + cold-start timeout handling, and `LlamaServerManager` with `Qwen3-4B-Q4_K_M` on CPU), strictly advisory beneath Rust validation & `SafetyPolicy` (including AI web app `open_application` -> `navigate_browser` normalization).
+  - Chrome MV3 Extension (`extension/`, ID `appenmknalkpliajihhbmolknikffipc`) + Windows Named Pipe Native Messaging Host (`\\.\pipe\vca-chrome-bridge`, `32 MiB` response framing). Live-verified (`vca chrome-bridge-test --live`) with shallow `DOM.getDocument` (`depth: 2`) + per-candidate `DOM.describeNode`, nested `contenteditable` discovery, `DOM.focus(Send) + Enter` submission fallback, **same-chat AI tab continuation** on `chatgpt.com` / `gemini.google.com` until `"new chat"` or `"in a new tab"`, and **isolated Incognito / InPrivate execution** that never leaks into normal tabs.
+- **Phase 7 & Desktop Polish (Completed):** Shared `VcaRuntime` coordinator (`src/runtime/`) + Fluent Dark Native Win32 Desktop GUI (`WINDOWS_GUI` subsystem, zero console popup flash), non-activating floating Listening Waveform Overlay Pill (`VcaVoiceOverlayPill`) with clean per-turn caption clearing, non-blocking async model loading/switching states across Speech ONNX (Parakeet + Moonshine) / Ollama / GGUF with **Use / Offload** controls, VCA-GUI active-tab deferral for browser typing, System Tray (`Shell_NotifyIconW`), TOML Settings persistence, interactive Safety Confirmation Modal, and First-Run Setup Diagnostics (`src/ui/`).
+- **Phase 8 (Completed):** Security audit & regression suite (**414 passed, 0 failed, 10 ignored** on `cargo test -j 2`), release Ryzen 5 4600G benchmarks, unified diagnostics (`vca status`), hardened native Windows installer & uninstaller (`vca_setup.exe`), and release documentation.
 
 ## Data & Model Storage (Zero SQLite)
 
@@ -26,11 +26,13 @@ VCA stores everything cleanly in lightweight local files (no SQLite database):
 # Launch Native Windows Desktop GUI + System Tray (default)
 .\target\release\vca.exe
 
-# Diagnostics & first-run checks (audio, STT, reasoning, Chrome bridge, apps)
-.\target\release\vca.exe status
+# Diagnostics & first-run checks (pipe `WINDOWS_GUI` binary output in PowerShell)
+.\target\release\vca.exe status | Out-String
+.\target\release\vca.exe chrome-bridge-test --live | Out-String
 
 # Execute a deterministic command via CLI
-.\target\release\vca.exe run "Open Chrome"
+.\target\release\vca.exe run "Open Chrome" | Out-String
+.\target\release\vca.exe run "Open incognito and go to github.com" --json | Out-String
 .\target\release\vca.exe listen
 
 # Build portable/installer package (`dist\VCA-0.1.0-win64\vca_setup.exe`)

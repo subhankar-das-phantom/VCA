@@ -8,22 +8,26 @@ Use this guide to test VCA's **Fluent Dark Desktop GUI (`vca gui`)**, **determin
 
 ### Desktop GUI + System Tray (Default App Experience)
 ```powershell
-.\target\debug\vca.exe gui
+.\target\release\vca.exe gui
 # or click Use / Offload directly inside ACTIVE & AVAILABLE LOCAL MODELS
 ```
-- While listening (`Start Listening` or holding `Ctrl+Space`), verify the non-activating bottom-center floating waveform pill (`VcaVoiceOverlayPill`) appears without stealing window focus.
-- Verify compound punctuated speech phrases resolve purely on the deterministic fast path:
+- While listening (`Start Listening` or holding `Ctrl+Space`), verify the non-activating bottom-center floating waveform pill (`VcaVoiceOverlayPill`) appears without stealing window focus, and previous overlay captions clear cleanly whenever a new recording starts, cancels, or completes.
+- Verify compound punctuated speech phrases and noisy ChatGPT/Gemini STT transcripts resolve purely on the deterministic fast path:
   - `"open chrome then open chatgpt"`
   - `"Open Chrome. Open ChatGPT."`
   - `"Open Chrome, open ChatGPT."`
+  - `"Open Chrome then charge a bit and ask what day is today"`
+  - `"Open Gemini and ask explain ownership in Rust"`
 
-### Interactive Text REPL (Fastest Way to Test Logic & Context)
+### Interactive Text REPL & Installed CLI (Fastest Way to Test Logic & Context)
+When invoking `WINDOWS_GUI` binaries (`vca.exe` / `vca_setup.exe`) directly from PowerShell, pipe output through `Out-String` (`| Out-String`) so stdout flushes synchronously:
 ```powershell
 cargo run --release -- interactive
 ```
-Or run a single command with structured JSON output:
+Or run single commands against the installed binary:
 ```powershell
-cargo run --release -- run "Open Chrome and search for rust async" --json
+& "$env:LOCALAPPDATA\Programs\VCA\vca.exe" --json run "Open Chrome and search for rust async" | Out-String
+& "$env:LOCALAPPDATA\Programs\VCA\vca.exe" status | Out-String
 ```
 
 ### Live Voice Mode (Push-to-Talk)
@@ -125,6 +129,27 @@ With `extension/` loaded in your normal logged-in Chrome:
    - Close the attached tab manually -> next command detects stale/closed target cleanly without hanging.
    - Click **Detach All** or **Reconnect Bridge** in the extension popup -> VCA reports disconnected cleanly when detached and reconnects after reload.
 
+### 2A. ChatGPT / Gemini Same-Chat Continuation, New Chat & New Tab
+1. **First turn (attaches active tab):** `"Open Chrome then open ChatGPT and ask what day is today"`
+   - Expected: Connects to your normal active Chrome ChatGPT tab, discovers the nested `contenteditable` composer (`Ask ChatGPT`), inserts text, and submits reliably (`Enter` + `DOM.focus(Send)` fallback if needed).
+2. **Continue in the same chat thread (no reload, no extra tab):**
+   - `"Ask ChatGPT, what is 10 plus 15?"` followed by `"Ask ChatGPT, add 10 to that"` -> focuses and continues inside the open `/c/...` conversation tab instead of reloading root `chatgpt.com` or opening a duplicate tab.
+   - Turn-2 follow-up while ChatGPT or Gemini is active: `"Ask it, explain async Rust"` / `"Write summarize this"`.
+3. **Explicitly start a fresh conversation or new tab:**
+   - `"New chat"` / `"Start a new chat"` / `"Start a new chat on ChatGPT and ask what is Rust"` -> clicks `"New chat"` before typing.
+   - `"Open ChatGPT in a new tab"` -> opens a genuinely new browser tab (`BrowserNewTab`).
+
+### 2B. Incognito & InPrivate Window Isolation
+- **Opening incognito windows & URLs/searches (works without changing extension settings):**
+  - `"Open incognito"` / `"Open chrome in incognito mode"` -> launches Chrome with `--incognito` (never focuses normal Chrome windows).
+  - `"Open edge inprivate"` -> launches Edge with `-inprivate`.
+  - `"Open incognito and go to github.com"` -> opens `https://github.com/` inside incognito while keeping your normal Chrome tabs untouched.
+  - `"Open incognito and search rust lang"` -> opens Google search for `rust lang` inside incognito.
+- **Incognito DOM typing / reading safety guard:**
+  - `"Open incognito and go to ChatGPT and ask hi"`:
+    - With **Allow in Incognito** OFF in `chrome://extensions`: step 2 opens ChatGPT in incognito, then DOM typing stops with an `"Allow in Incognito"` message — never leaking into normal tabs.
+    - With **Allow in Incognito** ON: attaches strictly to the incognito tab (`incognito: true`), types, and submits inside incognito.
+
 ---
 
 ## 3. Overall Capabilities Checklist (Phases 1–5 + Unified UIA/CDP)
@@ -165,10 +190,11 @@ Run these against `interactive` (with `[reasoning] enabled = true`) to verify `S
 ## 5. Automated Verification & Benchmark Suite
 
 ```powershell
-# Full offline unit + integration suite (368 tests + 10 opt-in live Windows tests)
+# Full offline unit + integration suite (414 passed, 0 failed, 10 opt-in ignored tests)
+node --check extension\background.js
 cargo fmt --all -- --check
-cargo clippy --all-targets -- -D warnings
-cargo test
+cargo clippy --all-targets -j 2 -- -D warnings
+cargo test -j 2
 
 # Phase 6 reasoning safety, adversarial & Chrome Native Messaging bridge tests only
 cargo test --test reasoning_safety_tests --test reasoning_adversarial_tests --test chrome_bridge_tests

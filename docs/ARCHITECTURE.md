@@ -21,16 +21,16 @@ Global PTT Hook (Win32 WH_KEYBOARD_LL: immediate key-down & key-up + missed-rele
    │
    ▼ [Stage 2: End-of-Utterance] ── SmoothedVad (Silero VAD v4 pre-roll + onset + hangover)
    │
-   ▼ [Stage 3: Speech Transcription] ── transcribe-rs ONNX (Moonshine Tiny/Base INT8, preloaded)
+   ▼ [Stage 3: Speech Transcription] ── transcribe-rs ONNX (Moonshine Tiny/Base INT8 & NVIDIA Parakeet TDT 0.6B v3 INT8, preloaded)
    │
    ├──► IF ConversationState == DictationMode:
    │       ├─ Exit deterministically on Escape / finish_dictation hotkey (or optional spoken exit phrase)
    │       └─ Otherwise emit literal TypeText ONLY (never routed as command, never auto-submitted)
    │
    ▼ [Stage 4: Intent Resolution]
-   │    ├─ Layer 1: Deterministic Natural-Language Parser (`src/intent/parser.rs`, < 0.01 ms warm)
+   │    ├─ Layer 1: Deterministic Natural-Language Parser (`src/intent/parser.rs`, < 0.01 ms warm; STT aliases, Turn-2 AI prompts, new chat/tab, incognito/InPrivate)
    │    ├─ Layer 2: Contextual Reference & Correction Resolver (`src/resolver/reference.rs`, < 0.02 ms warm)
-   │    └─ Layer 3: Optional Local CPU LLM (Phase 6, constrained structured JSON only)
+   │    └─ Layer 3: Optional Local LLM (Phase 6: Ollama / llama-server, constrained structured JSON only)
    │
    ▼ [Stage 5: Context & Workflow Planning] ── `TaskContext` (bounded turns + TTL) & `WorkflowCoordinator` (`WorkflowPlan` + `Resumable` steps)
    │
@@ -73,11 +73,11 @@ Global PTT Hook (Win32 WH_KEYBOARD_LL: immediate key-down & key-up + missed-rele
 ### 3.4 Local Speech Input, VAD & Transcription Worker (Phase 2)
 - **Non-Blocking Audio Capture (`src/audio/capture.rs`, `ring_buffer.rs`):** `CpalAudioCapture` negotiates the device's native WASAPI format (`f32`/`i16`/`i32`/`u16`) and pushes samples inside a zero-allocation, zero-lock callback into `BoundedAudioRing` (`ringbuf`). A dedicated drain thread accumulates frames up to `max_recording_secs` (`45s`) while stream errors flag `device_disconnected` for recoverable reporting.
 - **Resampling (`src/audio/resampler.rs`):** `MonoResampler` downmixes channels and resamples via pure-Rust `rubato::Fft` to 16 kHz mono `f32`.
-- **Bounded Speech Worker (`src/speech/worker.rs`, `vad.rs`, `engine.rs`):** Runs on a dedicated `vca-speech-worker` thread (`mpsc::channel(4)` via `SpeechJob::{Process, Unload, SwitchConfig}`). Resolves local models across CWD, `<exe_dir>\models`, and `%LOCALAPPDATA%\VCA\models`, preloads and warms `SileroVadBackend` (v4, 480-sample 30 ms frames) and `MoonshineOnnxEngine` (`base`/`tiny` INT8) once when present on disk—never downloading silently on startup—and supports runtime `Unload` and `SwitchConfig`. ONNX Runtime global threads are bounded conservatively (`ort_intra_threads = 4`, `inter_threads = 1`, `spin_control = false`).
+- **Bounded Speech Worker (`src/speech/worker.rs`, `vad.rs`, `engine.rs`):** Runs on a dedicated `vca-speech-worker` thread (`mpsc::channel(4)` via `SpeechJob::{Process, Unload, SwitchConfig}`). Resolves local models across CWD, `<exe_dir>\models`, and `%LOCALAPPDATA%\VCA\models`, preloads and warms `SileroVadBackend` (v4, 480-sample 30 ms frames) and `TranscriptionEngine` (`Moonshine` tiny/base INT8 + `NVIDIA Parakeet TDT 0.6B v3` INT8) once when present on disk—never downloading silently on startup—and supports runtime `Unload` and `SwitchConfig`. ONNX Runtime global threads are bounded conservatively (`ort_intra_threads = 4`, `inter_threads = 1`, `spin_control = false`).
 - **Finalized-Only Handoff (`src/planner/voice.rs`):** `VoicePipelineCoordinator` verifies `TaskToken::is_stale()` at capture drain, pre-VAD, pre-STT, and post-STT; partial hypotheses are never forwarded, and `DictationMode` isolates dictated speech from command parsing and submission.
 
 ### 3.5 Deterministic Command Engine, Contextual Resolution & Workflow Lifecycle (Phase 3)
-- **Conversational Fast-Path Parsing (`src/intent/parser.rs`):** `DeterministicParser` strips combinable polite lead-ins (`"Hello, can you please ..."`) and target articles/suffixes (`"the Chrome browser"`, `"my billing project"`) strictly at command boundaries while preserving literal search queries and dictation payloads, supporting multi-step compound clauses (splitting across `"then"`, `"and"`, and sentence punctuation `". "` / `"; "` / `", "` when both clauses begin with a command verb), CommandMode-only STT phonetic aliases (such as `"jammy nine"` -> `"gemini"` and `"chat g.p.t."` / `"chat gbt"` / `"chatgtp"` -> `"chatgpt"`), and reference classification (`ReferenceKind`).
+- **Conversational Fast-Path Parsing (`src/intent/parser.rs`):** `DeterministicParser` strips combinable polite lead-ins (`"Hello, can you please ..."`, `"Okay so ..."`) and target articles/suffixes (`"the Chrome browser"`, `"my billing project"`) strictly at command boundaries while preserving literal search queries and dictation payloads, supporting multi-step compound clauses (splitting across `"then"`, `"and"`, and sentence punctuation `". "` / `"; "` / `", "` when both clauses begin with a command verb), CommandMode-only STT phonetic aliases (such as `"jammy nine"` -> `"gemini"` and `"charge a bit"` / `"charger pretty"` / `"charger bt"` / `"chat g.p.t."` / `"chat gbt"` / `"chatgtp"` -> `"chatgpt"`), Turn-2 AI destination follow-ups (`"Ask it..."`, bare `"Ask ..."` / `"Write ..."`), `"new chat"`, `"open ... in a new tab"`, incognito/InPrivate launch clauses (`--incognito` / `-inprivate`), and reference classification (`ReferenceKind`).
 - **Contextual Reference & Correction Resolution (`src/resolver/reference.rs`, `src/conversation/context.rs`):** `ReferenceResolver` consumes `ParsedIntent`, bounded `TaskContext` (`MAX_HISTORY_ENTRIES = 8`, `MAX_FIELD_CHARS = 512`, configurable TTL & `reset()`), and `ApplicationRegistry` to resolve `"use Edge instead"`, `"no, open VS Code instead"`, `"search the same thing on ChatGPT"`, and `"do the same"`, returning `ResolutionResult::NeedsClarification` rather than guessing when multiple recent targets are ambiguous.
 - **Workflow Lifecycle & Resumability (`src/execution/workflow.rs`, `src/planner/session.rs`):** `VcaSession` coordinates `WorkflowCoordinator` (`WorkflowId`, `WorkflowState`, `WorkflowStepState::Resumable`) so corrections atomically invalidate obsolete workflows (`TaskToken::is_stale()`) and explicit `"Stop"` preserves remaining unstarted steps for safe `"Continue"`, with `UntrustedDataGuard` + hardened `SafetyPolicy` (`src/safety/policy.rs`) gating every action.
 
@@ -185,7 +185,7 @@ VCA Chrome Extension (MV3: debugger + nativeMessaging + tabs)
 User's normal authenticated Chrome tabs
 ```
 
-- `BrowserTransport` (`src/browser/transport.rs`) abstracts `ExternalCdpTransport` (existing loopback CDP) and `NativeMessagingCdpTransport` (extension-backed CDP). `BrowserController::try_connect_existing` probes the Native Messaging bridge first for Chrome so normal-profile automation works without external CDP consent dialogs, falling back cleanly to `ExternalCdpTransport`.
+- `BrowserTransport` (`src/browser/transport.rs`) abstracts `ExternalCdpTransport` (loopback CDP) and `NativeMessagingCdpTransport` (extension-backed CDP with `MAX_NM_MESSAGE_BYTES = 1 MiB` stdio framing and `MAX_NM_CHROME_RESPONSE_BYTES = 32 MiB` named-pipe Chrome responses). `BrowserController` probes Native Messaging first for normal Chrome sessions, uses shallow `DOM.getDocument` (`depth: 2`) + per-candidate `DOM.describeNode` and nested `contenteditable` discovery, applies `DOM.focus(Send) + Enter` submission fallback on rich-text AI composers, reuses open `chatgpt.com`/`gemini.google.com` conversation tabs until asked for a new chat/tab (`try_reuse_open_ai_chat_tab`), and keeps `--incognito` / `-inprivate` browser chains strictly isolated from normal tabs (`incognito: bool` tab tagging, `select_target_candidates` filtering, and `guard_incognito_dispatch_action`).
 - Chrome internal pages (`chrome://`, `chrome-extension://`, `devtools://`, `edge://`, `about:`) and arbitrary JS CDP methods (`Runtime.evaluate`, `Runtime.callFunctionOn`, `Runtime.compileScript`, `Runtime.runScript`, `Page.addScriptToEvaluateOnNewDocument`) are blocked in both Rust (`protocol.rs`, `host.rs`, `transport.rs`) and JavaScript (`extension/background.js`).
 - Native UIA (`WindowsUiaWorker`) remains responsible for browser chrome and desktop controls.
 

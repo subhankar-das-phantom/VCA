@@ -39,3 +39,9 @@ Even when receiving requests from the local Native Messaging host, `background.j
 - **Arbitrary JavaScript blocking**: blocks `Runtime.evaluate`, `Runtime.callFunctionOn`, `Runtime.compileScript`, `Runtime.runScript`, and `Page.addScriptToEvaluateOnNewDocument` with `arbitrary_js_blocked`.
 - **Bounded execution & cleanup**: enforces per-request timeouts (`1..60000 ms`), cancellation (`cancel_request`), and automatic cleanup on `chrome.debugger.onDetach` and `chrome.tabs.onRemoved`.
 - **Redacted diagnostics**: never logs CDP parameters, page contents, cookies, passwords, or form inputs to the service-worker console.
+
+## Incognito Windows & Extension Updates
+
+- **Updating the unpacked extension:** Whenever `extension/` is updated, open `chrome://extensions` and click the **Reload** icon on **VCA Browser Bridge**.
+- **Launching Incognito URLs/searches:** `"open incognito"`, `"open incognito and go to ..."` and `"open incognito and search ..."` work via `--incognito` CLI flags even with Chrome's incognito extension toggle disabled.
+- **Optional Incognito DOM control:** Chrome hides incognito tabs from MV3 extensions by default. If you want VCA to type, click, or read inside incognito tabs via the bridge, open **Details** for **VCA Browser Bridge** in `chrome://extensions` and turn ON **Allow in Incognito**. Otherwise VCA intentionally refuses incognito DOM actions rather than leaking into normal tabs (`tabs` metadata tags each tab with `incognito: boolean` and normal routing ignores incognito targets).

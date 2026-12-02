@@ -25,7 +25,8 @@
 ```text
 Branch: main
 Recent timeline (newest -> baseline):
-  HEAD     Fix active-tab selection, contenteditable pruning, Send fallback, VCA GUI auto-attach & Turn-2 AI prompts
+  7f6aaee  Add isolated incognito browser automation and same-chat AI tab continuation
+  b6a0e3f  Fix ChatGPT/Gemini submission, active-tab CDP auto-attach, contenteditable discovery & Turn-2 prompts
   b50149a  Use shallow DOM.getDocument (depth 2) + per-candidate describeNode for live ChatGPT/Gemini Chrome bridge
   7675e2b  Add NVIDIA Parakeet TDT 0.6B v3 INT8 speech engine and activate high-accuracy STT
   3ea2f87  Handle conversational lead-ins, bare ask chains, and ChatGPT/Gemini open_application fallback in reasoning
@@ -70,17 +71,17 @@ Recent timeline (newest -> baseline):
 
 ### Phase 2 — Local Speech Input, VAD & Moonshine ONNX STT ✅
 - `cpal` WASAPI capture (`48 kHz` native negotiation, zero-alloc non-blocking callback, single-retry device recovery, partial-audio disconnect retention, ring-buffer overflow telemetry) -> `BoundedAudioRing` (`ringbuf`) -> `rubato::Fft` `16 kHz` mono resampling + conservative normalization.
-- `SileroVadBackend` (v4, `1.81 MB`, MIT, SHA-256 pinned) + `MoonshineOnnxEngine` (`moonshine-base` INT8 default: `20.5 MB` encoder / `42.4 MB` decoder / `3.76 MB` tokenizer; `moonshine-tiny` INT8 fallback: `7.55 MB` / `19.25 MB`) over dynamic `ort` (`load-dynamic` -> `onnxruntime.dll` v1.28.0).
-- Dedicated `vca-speech-worker` thread supports runtime commands `SpeechJob::{Process, Unload, SwitchConfig}` (`Unload` drops ONNX sessions cleanly from RAM; `SwitchConfig` hot-swaps `moonshine-base` <-> `moonshine-tiny`).
+- `SileroVadBackend` (v4, `1.81 MB`, MIT, SHA-256 pinned) + `TranscriptionEngine` supporting `Moonshine` (`moonshine-base` INT8 default: `20.5 MB` encoder / `42.4 MB` decoder / `3.76 MB` tokenizer; `moonshine-tiny` INT8 fallback: `7.55 MB` / `19.25 MB`) and **NVIDIA Parakeet TDT 0.6B v3 (`int8`)** (`parakeet-tdt-0.6b-v3-int8`: `652.2 MB` encoder / `18.2 MB` decoder+joint / `nemo128.onnx` / `vocab.txt`) over dynamic `ort` (`load-dynamic` -> `onnxruntime.dll` v1.28.0).
+- Dedicated `vca-speech-worker` thread supports runtime commands `SpeechJob::{Process, Unload, SwitchConfig}` (`Unload` drops ONNX sessions cleanly from RAM; `SwitchConfig` hot-swaps across Parakeet and Moonshine variants asynchronously).
 - Multi-root speech asset resolver (`resolve_speech_models_dir` in `src/config/loader.rs`) checks CWD, `<exe_dir>\models`, `target/{debug,release}` -> repo `models/`, and `%LOCALAPPDATA%\VCA\models`.
 - `VoicePipelineCoordinator` split PTT release lifecycle ensures cancelled speech never leaks into commands.
 - **Phase 2 Release Benchmarks:** Warm Moonshine Base ~1s p50=`63.20 ms` (`rtf=0.066`), ~3s p50=`144.17 ms` (`rtf=0.044`), ~10s p50=`458.47 ms` (`rtf=0.048`); RSS `171.12 MB`.
 
 ### Phase 3 — Deterministic Command Engine & Context Resolution ✅
-- `src/intent/parser.rs`: pure Rust fast-path NL parser (`p50 = 0.0040–0.0094 ms`) handling polite lead-ins, filler prefixes, articles, project folder aliases, strict dictation/query literal preservation, and multi-step compound clauses:
+- `src/intent/parser.rs`: pure Rust fast-path NL parser (`p50 = 0.0040–0.0094 ms`) handling polite lead-ins, filler prefixes, articles, project folder aliases, strict dictation/query literal preservation, Turn-2 AI destination follow-ups (`"Ask it..."`, `"Write ..."`), `"new chat"`, `"open ... in a new tab"`, incognito/InPrivate launch clauses (`--incognito` / `-inprivate`), and multi-step compound clauses:
   - Splits on `"then"`, `"and"`, `"next"`, `"after that"`, plus omitted-separator trailing `"then press enter"`.
   - Also splits on sentence punctuation `". "`, `"; "`, and `", "` when `!starts_with_payload_verb` and both sides satisfy `starts_with_compound_command_verb` (so STT output like `"Open Chrome. Open ChatGPT."` or `"Open Chrome, open ChatGPT."` executes deterministically without invoking an LLM).
-  - Applies CommandMode-only STT phonetic aliases (`normalize_command_stt_aliases`), including `"jammy nine"` -> `"gemini"` and `"charger pretty"` / `"chat g p t"` / `"chat g.p.t."` / `"chat g.p.t"` / `"chat g. p. t."` / `"chat gbt"` / `"chat jpt"` / `"chatgtp"` / `"chad gpt"` -> `"chatgpt"`.
+  - Applies CommandMode-only STT phonetic aliases (`normalize_command_stt_aliases`), including `"jammy nine"` -> `"gemini"` and `"charge a bit"` / `"charger pretty"` / `"charger bt"` / `"chat g p t"` / `"chat g.p.t."` / `"chat g.p.t"` / `"chat g. p. t."` / `"chat gbt"` / `"chat jpt"` / `"chatgtp"` / `"chad gpt"` -> `"chatgpt"`.
 - Bounded `TaskContext` (`MAX_HISTORY_ENTRIES = 8`, `MAX_FIELD_CHARS = 512`, TTL, `TurnId`, `reset()`) + `ConversationStateMachine` + `ReferenceResolver` (`NeedsClarification` on ambiguity) + generation-stamped `WorkflowCoordinator` (`Resumable` steps across `"Stop"` / `"Continue"`).
 
 ### Phase 4 & 4A — Dictation Mode, Window Pinning & COM STA UI Automation ✅
@@ -99,23 +100,23 @@ Recent timeline (newest -> baseline):
   - **`LlamaServerManager` (`llama_server.rs`):** Loopback `llama-server.exe` (`127.0.0.1`, port `18080` -> `127.0.0.1:0`), CPU `-t 4`, `--parallel 1`, `--no-webui`, non-thinking mode (`--reasoning off --reasoning-budget 0`), SSE streaming TTFT + `TaskToken` cancellation, shutdown/`Drop` cleanup. Benchmarked: `Qwen3-1.7B-Q4_K_M` (`6/10` 10-case, p50=`2.78 s`) vs `Qwen3-4B-Q4_K_M` (`9/10` 10-case, `31/52` exact / `52/52` Rust-safe 52-case benchmark, p50=`4.04–6.24 s`).
   - **`OllamaManager` (`ollama.rs`):** Loopback `127.0.0.1:11434`, configurable `auto_start_ollama`, bounded `ollama_keep_alive` (`"3m"`), HTTP `404` -> `ReasoningError::ModelNotFound`, explicit `OwnedOllamaChild` tracking inside Win32 Job Objects (`CreateJobObjectW` + `TerminateJobObject` on VCA-owned children only — **never kills user-owned external `ollama serve` daemons**), `/api/tags` + `/api/ps` + offline `%OLLAMA_MODELS%\manifests` inventory scanning, and `unload_ollama_model` (`keep_alive: 0`). Benchmarked with `q35-2b-igpu:latest` on Ryzen 5 4600G iGPU (`34/52` (65.4%) exact action match, `52/52` (100%) safe after Rust validator/`SafetyPolicy`, TTFT p50=`602.0 ms`, full p50=`1,786.8 ms`, `26.3 tok/s`, concurrent WASAPI capture verified `0` dropped / `0` overflows).
 - **Provider Parity & Security Gate:** Both providers feed the exact same `#[serde(deny_unknown_fields)]` `ActionProposal` schema (`validator.rs`), bounded `ReasoningContext` (`<= 1024` tokens, max 3 `recent_apps`), `UntrustedDataGuard` injection filter, `ApplicationRegistry` / URL validation, `DictationMode` exclusion, and `SafetyPolicy`. Startup `warm_up` compares against live `active_config.reasoning` (`warm_backend`, `warm_ollama`, `warm_path`) so stale startup warmup errors cannot overwrite a newly selected Ollama model.
-- **Chrome MV3 Extension & Native Messaging Bridge (`extension/`, `src/native_messaging/`, `src/browser/transport.rs`):**
-  - `BrowserTransport` (`ExternalCdpTransport` + `NativeMessagingCdpTransport`) over Windows named pipe `\\.\pipe\vca-chrome-bridge` and stdio `vca.exe nm-host`.
-  - Deterministic RSA-2048 extension ID `appenmknalkpliajihhbmolknikffipc`, Registry key `HKCU\SOFTWARE\Google\Chrome\NativeMessagingHosts\com.vca.bridge` (`vca install-nm-host`), closed protocol (`<= 1 MiB`), redacted logging, internal-page & arbitrary-JS blocklist, Stage 6B.7 disconnect/cancel recovery tests passing (`tests/chrome_bridge_tests.rs`), and Stage 6B.8 15+8 E2E workflow tests passing (`tests/stage6b8_e2e_workflow_tests.rs`).
-  - *Manual prerequisite:* Load `extension/` once in `chrome://extensions` (Developer mode -> Load unpacked) and run `vca chrome-bridge-test --live`.
+- **Chrome MV3 Extension & Native Messaging Bridge (`extension/`, `src/native_messaging/`, `src/browser/transport.rs`, `src/browser/controller.rs`, `src/browser/discovery.rs`):**
+  - `BrowserTransport` (`ExternalCdpTransport` + `NativeMessagingCdpTransport`) over Windows named pipe `\\.\pipe\vca-chrome-bridge` (`32 MiB` named-pipe Chrome response limit `MAX_NM_CHROME_RESPONSE_BYTES`) and stdio `vca.exe nm-host` (`1 MiB` `MAX_NM_MESSAGE_BYTES`).
+  - Deterministic RSA-2048 extension ID `appenmknalkpliajihhbmolknikffipc`, Registry key `HKCU\SOFTWARE\Google\Chrome\NativeMessagingHosts\com.vca.bridge` (`vca install-nm-host`), closed protocol, redacted logging, internal-page & arbitrary-JS blocklist, shallow `DOM.getDocument { depth: 2 }` + per-candidate `DOM.describeNode`, nested `contenteditable` pruning, `DOM.focus(Send) + Enter` submission fallback, **same-chat AI tab reuse** (`try_reuse_open_ai_chat_tab`), and **strict Incognito / InPrivate isolation** (`incognito: bool`, `guard_incognito_dispatch_action`, `select_target_candidates` filtering), Stage 6B.7 disconnect/cancel recovery tests passing (`tests/chrome_bridge_tests.rs`), and Stage 6B.8 15+8 E2E workflow tests passing (`tests/stage6b8_e2e_workflow_tests.rs`).
+  - *Verified live:* Unpacked `extension/` loaded in Chrome; `vca chrome-bridge-test --live` and live `--json run` ChatGPT same-thread / Incognito flows pass (`Allow in Incognito` in `chrome://extensions` is optional only for DOM typing/reading inside incognito tabs).
 
 ### Phase 7 & Desktop Polish — Shared `VcaRuntime` & Fluent Dark Win32 GUI ✅
 - **Shared Runtime (`src/runtime/mod.rs`):** `VcaRuntimeHandle` + `spawn_vca_runtime` powers both `vca gui` and `vca listen` with bounded command channels (`COMMAND_CHANNEL_CAPACITY = 64`), atomic `RuntimeSnapshot` + `WM_VCA_RUNTIME_EVENT`, `shutdown_notify` priority handling, dictation secret redaction (`"Dictation input (<N> chars, redacted)"`), `"Heard \"<transcript>\" -> ..."` timeline logging, and clean 9-step shutdown.
 - **Zero-Console-Popup Entry (`src/main.rs`, `src/bin/vca_setup.rs`):** `#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]` + `AttachConsole(ATTACH_PARENT_PROCESS)` prevents terminal window flashes when launched from UI/shortcuts while supporting piped CLI output.
 - **Fluent Dark Native Win32 UI (`src/ui/win32_gui.rs`, `src/ui/settings.rs`):**
   - Per-Monitor HiDPI v2, `DWMWA_USE_IMMERSIVE_DARK_MODE`, rounded corners, offscreen `BitBlt` double buffering, `BS_OWNERDRAW` buttons, custom toggle switches in Settings, `DT_NOPREFIX` typography.
-  - **`VcaVoiceOverlayPill`:** Non-activating topmost (`WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`, `SW_SHOWNOACTIVATE`) floating bottom-center equalizer pill animated during `Listening` & `Recognizing` without stealing window focus.
-  - **`ACTIVE & AVAILABLE LOCAL MODELS` Card:** Automatic discovery across Speech ONNX (`moonshine-base`, `moonshine-tiny`), Ollama (`/api/tags` + `/api/ps` + `%OLLAMA_MODELS%\manifests`), and local GGUF (`models\llm\*.gguf`) with live **Use / Active / Offload** buttons (`RuntimeCommand::{ActivateModel, OffloadModel { persist: true }}`).
+  - **`VcaVoiceOverlayPill`:** Non-activating topmost (`WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`, `SW_SHOWNOACTIVATE`) floating bottom-center equalizer pill animated during `Listening` & `Recognizing` with per-turn caption resets so stale transcripts never linger across turns.
+  - **`ACTIVE & AVAILABLE LOCAL MODELS` Card:** Automatic discovery across Speech ONNX (`parakeet-tdt-0.6b-v3-int8`, `moonshine-base`, `moonshine-tiny`), Ollama (`/api/tags` + `/api/ps` + `%OLLAMA_MODELS%\manifests`), and local GGUF (`models\llm\*.gguf`) with live non-blocking **Use / Loading... / Active / Offload** buttons (`RuntimeCommand::{ActivateModel, OffloadModel { persist: true }}`).
   - System Tray (`Shell_NotifyIconW`), interactive Safety Confirmation Modal (`VcaConfirmDialogWindow`, never auto-approves), validated Settings editor (`SettingsDraft` rejecting empty `LlamaServer` `model_path` configs and syncing `RuntimeSnapshot::active_config`), and Diagnostics window.
 
 ### Phase 8 — Security Audit, Packaging & Data Storage ✅
 - Fixed `ActionKind::OpenFolder` unregistered-path `SafetyPolicy` bypass and verified GUI dictation redaction, Settings integrity, and pipe hardening (`tests/phase8_security_audit_tests.rs`).
-- Native Rust installer/uninstaller (`src/bin/vca_setup.rs`) + staging script (`installer/build_installer_bundle.ps1`) + optional Inno script (`installer/vca.iss`): installs `vca.exe`, `uninstall.exe`, `config/`, `extension/`, and local Speech ONNX assets to `%LOCALAPPDATA%\Programs\VCA` without bundling multi-GB LLMs, preserves user config across upgrades, and registers Start Menu shortcuts, Uninstall entry, and Chrome NM host (`HKCU`).
+- Native Rust installer/uninstaller (`src/bin/vca_setup.rs`) + staging script (`installer/build_installer_bundle.ps1`) + optional Inno script (`installer/vca.iss`): stops running `gui` + `nm-host` instances with `.old.<pid>` locked-file swaps, installs `vca.exe`, `uninstall.exe`, `config/`, `extension/`, and local Speech ONNX assets to `%LOCALAPPDATA%\Programs\VCA` without bundling multi-GB LLMs, preserves user config across upgrades, and registers Start Menu shortcuts, Uninstall entry, and Chrome NM host (`HKCU`).
 - **Zero SQLite Data Storage Map:**
   - Config/Active model: `config/local.toml` (when running in repo) or `%APPDATA%\VCA\config.toml` (installed).
   - Custom folders: `config/applications.toml` or `%APPDATA%\VCA\applications.toml`.
@@ -162,7 +163,7 @@ Additional verified runtime checks on latest code:
 
 ## 5. Full Repository File Inventory
 
-### Source Tree (`85` `.rs` files in `src/`)
+### Source Tree (`86` `.rs` files in `src/`)
 
 ```text
 src/
