@@ -21,6 +21,8 @@ struct RawTargetInfo {
     url: String,
     #[serde(default)]
     attached: bool,
+    #[serde(default)]
+    active: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -94,6 +96,7 @@ impl BrowserTargetManager {
                     },
                     target_type: info.target_type,
                     attached: info.attached,
+                    active: info.active,
                 }
             })
             .collect();

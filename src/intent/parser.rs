@@ -312,11 +312,16 @@ fn parse_single_clause(
         let query = if is_reuse_query_phrase(rest_norm) {
             context.active_query.clone().unwrap_or_default()
         } else {
-            let keyword = match dest {
-                AiDestination::Gemini => "gemini",
-                AiDestination::ChatGpt | AiDestination::SearchEngine => "chatgpt",
+            let keywords: &[&str] = match dest {
+                AiDestination::Gemini => &["gemini"],
+                AiDestination::ChatGpt | AiDestination::SearchEngine => {
+                    &["chatgpt", "chat gpt", "chat-gpt"]
+                }
             };
-            extract_original_suffix(clean_raw, keyword)
+            keywords
+                .iter()
+                .filter_map(|kw| extract_original_suffix(clean_raw, kw))
+                .next()
                 .unwrap_or_else(|| rest_norm.trim().to_string())
         };
         let query_opt = (!query.is_empty()).then_some(query.as_str());
@@ -802,34 +807,56 @@ fn parse_single_clause(
     // Compound follow-ups on an AI chat / website tab opened earlier in the chain:
     // - "open chrome then chatgpt ..." (bare destination name without repeating "open")
     // - "... and ask it what day is today" / "... and tell it to summarize this"
-    if in_chain && (active_app.is_some_and(is_browser_id) || is_browser_id(active_browser)) {
-        let bare = clean_target_phrase(&norm);
-        if let Some(dest) = parse_ai_destination_name(&bare) {
-            return Some(vec![ActionKind::NavigateBrowser {
-                url: dest.url_for_query(None),
-                browser_id: active_browser.to_string(),
-            }]);
-        }
-        if let Some(site_url) = well_known_site_url(&bare) {
-            return Some(vec![ActionKind::NavigateBrowser {
-                url: site_url,
-                browser_id: active_browser.to_string(),
-            }]);
+    // Compound and Turn-2 follow-ups on an AI chat / website tab:
+    // - "open chrome then chatgpt ..." (bare destination name without repeating "open")
+    // - "... and ask it what day is today" / "... and tell it to summarize this"
+    // - Standalone Turn 2: "ask it ...", "tell it ...", or "ask <prompt>" / "write <prompt>" while on ChatGPT/Gemini.
+    let browser_context_available =
+        active_app.is_some_and(is_browser_id) || is_browser_id(active_browser);
+    if browser_context_available {
+        if in_chain {
+            let bare = clean_target_phrase(&norm);
+            if let Some(dest) = parse_ai_destination_name(&bare) {
+                return Some(vec![ActionKind::NavigateBrowser {
+                    url: dest.url_for_query(None),
+                    browser_id: active_browser.to_string(),
+                }]);
+            }
+            if let Some(site_url) = well_known_site_url(&bare) {
+                return Some(vec![ActionKind::NavigateBrowser {
+                    url: site_url,
+                    browser_id: active_browser.to_string(),
+                }]);
+            }
         }
 
+        let in_ai_browser_context = matches!(
+            context.active_destination,
+            Some(AiDestination::Gemini | AiDestination::ChatGpt)
+        );
         let raw_prompt_rest = strip_any_prefix(
             clean_raw.trim(),
             &[
                 "ask it ",
+                "ask it,",
                 "tell it ",
+                "tell it,",
                 "prompt it ",
+                "prompt it,",
                 "ask that ",
+                "ask that,",
                 "tell that ",
+                "tell that,",
             ],
         )
         .or_else(|| {
-            if active_app.is_some_and(is_browser_id) {
-                strip_any_prefix(clean_raw.trim(), &["ask ", "prompt "])
+            if (in_chain && active_app.is_some_and(is_browser_id))
+                || (!in_chain && in_ai_browser_context)
+            {
+                strip_any_prefix(
+                    clean_raw.trim(),
+                    &["ask ", "ask,", "prompt ", "prompt,", "write ", "write,"],
+                )
             } else {
                 None
             }
@@ -837,7 +864,7 @@ fn parse_single_clause(
         if let Some(raw_rest) = raw_prompt_rest {
             let trimmed_rest = trim_trailing_sentence_punct(raw_rest)
                 .trim()
-                .trim_start_matches([':', '-'])
+                .trim_start_matches([',', ':', '-', ';'])
                 .trim();
             let without_to = strip_any_prefix(trimmed_rest, &["to "])
                 .filter(|after| !after.trim().is_empty())
@@ -2043,6 +2070,8 @@ fn extract_original_suffix(raw: &str, keyword: &str) -> Option<String> {
     let lower = raw.to_ascii_lowercase();
     let idx = lower.find(keyword)?;
     let rest = raw[idx + keyword.len()..]
+        .trim()
+        .trim_start_matches([',', ':', '-', ';'])
         .trim()
         .trim_end_matches(['.', '!', '?'])
         .trim();
@@ -3477,5 +3506,90 @@ mod tests {
                 supersedes_active: false,
             }
         );
+    }
+
+    #[test]
+    fn parses_turn2_followups_write_in_ai_chain_and_comma_trimmed_suffix() {
+        let reg = test_registry();
+        assert_eq!(
+            extract_original_suffix("Ask ChatGPT, what day is today?", "chatgpt").as_deref(),
+            Some("what day is today")
+        );
+
+        let cold_ctx = TaskContext::default();
+        assert_eq!(
+            DeterministicParser::parse(
+                "Open Chrome then open ChatGPT and write why is the sky blue",
+                false,
+                &cold_ctx,
+                &reg,
+                "chrome",
+            ),
+            ParsedIntent::Actions {
+                actions: vec![
+                    ActionKind::OpenApplication {
+                        app_id: "chrome".to_string(),
+                        args: vec![],
+                    },
+                    ActionKind::NavigateBrowser {
+                        url: "https://chatgpt.com/".to_string(),
+                        browser_id: "chrome".to_string(),
+                    },
+                    ActionKind::WaitForWindow {
+                        app_id: "chrome".to_string(),
+                        timeout_ms: 0,
+                    },
+                    ActionKind::FocusApplication {
+                        app_id: "chrome".to_string(),
+                    },
+                    ActionKind::TypeText {
+                        text: "why is the sky blue".to_string(),
+                        expected_app_id: Some("chrome".to_string()),
+                    },
+                    ActionKind::SubmitPrompt {
+                        expected_app_id: Some("chrome".to_string()),
+                    },
+                ],
+                supersedes_active: false,
+            }
+        );
+
+        // Cold desktop "write ..." without active AI destination remains unresolved for LLM planning.
+        assert!(matches!(
+            DeterministicParser::parse(
+                "Write a short sentence about VCA in notepad",
+                false,
+                &cold_ctx,
+                &reg,
+                "chrome",
+            ),
+            ParsedIntent::Unresolved { .. }
+        ));
+
+        // Standalone Turn-2 follow-ups type directly into the active AI tab without reloading.
+        let mut active_ctx = TaskContext::default();
+        active_ctx.active_destination = Some(AiDestination::ChatGpt);
+        for (phrase, expected_text) in [
+            ("Ask it, what day is today?", "what day is today"),
+            ("Ask why the sky is blue", "why the sky is blue"),
+            ("Write explain async Rust", "explain async Rust"),
+        ] {
+            assert_eq!(
+                DeterministicParser::parse(phrase, false, &active_ctx, &reg, "chrome"),
+                ParsedIntent::Actions {
+                    actions: vec![
+                        ActionKind::TypeText {
+                            text: expected_text.to_string(),
+                            expected_app_id: Some("chrome".to_string()),
+                        },
+                        ActionKind::SubmitPrompt {
+                            expected_app_id: Some("chrome".to_string()),
+                        },
+                    ],
+                    supersedes_active: false,
+                },
+                "failed for Turn-2 follow-up `{phrase}`"
+            );
+        }
     }
 }

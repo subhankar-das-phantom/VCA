@@ -622,12 +622,46 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                     .resolve_app(app_id)
                     .ok_or_else(|| AutomationError::ApplicationNotFound(app_id.clone()))?;
                 let query = app.to_window_query(None);
-                let found = self
-                    .platform
-                    .find_window(&query)?
-                    .ok_or_else(|| AutomationError::WindowNotFound(app.display_name.clone()))?;
+                let nm_browser_active = self.is_native_messaging_browser_ready(app_id, token).await;
 
-                let focused = self.platform.focus_window(found.hwnd)?;
+                let found = match self.platform.find_window(&query)? {
+                    Some(w) => w,
+                    None if nm_browser_active => {
+                        let now = Instant::now();
+                        record.timestamps.native_api_returned_at = Some(now);
+                        record.timestamps.app_ready_at = Some(now);
+                        return Ok((
+                            format!("Focused {} extension session", app.display_name),
+                            VerificationStatus::DispatchedOnly {
+                                detail: "Chrome Native Messaging session active (Win32 window unavailable)"
+                                    .to_string(),
+                            },
+                        ));
+                    }
+                    None => {
+                        return Err(
+                            AutomationError::WindowNotFound(app.display_name.clone()).into()
+                        );
+                    }
+                };
+
+                let focused = match self.platform.focus_window(found.hwnd) {
+                    Ok(w) => w,
+                    Err(_) if nm_browser_active => {
+                        let now = Instant::now();
+                        record.timestamps.native_api_returned_at = Some(now);
+                        record.timestamps.app_ready_at = Some(now);
+                        return Ok((
+                            format!("Focused {} extension session", app.display_name),
+                            VerificationStatus::DispatchedOnly {
+                                detail:
+                                    "Chrome Native Messaging session active (focus lock deferred)"
+                                        .to_string(),
+                            },
+                        ));
+                    }
+                    Err(err) => return Err(err.into()),
+                };
                 let now = Instant::now();
                 record.timestamps.native_api_returned_at = Some(now);
                 record.timestamps.app_ready_at = Some(now);
@@ -982,12 +1016,16 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                     .resolve_app(app_id)
                     .ok_or_else(|| AutomationError::ApplicationNotFound(app_id.clone()))?;
                 let query = app.to_window_query(None);
-                let effective_timeout = if *timeout_ms == 0 {
+                let nm_browser_active = self.is_native_messaging_browser_ready(app_id, token).await;
+                let mut effective_timeout = if *timeout_ms == 0 {
                     self.general.window_wait_timeout_ms
                 } else {
                     *timeout_ms
                 };
-                let ready = WindowReadinessTracker::wait_for_ready(
+                if nm_browser_active {
+                    effective_timeout = effective_timeout.min(150);
+                }
+                let ready = match WindowReadinessTracker::wait_for_ready(
                     self.platform.as_ref(),
                     &query,
                     effective_timeout,
@@ -995,10 +1033,24 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                     token,
                 )
                 .await
-                .map_err(|err| match err {
-                    AutomationError::UiaCancelled(msg) => ExecutionError::Cancelled(msg),
-                    other => ExecutionError::Automation(other),
-                })?;
+                {
+                    Ok(ready) => ready,
+                    Err(AutomationError::WaitTimeout { .. }) if nm_browser_active => {
+                        let now = Instant::now();
+                        record.timestamps.native_api_returned_at = Some(now);
+                        record.timestamps.app_ready_at = Some(now);
+                        return Ok((
+                            format!("Window ready: {} (extension session)", app.display_name),
+                            VerificationStatus::Verified {
+                                detail: "Chrome Native Messaging session active".to_string(),
+                            },
+                        ));
+                    }
+                    Err(AutomationError::UiaCancelled(msg)) => {
+                        return Err(ExecutionError::Cancelled(msg));
+                    }
+                    Err(other) => return Err(ExecutionError::Automation(other)),
+                };
                 let now = Instant::now();
                 record.timestamps.native_api_returned_at = Some(now);
                 record.timestamps.app_ready_at = Some(now);
@@ -1026,6 +1078,16 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                 text,
                 expected_app_id,
             } => {
+                if let Some(ref bc) = self.browser {
+                    let _ = self
+                        .try_auto_connect_browser_for_action(
+                            bc,
+                            expected_app_id.as_deref(),
+                            registry,
+                            token,
+                        )
+                        .await;
+                }
                 if let Some(ref bc) = self.browser
                     && bc.is_active_session_for(expected_app_id.as_deref()).await
                     && (expected_app_id.is_some() || !self.foreground_is_non_browser())
@@ -1076,7 +1138,20 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
             } => {
                 if let Some(ref bc) = self.browser
                     && chord.modifiers.is_empty()
+                {
+                    let _ = self
+                        .try_auto_connect_browser_for_action(
+                            bc,
+                            expected_app_id.as_deref(),
+                            registry,
+                            token,
+                        )
+                        .await;
+                }
+                if let Some(ref bc) = self.browser
+                    && chord.modifiers.is_empty()
                     && bc.is_active_session_for(expected_app_id.as_deref()).await
+                    && (expected_app_id.is_some() || !self.foreground_is_non_browser())
                 {
                     self.verify_browser_foreground_guard(bc, expected_app_id.as_deref(), registry)
                         .await?;
@@ -1108,15 +1183,49 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
             }
 
             ActionKind::SubmitPrompt { expected_app_id } => {
+                if let Some(ref bc) = self.browser {
+                    let _ = self
+                        .try_auto_connect_browser_for_action(
+                            bc,
+                            expected_app_id.as_deref(),
+                            registry,
+                            token,
+                        )
+                        .await;
+                }
                 if let Some(ref bc) = self.browser
                     && bc.is_active_session_for(expected_app_id.as_deref()).await
+                    && (expected_app_id.is_some() || !self.foreground_is_non_browser())
                 {
                     self.verify_browser_foreground_guard(bc, expected_app_id.as_deref(), registry)
                         .await?;
+                    if bc.transport_kind().await
+                        == Some(crate::browser::BrowserTransportKind::NativeMessagingExtension)
+                    {
+                        let target_id = expected_app_id.as_deref().unwrap_or("chrome");
+                        self.best_effort_focus_browser_window(target_id, registry, None);
+                    }
+                    // Let React/ProseMirror/Quill flush inserted text before Enter, then click Send
+                    // if the composer still holds an enabled Submit/Send button.
+                    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
                     let res = bc
                         .press_key("Enter", token)
                         .await
                         .map_err(map_browser_err)?;
+                    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                    if let Some(send_res) = bc
+                        .click_send_button_if_ready(token)
+                        .await
+                        .map_err(map_browser_err)?
+                    {
+                        record.timestamps.native_api_returned_at = Some(Instant::now());
+                        return Ok((
+                            "Submitted browser prompt via Send button".to_string(),
+                            VerificationStatus::Verified {
+                                detail: send_res.detail,
+                            },
+                        ));
+                    }
                     record.timestamps.native_api_returned_at = Some(Instant::now());
                     return Ok((
                         "Submitted browser prompt via Enter".to_string(),
@@ -1204,10 +1313,14 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                     .and_then(|p| p.app_id.clone());
                 if expected_app.is_none()
                     && let Some(ref bc) = self.browser
-                    && let Some(active) = bc.active_browser().await
                     && !self.foreground_is_non_browser()
                 {
-                    expected_app = Some(active.app_id().to_string());
+                    let _ = self
+                        .try_auto_connect_browser_for_action(bc, None, registry, token)
+                        .await;
+                    if let Some(active) = bc.active_browser().await {
+                        expected_app = Some(active.app_id().to_string());
+                    }
                 }
                 let editable_hint = is_editable_target_hint(target);
                 let (op, hint) = if editable_hint {
@@ -1426,6 +1539,11 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
 
             ActionKind::Scroll { direction, amount } => {
                 let desktop_in_foreground = self.foreground_is_non_browser();
+                if !desktop_in_foreground && let Some(ref bc) = self.browser {
+                    let _ = self
+                        .try_auto_connect_browser_for_action(bc, None, registry, token)
+                        .await;
+                }
                 if !desktop_in_foreground
                     && let Some(ref bc) = self.browser
                     && bc.is_active_session_for(None).await
@@ -1502,6 +1620,9 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
 
             ActionKind::ReadPage { max_chars } => {
                 let bc = self.require_browser_controller()?;
+                let _ = self
+                    .try_auto_connect_browser_for_action(bc, Some("chrome"), registry, token)
+                    .await;
                 let (res, _quarantined) = bc
                     .read_page(*max_chars, token)
                     .await
@@ -1928,7 +2049,7 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                 if let Some(ref query) = expected
                     && !query.matches(&fg)
                 {
-                    if is_nm && fg.process_name.eq_ignore_ascii_case("vca.exe") {
+                    if is_nm && crate::interaction::coordinator::is_vca_process(&fg.process_name) {
                         // Native Messaging operates directly on the extension-verified tab without OS SendInput;
                         // if VCA's own UI still holds focus after clicking Run, raise Chrome best-effort.
                         if let Some(id) = resolved_id {
@@ -2021,7 +2142,58 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
             .flatten()
             .is_some_and(|fg| {
                 !crate::interaction::coordinator::is_browser_process(&fg.process_name)
+                    && !crate::interaction::coordinator::is_vca_process(&fg.process_name)
             })
+    }
+
+    async fn is_native_messaging_browser_ready(&self, app_id: &str, token: &TaskToken) -> bool {
+        let Some(ref bc) = self.browser else {
+            return false;
+        };
+        let Some(kind) = BrowserKind::from_app_id(app_id) else {
+            return false;
+        };
+        (bc.is_active_session_for(Some(app_id)).await
+            || matches!(bc.connect_for_page_action(kind, token).await, Ok(true)))
+            && bc.transport_kind().await
+                == Some(crate::browser::BrowserTransportKind::NativeMessagingExtension)
+    }
+
+    async fn try_auto_connect_browser_for_action(
+        &self,
+        bc: &BrowserController,
+        expected_app_id: Option<&str>,
+        registry: &ApplicationRegistry,
+        token: &TaskToken,
+    ) -> bool {
+        let target_kind = expected_app_id
+            .and_then(BrowserKind::from_app_id)
+            .or_else(|| {
+                let chrome_open = self.has_open_browser_window("chrome", registry)
+                    || self
+                        .platform
+                        .foreground_window()
+                        .ok()
+                        .flatten()
+                        .is_some_and(|fg| {
+                            crate::interaction::coordinator::is_browser_process(&fg.process_name)
+                        });
+                if !self.foreground_is_non_browser() && chrome_open {
+                    Some(BrowserKind::Chrome)
+                } else {
+                    None
+                }
+            });
+        let Some(kind) = target_kind else {
+            return false;
+        };
+        if bc.is_active_session_for(Some(kind.app_id())).await
+            && bc.transport_kind().await
+                != Some(crate::browser::BrowserTransportKind::NativeMessagingExtension)
+        {
+            return true;
+        }
+        matches!(bc.connect_for_page_action(kind, token).await, Ok(true))
     }
 
     async fn ensure_cdp_or_refuse_duplicate_browser(

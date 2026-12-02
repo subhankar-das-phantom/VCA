@@ -1632,18 +1632,31 @@ fn extract_ai_query_if_present(utterance: &str) -> Option<String> {
     let trimmed = aliased.trim();
     let lower = trimmed.to_ascii_lowercase();
     for prefix in [
-        "ask gemini ",
-        "tell gemini ",
-        "prompt gemini ",
-        "ask chatgpt ",
-        "ask chat gpt ",
-        "tell chatgpt ",
-        "tell chat gpt ",
-        "prompt chatgpt ",
-        "prompt chat gpt ",
+        "ask gemini",
+        "tell gemini",
+        "prompt gemini",
+        "ask chatgpt",
+        "ask chat gpt",
+        "ask chat-gpt",
+        "tell chatgpt",
+        "tell chat gpt",
+        "tell chat-gpt",
+        "prompt chatgpt",
+        "prompt chat gpt",
+        "prompt chat-gpt",
     ] {
         if let Some(idx) = lower.find(prefix) {
-            let mut rest = trimmed[idx + prefix.len()..]
+            let after_raw = &trimmed[idx + prefix.len()..];
+            if !after_raw
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_whitespace() || matches!(c, ',' | ':' | '-' | ';'))
+            {
+                continue;
+            }
+            let mut rest = after_raw
+                .trim()
+                .trim_start_matches([',', ':', '-', ';'])
                 .trim()
                 .trim_end_matches(['.', '!', '?'])
                 .trim();
@@ -2432,6 +2445,26 @@ mod tests {
                     expected_app_id: Some("chrome".to_string()),
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn extract_ai_query_handles_parakeet_commas_and_spaced_chat_gpt() {
+        assert_eq!(
+            extract_ai_query_if_present("Ask ChatGPT, what day is today?").as_deref(),
+            Some("what day is today")
+        );
+        assert_eq!(
+            extract_ai_query_if_present("Ask Chat GPT, summarize Rust lifetimes.").as_deref(),
+            Some("summarize Rust lifetimes")
+        );
+        assert_eq!(
+            extract_ai_query_if_present("Tell Gemini, to explain async await!").as_deref(),
+            Some("explain async await")
+        );
+        assert_eq!(
+            extract_ai_query_if_present("Search Rust ownership on ChatGPT").as_deref(),
+            Some("Rust ownership")
         );
     }
 }

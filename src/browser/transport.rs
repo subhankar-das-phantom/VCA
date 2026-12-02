@@ -463,6 +463,7 @@ impl CdpTransport for NativeMessagingCdpTransport {
                             "title": t.title,
                             "url": t.url,
                             "attached": t.session_id.is_some(),
+                            "active": t.active,
                         })
                     })
                     .collect();

@@ -151,6 +151,210 @@ impl BrowserController {
             .and(guard.browser)
     }
 
+    /// Connects or refreshes an active CDP session for standalone page actions (reading, typing,
+    /// clicking, scrolling) without launching a duplicate managed browser or blocking on TCP.
+    pub async fn connect_for_page_action(
+        &self,
+        browser: BrowserKind,
+        token: &TaskToken,
+    ) -> Result<bool, BrowserError> {
+        let (active_kind, transport_kind) = {
+            let guard = self.state.lock().await;
+            let connected = guard
+                .transport
+                .as_ref()
+                .is_some_and(|t| t.connection_state() == BrowserConnectionState::Connected);
+            if connected {
+                (guard.browser, guard.transport_kind)
+            } else {
+                (None, None)
+            }
+        };
+
+        if active_kind == Some(browser) {
+            if transport_kind == Some(BrowserTransportKind::NativeMessagingExtension) {
+                return Ok(self.try_connect_existing(browser, token).await?.is_some());
+            }
+            return Ok(true);
+        }
+
+        if browser == BrowserKind::Chrome && self.native_messaging_pipe.is_some() {
+            return Ok(self.try_connect_native_messaging(token).await?.is_some());
+        }
+
+        Ok(false)
+    }
+
+    /// Checks whether an enabled, visible Send/Submit button is still present after Enter and
+    /// clicks it so rich-text React/ProseMirror/Quill composers submit reliably.
+    pub async fn click_send_button_if_ready(
+        &self,
+        token: &TaskToken,
+    ) -> Result<Option<BrowserOperationResult>, BrowserError> {
+        let (transport, session_id, target) = {
+            let guard = self.state.lock().await;
+            let Some(transport) = guard
+                .transport
+                .as_ref()
+                .filter(|t| t.connection_state() == BrowserConnectionState::Connected)
+                .cloned()
+            else {
+                return Ok(None);
+            };
+            let Some(target) = guard.active_target.clone() else {
+                return Ok(None);
+            };
+            (transport, guard.cdp_session_id.clone(), target)
+        };
+
+        let is_ai_chat_page = {
+            let lower_url = target.url.to_ascii_lowercase();
+            lower_url.contains("chatgpt.com")
+                || lower_url.contains("gemini.google.com")
+                || lower_url.contains("claude.ai")
+                || lower_url.contains("deepseek.com")
+                || lower_url.contains("perplexity.ai")
+        };
+        let btn_hint = BrowserElementHint {
+            query: String::new(),
+            role: Some(crate::browser::models::BrowserElementRole::Button),
+            result_index: None,
+            include_links: false,
+            frame_id: None,
+            allow_password_fields: false,
+        };
+        let max_attempts = if is_ai_chat_page { 4 } else { 1 };
+        let mut selected: Option<(crate::browser::models::BrowserElement, String)> = None;
+
+        for attempt in 0..max_attempts {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            let elements =
+                match crate::browser::discovery::discover_elements_for_hint_with_transport(
+                    transport.as_ref(),
+                    session_id.as_deref(),
+                    &target,
+                    Some(&btn_hint),
+                    Some(token),
+                    self.op_timeout,
+                )
+                .await
+                {
+                    Ok(elems) => elems,
+                    Err(err @ BrowserError::Cancelled(_)) => return Err(err),
+                    Err(err) => {
+                        tracing::warn!(%err, attempt, "click_send_button_if_ready discover_elements failed");
+                        return Ok(None);
+                    }
+                };
+
+            if let Some((send_el, label)) = select_ready_send_button(&elements) {
+                selected = Some((send_el.clone(), label.to_string()));
+                break;
+            }
+
+            // If no enabled Send button is present and a Stop generating/streaming control appeared,
+            // Enter already submitted cleanly.
+            if elements.iter().any(is_stop_generation_button) {
+                tracing::info!(
+                    attempt,
+                    "click_send_button_if_ready observed active Stop control; Enter already submitted"
+                );
+                return Ok(None);
+            }
+
+            let btn_labels: Vec<String> = elements
+                .iter()
+                .filter(|el| el.visible)
+                .map(|el| format!("{}[{}]", el.redacted_label(), el.enabled))
+                .take(12)
+                .collect();
+            tracing::info!(
+                attempt,
+                button_count = elements.len(),
+                buttons = ?btn_labels,
+                "click_send_button_if_ready found no enabled Send button yet"
+            );
+        }
+
+        let Some((send_el, label)) = selected else {
+            return Ok(None);
+        };
+        tracing::info!(
+            target_id = %target.target_id,
+            send_label = %label,
+            frame_id = %send_el.frame_id,
+            rect = ?send_el.rect,
+            "click_send_button_if_ready attempting Send click after Enter"
+        );
+        let hint = BrowserElementHint {
+            query: label,
+            role: Some(crate::browser::models::BrowserElementRole::Button),
+            result_index: None,
+            include_links: false,
+            frame_id: (!send_el.frame_id.is_empty()).then(|| send_el.frame_id.clone()),
+            allow_password_fields: false,
+        };
+
+        let interactor = BrowserInteractor::new(transport.clone(), self.op_timeout);
+        // Prefer DOM.focus + Enter on the Send button first: it activates native/React <button>
+        // controls even when background Chrome tabs throttle compositor frames for dispatchMouseEvent.
+        if let Ok(enter_res) = interactor
+            .activate_element_via_focus_enter(session_id.as_deref(), &target, &hint, token)
+            .await
+        {
+            if !is_ai_chat_page {
+                return Ok(Some(enter_res));
+            }
+            tokio::time::sleep(Duration::from_millis(160)).await;
+            if let Ok(after_elements) =
+                crate::browser::discovery::discover_elements_for_hint_with_transport(
+                    transport.as_ref(),
+                    session_id.as_deref(),
+                    &target,
+                    Some(&btn_hint),
+                    Some(token),
+                    self.op_timeout,
+                )
+                .await
+            {
+                let stop_now = after_elements.iter().any(is_stop_generation_button);
+                let send_still_ready = select_ready_send_button(&after_elements).is_some();
+                if stop_now || !send_still_ready {
+                    tracing::info!(
+                        stop_now,
+                        send_still_ready,
+                        "click_send_button_if_ready submitted via DOM.focus(Send) + Enter"
+                    );
+                    return Ok(Some(enter_res));
+                }
+            }
+        }
+
+        let click_fallback_interactor =
+            BrowserInteractor::new(transport, self.op_timeout.min(Duration::from_millis(1800)));
+        match click_fallback_interactor
+            .click_element(session_id.as_deref(), &target, &hint, token)
+            .await
+        {
+            Ok(res) => Ok(Some(res)),
+            Err(err @ BrowserError::Cancelled(_)) => Err(err),
+            Err(
+                ref err @ (BrowserError::TargetNotFound(_)
+                | BrowserError::ElementNotInteractable { .. }
+                | BrowserError::AmbiguousElement { .. }
+                | BrowserError::StaleElement { .. }
+                | BrowserError::UnexpectedNavigation { .. }
+                | BrowserError::OperationTimeout { .. }),
+            ) => {
+                tracing::warn!(%err, "click_send_button_if_ready click_element returned recoverable error");
+                Ok(None)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
     /// Returns the current managed `BrowserSession` snapshot when active.
     pub async fn session_snapshot(&self) -> Option<BrowserSession> {
         let guard = self.state.lock().await;
@@ -490,7 +694,49 @@ impl BrowserController {
         let transport = Arc::clone(guard.transport.as_ref().expect("checked connected"));
         let targets = BrowserTargetManager::new(Arc::clone(&transport));
 
-        if let Some(target) = guard.active_target.as_ref() {
+        if guard.transport_kind == Some(BrowserTransportKind::NativeMessagingExtension) {
+            match targets.list_targets(Some(token), self.op_timeout).await {
+                Ok(live_targets) => {
+                    let active_web_id = live_targets
+                        .iter()
+                        .find(|t| t.active && is_web_http_url(&t.identity.url))
+                        .map(|t| t.identity.target_id.clone());
+                    if let Some(target) = guard.active_target.as_ref() {
+                        let switched_tab = active_web_id
+                            .as_deref()
+                            .is_some_and(|id| id != target.target_id);
+                        if !switched_tab
+                            && let Some(live) = live_targets
+                                .into_iter()
+                                .find(|t| t.identity.target_id == target.target_id)
+                        {
+                            let identity = live.identity;
+                            guard.active_target = Some(identity.clone());
+                            return Ok(Some(BrowserTab {
+                                tab_id: identity.target_id,
+                                session_id: identity
+                                    .session_id
+                                    .or_else(|| guard.cdp_session_id.clone()),
+                                title: identity.title,
+                                url: identity.url,
+                                origin: identity.origin,
+                                active: true,
+                            }));
+                        }
+                    }
+                    clear_active_tab(guard);
+                }
+                Err(err @ BrowserError::Cancelled(_)) => return Err(err),
+                Err(BrowserError::Disconnected(_)) => {
+                    guard.transport = None;
+                    clear_active_tab(guard);
+                    return Ok(None);
+                }
+                Err(_) => {
+                    clear_active_tab(guard);
+                }
+            }
+        } else if let Some(target) = guard.active_target.as_ref() {
             match targets
                 .verify_target_live(target, Some(token), self.op_timeout)
                 .await
@@ -829,6 +1075,14 @@ impl BrowserController {
     ) -> Result<BrowserOperationResult, BrowserError> {
         let mut guard = self.state.lock().await;
         let (transport, session_id, target) = snapshot_session(&mut guard)?;
+        wake_native_messaging_tab_focus(
+            &transport,
+            guard.transport_kind,
+            Some(&session_id),
+            token,
+            self.op_timeout,
+        )
+        .await;
         let hint = parse_browser_element_hint(hint_query);
         let interactor = BrowserInteractor::new(transport, self.op_timeout);
         let res = interactor
@@ -846,6 +1100,14 @@ impl BrowserController {
     ) -> Result<BrowserOperationResult, BrowserError> {
         let mut guard = self.state.lock().await;
         let (transport, session_id, target) = snapshot_session(&mut guard)?;
+        wake_native_messaging_tab_focus(
+            &transport,
+            guard.transport_kind,
+            Some(&session_id),
+            token,
+            self.op_timeout,
+        )
+        .await;
         let hint = if let Some(raw) = hint_override.map(str::trim).filter(|s| !s.is_empty()) {
             parse_browser_element_hint(raw)
         } else if let Some(ref active) = guard.active_element_hint {
@@ -868,6 +1130,14 @@ impl BrowserController {
     ) -> Result<BrowserOperationResult, BrowserError> {
         let mut guard = self.state.lock().await;
         let (transport, session_id, target) = snapshot_session(&mut guard)?;
+        wake_native_messaging_tab_focus(
+            &transport,
+            guard.transport_kind,
+            Some(&session_id),
+            token,
+            self.op_timeout,
+        )
+        .await;
         let hint = parse_browser_element_hint(target_phrase);
         let interactor = BrowserInteractor::new(transport, self.op_timeout);
         let res = interactor
@@ -886,6 +1156,14 @@ impl BrowserController {
     ) -> Result<BrowserOperationResult, BrowserError> {
         let mut guard = self.state.lock().await;
         let (transport, session_id, target) = snapshot_session(&mut guard)?;
+        wake_native_messaging_tab_focus(
+            &transport,
+            guard.transport_kind,
+            Some(&session_id),
+            token,
+            self.op_timeout,
+        )
+        .await;
         let interactor = BrowserInteractor::new(transport, self.op_timeout);
         interactor
             .press_key(Some(&session_id), &target, key, token)
@@ -1068,6 +1346,46 @@ pub fn parse_browser_element_hint(raw: &str) -> BrowserElementHint {
     }
 }
 
+async fn wake_native_messaging_tab_focus(
+    transport: &Arc<dyn CdpTransport>,
+    transport_kind: Option<BrowserTransportKind>,
+    session_id: Option<&str>,
+    token: &TaskToken,
+    timeout: Duration,
+) {
+    if transport_kind != Some(BrowserTransportKind::NativeMessagingExtension) {
+        return;
+    }
+    let quick = timeout.min(Duration::from_millis(800));
+    let _ = transport
+        .send_command(
+            session_id,
+            "Target.activateTarget",
+            serde_json::json!({}),
+            Some(token),
+            quick,
+        )
+        .await;
+    let _ = transport
+        .send_command(
+            session_id,
+            "Page.bringToFront",
+            serde_json::json!({}),
+            Some(token),
+            quick,
+        )
+        .await;
+    let _ = transport
+        .send_command(
+            session_id,
+            "Emulation.setFocusEmulationEnabled",
+            serde_json::json!({ "enabled": true }),
+            Some(token),
+            quick,
+        )
+        .await;
+}
+
 fn clear_active_tab(guard: &mut ControllerState) {
     guard.cdp_session_id = None;
     guard.active_target = None;
@@ -1162,9 +1480,95 @@ fn push_unique_candidate<'a>(
     }
 }
 
+fn select_ready_send_button(
+    elements: &[crate::browser::models::BrowserElement],
+) -> Option<(&crate::browser::models::BrowserElement, &str)> {
+    elements
+        .iter()
+        .filter(|el| {
+            el.role == crate::browser::models::BrowserElementRole::Button
+                && el.enabled
+                && el.visible
+                && el.rect.is_none_or(|r| r.2 > 1.0 && r.3 > 1.0)
+        })
+        .filter_map(|el| {
+            let label = if !el.name.trim().is_empty() {
+                el.name.trim()
+            } else if !el.text.trim().is_empty() {
+                el.text.trim()
+            } else {
+                el.placeholder.trim()
+            };
+            let score = score_send_button_label(label)?;
+            let y_bias = el.rect.map_or(0_i64, |r| r.1 as i64);
+            Some((score, y_bias, el, label))
+        })
+        .max_by_key(|(score, y_bias, _, _)| (*score, *y_bias))
+        .map(|(_, _, el, label)| (el, label))
+}
+
+fn score_send_button_label(raw: &str) -> Option<u8> {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty()
+        || [
+            "stop",
+            "cancel",
+            "resend",
+            "regenerate",
+            "feedback",
+            "voice",
+            "microphone",
+            "mic",
+            "dictate",
+            "attach",
+            "upload",
+            "file",
+            "new chat",
+            "share",
+            "copy",
+            "edit",
+            "menu",
+            "settings",
+            "search",
+            "more",
+        ]
+        .iter()
+        .any(|bad| lower.contains(bad))
+    {
+        return None;
+    }
+
+    match lower.as_str() {
+        "send prompt" | "send message" => Some(4),
+        "send" => Some(3),
+        "submit prompt" | "submit" => Some(2),
+        _ if lower.starts_with("send ") => Some(1),
+        _ => None,
+    }
+}
+
+fn is_stop_generation_button(el: &crate::browser::models::BrowserElement) -> bool {
+    if !el.enabled || !el.visible {
+        return false;
+    }
+    let name_lower = el.name.trim().to_ascii_lowercase();
+    let text_lower = el.text.trim().to_ascii_lowercase();
+    [name_lower.as_str(), text_lower.as_str()]
+        .into_iter()
+        .any(|s| s == "stop" || s.starts_with("stop "))
+}
+
 fn select_target_candidates(targets: &[BrowserTarget]) -> Vec<&BrowserTarget> {
     let mut out = Vec::with_capacity(targets.len());
     let mut seen = HashSet::with_capacity(targets.len());
+
+    // Tier 0: The user's currently active HTTP/HTTPS browser tab always comes first,
+    // even if the VCA extension already left a debugger session attached to it.
+    for t in targets.iter().rev() {
+        if t.active && is_web_http_url(&t.identity.url) {
+            push_unique_candidate(&mut out, &mut seen, t);
+        }
+    }
 
     // Tier 1: unattached http/https pages; try newest (last) and first before middle tabs
     // because Chrome lists older sleeping Memory Saver tabs alongside recently active tabs.
@@ -1296,6 +1700,7 @@ mod tests {
             },
             target_type: "page".to_string(),
             attached,
+            active: false,
         }
     }
 
@@ -1629,5 +2034,129 @@ mod tests {
                 .as_deref(),
             Some("tab-remaining")
         );
+    }
+
+    #[test]
+    fn select_target_candidates_prioritizes_active_web_tab_even_when_attached() {
+        let mut active_chatgpt = make_target("137750795", "https://chatgpt.com/", true);
+        active_chatgpt.active = true;
+        let bg_callback = make_target("137750792", "http://localhost:57269/auth/callback", false);
+        let bg_other = make_target("137750789", "https://example.com/", false);
+        let targets = vec![bg_other, bg_callback, active_chatgpt];
+
+        let ordered_ids: Vec<&str> = select_target_candidates(&targets)
+            .into_iter()
+            .map(|t| t.identity.target_id.as_str())
+            .collect();
+
+        assert_eq!(ordered_ids[0], "137750795");
+    }
+
+    #[tokio::test]
+    async fn click_send_button_if_ready_clicks_enabled_send_and_ignores_stop() {
+        let transport = Arc::new(MockCdpTransport::new());
+        transport.set_handler(|_sid, method, params| match method {
+            "Accessibility.getFullAXTree" => Ok(json!({
+                "nodes": [
+                    {
+                        "nodeId": "1",
+                        "role": { "value": "button" },
+                        "name": { "value": "Use voice mode" },
+                        "backendDOMNodeId": 201,
+                        "frameId": "main"
+                    },
+                    {
+                        "nodeId": "2",
+                        "role": { "value": "button" },
+                        "name": { "value": "Send" },
+                        "backendDOMNodeId": 202,
+                        "frameId": "main"
+                    }
+                ]
+            })),
+            "DOM.getDocument" => Ok(json!({
+                "root": {
+                    "nodeId": 1,
+                    "backendNodeId": 1,
+                    "documentURL": "https://chatgpt.com/",
+                    "frameId": "main",
+                    "children": [
+                        { "backendNodeId": 201, "localName": "button", "attributes": [] },
+                        { "backendNodeId": 202, "localName": "button", "attributes": [] }
+                    ]
+                }
+            })),
+            "DOM.describeNode" => Ok(json!({
+                "node": {
+                    "localName": "button",
+                    "attributes": []
+                }
+            })),
+            "DOM.getBoxModel" => {
+                let b_id = params["backendNodeId"].as_i64().unwrap_or(0);
+                let y = if b_id == 202 { 372.0 } else { 300.0 };
+                Ok(json!({
+                    "model": { "content": [1335.0, y, 1371.0, y, 1371.0, y + 36.0, 1335.0, y + 36.0] }
+                }))
+            }
+            "DOM.getContentQuads" => {
+                let b_id = params["backendNodeId"].as_i64().unwrap_or(0);
+                let y = if b_id == 202 { 372.0 } else { 300.0 };
+                Ok(json!({
+                    "quads": [[1335.0, y, 1371.0, y, 1371.0, y + 36.0, 1335.0, y + 36.0]]
+                }))
+            }
+            "Target.getTargetInfo" => Ok(json!({
+                "targetInfo": {
+                    "targetId": "tab-chat",
+                    "type": "page",
+                    "title": "ChatGPT",
+                    "url": "https://chatgpt.com/"
+                }
+            })),
+            "Target.getTargets" => Ok(json!({
+                "targetInfos": [{
+                    "targetId": "tab-chat",
+                    "type": "page",
+                    "title": "ChatGPT",
+                    "url": "https://chatgpt.com/",
+                    "attached": true,
+                    "active": true
+                }]
+            })),
+            "DOM.scrollIntoViewIfNeeded" => Ok(json!({})),
+            "DOM.focus" => Ok(json!({})),
+            "Input.dispatchKeyEvent" => Ok(json!({})),
+            "Input.dispatchMouseEvent" => Ok(json!({})),
+            other => panic!("unexpected CDP method '{other}'"),
+        });
+
+        let controller = BrowserController::for_transport(
+            BrowserKind::Chrome,
+            Arc::clone(&transport) as Arc<dyn CdpTransport>,
+            BrowserTargetIdentity {
+                target_id: "tab-chat".to_string(),
+                session_id: Some("sid-chat".to_string()),
+                origin: "https://chatgpt.com".to_string(),
+                url: "https://chatgpt.com/".to_string(),
+                title: "ChatGPT".to_string(),
+            },
+            Some("sid-chat".to_string()),
+            Duration::from_secs(2),
+        );
+
+        let cancel = CancellationController::new();
+        let token = cancel.begin_task(None);
+        let clicked = controller
+            .click_send_button_if_ready(&token)
+            .await
+            .expect("send fallback should succeed")
+            .expect("Send button should be clicked");
+        assert!(clicked.detail.contains("Send") || clicked.matched_element.is_some());
+
+        let cmds = transport.take_commands();
+        assert!(cmds.iter().any(|(_, m, _)| m == "DOM.focus"));
+        assert!(cmds.iter().any(|(_, m, _)| m == "Input.dispatchKeyEvent"));
+        assert!(cmds.iter().any(|(_, m, _)| m == "Input.dispatchMouseEvent"));
     }
 }

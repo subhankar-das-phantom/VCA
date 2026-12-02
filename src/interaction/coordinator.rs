@@ -149,16 +149,32 @@ impl<P: PlatformAutomation> InteractionCoordinator<P> {
 
         // With no explicit expected_app_id, inspect the active OS foreground window:
         // if a non-browser desktop app or modal dialog (e.g. Notepad Save dialog) is focused,
-        // never route desktop interactions to CDP.
+        // never route desktop interactions to CDP (except VCA's own overlay UI when Chrome is live).
         if let Ok(Some(fg)) = self.platform.foreground_window() {
             if !is_browser_process(&fg.process_name) {
+                if is_vca_process(&fg.process_name) {
+                    let chrome_open = bc.is_active_session_for(None).await
+                        || self.platform.enumerate_windows().ok().is_some_and(|wins| {
+                            wins.iter()
+                                .any(|w| w.is_visible && is_browser_process(&w.process_name))
+                        });
+                    if chrome_open
+                        && (matches!(
+                            bc.connect_for_page_action(BrowserKind::Chrome, &request.context.token)
+                                .await,
+                            Ok(true)
+                        ) || bc.is_active_session_for(None).await)
+                    {
+                        return Box::new(BrowserCdpBackend::new(Arc::clone(bc)));
+                    }
+                }
                 return Box::new(NativeUiaBackend::new(Arc::clone(&self.platform)));
             }
-            if !bc.is_active_session_for(None).await
-                && let Some(kind) = browser_kind_from_process(&fg.process_name)
+            if let Some(kind) = browser_kind_from_process(&fg.process_name)
                 && matches!(
-                    bc.try_connect_existing(kind, &request.context.token).await,
-                    Ok(Some(_))
+                    bc.connect_for_page_action(kind, &request.context.token)
+                        .await,
+                    Ok(true)
                 )
             {
                 return Box::new(BrowserCdpBackend::new(Arc::clone(bc)));
@@ -197,4 +213,9 @@ pub(crate) fn is_browser_process(process_name: &str) -> bool {
         || lower.contains("msedge")
         || lower.contains("firefox")
         || lower.contains("brave")
+}
+
+pub(crate) fn is_vca_process(process_name: &str) -> bool {
+    let lower = process_name.trim().to_ascii_lowercase();
+    lower == "vca.exe" || lower == "vca"
 }

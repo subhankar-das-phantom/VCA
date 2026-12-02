@@ -237,6 +237,9 @@ pub(crate) async fn discover_elements_for_hint_with_transport(
         if !tentative_interactive {
             continue;
         }
+        if is_nested_contenteditable_text_child(ax, dom_meta.as_ref(), &ax_by_id) {
+            continue;
+        }
 
         // Fast pre-filter when resolving/waiting for a specific hint (e.g. empty hint looking
         // exclusively for an editable prompt input on large SPAs like Gemini/ChatGPT) so we avoid
@@ -306,6 +309,10 @@ pub(crate) async fn discover_elements_for_hint_with_transport(
                     dom_meta = Some(meta);
                 }
             }
+        }
+
+        if is_nested_contenteditable_text_child(ax, dom_meta.as_ref(), &ax_by_id) {
+            continue;
         }
 
         let mut box_rect: Option<(f64, f64, f64, f64)> = None;
@@ -1142,13 +1149,16 @@ fn is_candidate_ax_node(ax: &AxNodeInfo, dom: Option<&DomNodeMeta>) -> bool {
     let role_lower = ax.raw_role.trim().to_ascii_lowercase();
     if matches!(
         role_lower.as_str(),
+        "statictext" | "inlinetextbox" | "linebreak"
+    ) {
+        return false;
+    }
+    if matches!(
+        role_lower.as_str(),
         "" | "none"
             | "rootwebarea"
             | "webarea"
             | "document"
-            | "statictext"
-            | "inlinetextbox"
-            | "linebreak"
             | "generic"
             | "genericcontainer"
             | "paragraph"
@@ -1183,6 +1193,52 @@ fn is_candidate_ax_node(ax: &AxNodeInfo, dom: Option<&DomNodeMeta>) -> bool {
     }
 
     ax.focusable && (!ax.name.trim().is_empty() || dom.is_some_and(|d| !d.tag.is_empty()))
+}
+
+fn is_nested_contenteditable_text_child(
+    ax: &AxNodeInfo,
+    dom: Option<&DomNodeMeta>,
+    ax_by_id: &HashMap<&str, &AxNodeInfo>,
+) -> bool {
+    if let Some(d) = dom {
+        if matches!(
+            d.tag.as_str(),
+            "input" | "textarea" | "select" | "button" | "a"
+        ) || d.attributes.contains_key("contenteditable")
+        {
+            return false;
+        }
+        if !matches!(d.tag.as_str(), "#text" | "p" | "span" | "br" | "div") {
+            return false;
+        }
+    } else {
+        let role_lower = ax.raw_role.trim().to_ascii_lowercase();
+        if !matches!(
+            role_lower.as_str(),
+            "statictext" | "inlinetextbox" | "paragraph" | "generic" | "genericcontainer"
+        ) {
+            return false;
+        }
+    }
+
+    let mut cur_parent = ax.parent_id.as_deref();
+    for _ in 0..8 {
+        let Some(pid) = cur_parent else {
+            break;
+        };
+        let Some(parent) = ax_by_id.get(pid) else {
+            break;
+        };
+        let parent_role = parent.raw_role.trim().to_ascii_lowercase();
+        if matches!(parent_role.as_str(), "rootwebarea" | "webarea" | "document") {
+            break;
+        }
+        if parent.editable {
+            return true;
+        }
+        cur_parent = parent.parent_id.as_deref();
+    }
+    false
 }
 
 fn is_likely_editable_role(raw_role: &str) -> bool {
@@ -2796,5 +2852,116 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, BrowserError::CrossOriginBlocked { .. }));
+    }
+
+    #[tokio::test]
+    async fn prunes_nested_p_and_text_inside_contenteditable_composer() {
+        let mock = Arc::new(MockCdpTransport::new());
+        mock.push_response(
+            "Accessibility.getFullAXTree",
+            Ok(json!({
+                "nodes": [
+                    {
+                        "nodeId": "root",
+                        "role": { "value": "RootWebArea" },
+                        "childIds": ["composer"]
+                    },
+                    {
+                        "nodeId": "composer",
+                        "parentId": "root",
+                        "role": { "value": "generic" },
+                        "name": { "value": "Ask anything" },
+                        "backendDOMNodeId": 100,
+                        "frameId": "main",
+                        "editable": true,
+                        "focusable": true,
+                        "childIds": ["inner_p"],
+                        "properties": [
+                            { "name": "editable", "value": { "value": "richtext" } },
+                            { "name": "focusable", "value": { "value": true } }
+                        ]
+                    },
+                    {
+                        "nodeId": "inner_p",
+                        "parentId": "composer",
+                        "role": { "value": "paragraph" },
+                        "name": { "value": "" },
+                        "backendDOMNodeId": 101,
+                        "frameId": "main",
+                        "editable": true,
+                        "childIds": ["inner_text"],
+                        "properties": [
+                            { "name": "editable", "value": { "value": "richtext" } }
+                        ]
+                    },
+                    {
+                        "nodeId": "inner_text",
+                        "parentId": "inner_p",
+                        "role": { "value": "StaticText" },
+                        "name": { "value": "hello" },
+                        "backendDOMNodeId": 102,
+                        "frameId": "main",
+                        "editable": true
+                    }
+                ]
+            })),
+        );
+        mock.push_response(
+            "DOM.getDocument",
+            Ok(json!({
+                "root": {
+                    "nodeId": 1,
+                    "backendNodeId": 1,
+                    "documentURL": "https://chatgpt.com/",
+                    "frameId": "main",
+                    "children": [
+                        {
+                            "backendNodeId": 100,
+                            "localName": "div",
+                            "attributes": ["id", "prompt-textarea", "contenteditable", "true"],
+                            "children": [
+                                {
+                                    "backendNodeId": 101,
+                                    "localName": "p",
+                                    "attributes": [],
+                                    "children": [
+                                        { "backendNodeId": 102, "nodeName": "#text", "localName": "" }
+                                    ]
+                                }
+                            ]
+                        }
+                    ]
+                }
+            })),
+        );
+        mock.push_response(
+            "DOM.getBoxModel",
+            Ok(json!({
+                "model": { "content": [200.0, 500.0, 800.0, 500.0, 800.0, 560.0, 200.0, 560.0] }
+            })),
+        );
+
+        let discovery = BrowserElementDiscovery::new(mock);
+        let target = BrowserTargetIdentity {
+            target_id: "tab-1".to_string(),
+            session_id: Some("sess-1".to_string()),
+            origin: "https://chatgpt.com".to_string(),
+            url: "https://chatgpt.com/".to_string(),
+            title: "ChatGPT".to_string(),
+        };
+        let elements = discovery
+            .discover_elements(Some("sess-1"), &target, None, Duration::from_secs(1))
+            .await
+            .expect("discovery should succeed");
+
+        let editable: Vec<_> = elements.iter().filter(|e| e.editable).collect();
+        assert_eq!(
+            editable.len(),
+            1,
+            "expected single composer, got {:?}",
+            editable
+        );
+        assert_eq!(editable[0].backend_node_id, 100);
+        assert!(editable[0].editable);
     }
 }

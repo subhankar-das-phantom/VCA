@@ -73,17 +73,8 @@ impl BrowserInteractor {
             .prepare_verified_element(session_id, expected_target, hint, token)
             .await?;
 
-        check_token(token, "before DOM.focus in focus_element")?;
-        self.transport
-            .send_command(
-                session_id,
-                "DOM.focus",
-                json!({ "backendNodeId": revalidated.backend_node_id }),
-                Some(token),
-                self.op_timeout,
-            )
-            .await
-            .map_err(|err| map_dom_interaction_error(&revalidated, err))?;
+        self.focus_dom_backend_node(session_id, &revalidated, "in focus_element", token)
+            .await?;
 
         let label = revalidated.redacted_label();
         info!(
@@ -273,6 +264,70 @@ impl BrowserInteractor {
             verified: true,
             detail: format!("Clicked '{label}' at ({x:.1}, {y:.1})"),
         })
+    }
+
+    /// Focuses a verified button element via `DOM.focus` and dispatches `Enter` so HTML/React
+    /// submit buttons trigger natively even when `Input.dispatchMouseEvent` compositor acks stall.
+    pub async fn activate_element_via_focus_enter(
+        &self,
+        session_id: Option<&str>,
+        expected_target: &BrowserTargetIdentity,
+        hint: &BrowserElementHint,
+        token: &TaskToken,
+    ) -> Result<BrowserOperationResult, BrowserError> {
+        let started = Instant::now();
+        let (live_target, revalidated) = self
+            .prepare_verified_element(session_id, expected_target, hint, token)
+            .await?;
+
+        self.focus_dom_backend_node(
+            session_id,
+            &revalidated,
+            "in activate_element_via_focus_enter",
+            token,
+        )
+        .await?;
+        let key_res = self
+            .press_key(session_id, &live_target, "Enter", token)
+            .await?;
+
+        let label = revalidated.redacted_label();
+        info!(
+            target_id = %live_target.target_id,
+            element = %label,
+            "activated browser button via CDP DOM.focus + Enter"
+        );
+
+        Ok(BrowserOperationResult {
+            operation: "activate_element_enter".to_string(),
+            tab: key_res.tab,
+            matched_element: Some(revalidated),
+            page_text: None,
+            elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+            verified: true,
+            detail: format!("Activated '{label}' via focus + Enter"),
+        })
+    }
+
+    async fn focus_dom_backend_node(
+        &self,
+        session_id: Option<&str>,
+        element: &BrowserElement,
+        phase: &str,
+        token: &TaskToken,
+    ) -> Result<(), BrowserError> {
+        check_token(token, &format!("before DOM.focus {phase}"))?;
+        self.transport
+            .send_command(
+                session_id,
+                "DOM.focus",
+                json!({ "backendNodeId": element.backend_node_id }),
+                Some(token),
+                self.op_timeout,
+            )
+            .await
+            .map_err(|err| map_dom_interaction_error(element, err))?;
+        Ok(())
     }
 
     /// Verifies live target identity and dispatches an explicit keyboard event (`rawKeyDown`/`keyDown` + `keyUp`).

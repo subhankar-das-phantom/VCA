@@ -93,6 +93,8 @@ pub struct BrowserTarget {
     pub identity: BrowserTargetIdentity,
     pub target_type: String,
     pub attached: bool,
+    #[serde(default)]
+    pub active: bool,
 }
 
 /// Simplified tab summary exposed to workflow orchestration and reference resolution.

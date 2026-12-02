@@ -1,5 +1,5 @@
 # VCA Project — Full Context Handoff (Complete Master History & Current State)
-*Updated: 2026-12-02T14:12:00+05:30 | Preserves the full Phases 0–5 foundation AND documents Phases 6, 6B, 7, 8, Desktop Polish, Parakeet TDT 0.6B v3 INT8, ChatGPT DOM discovery fix, and installed live-verified release status.*
+*Updated: 2026-12-02T15:31:00+05:30 | Preserves the full Phases 0–5 foundation AND documents Phases 6, 6B, 7, 8, Desktop Polish, Parakeet TDT 0.6B v3 INT8, active-tab CDP auto-attach + Send button fallback + Turn-2 ChatGPT/Gemini submission fix, and installed live-verified release status.*
 
 ---
 
@@ -25,6 +25,12 @@
 ```text
 Branch: main
 Recent timeline (newest -> baseline):
+  HEAD     Fix active-tab selection, contenteditable pruning, Send fallback, VCA GUI auto-attach & Turn-2 AI prompts
+  b50149a  Use shallow DOM.getDocument (depth 2) + per-candidate describeNode for live ChatGPT/Gemini Chrome bridge
+  7675e2b  Add NVIDIA Parakeet TDT 0.6B v3 INT8 speech engine and activate high-accuracy STT
+  3ea2f87  Handle conversational lead-ins, bare ask chains, and ChatGPT/Gemini open_application fallback in reasoning
+  c628f18  Fix Target.getTargetInfo tab_id mismatch on Chrome NM bridge and support ChatGPT 'charge a bit' + 'ask it' chains
+  7f5afae  Harden vca_setup upgrades over locked installed binaries and update docs
   60a2fea  Fix Chrome >1MiB AXTree bridge, ChatGPT STT aliases, loading states, stale overlay captions & Ollama cold timeout
   d89ed66  docs: merge complete Phases 0-8 history and current state into Vca Context Handoff.md
   f018675  Complete Phases 6B-8: Ollama iGPU runtime, Fluent Dark Win32 UI, model management, installer & docs

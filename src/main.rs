@@ -3029,11 +3029,58 @@ async fn run_chrome_bridge_test(live: bool, pipe: Option<&str>) -> Result<()> {
     );
     for el in elements.iter().take(8) {
         println!(
-            "  role={:?} editable={} enabled={} label=\"{}\"",
+            "  role={:?} editable={} enabled={} visible={} focused={} rect={:?} label=\"{}\"",
             el.role,
             el.editable,
             el.enabled,
+            el.visible,
+            el.focused,
+            el.rect,
             el.redacted_label()
+        );
+    }
+    let editables: Vec<_> = elements.iter().filter(|el| el.editable).collect();
+    println!("Editable elements ({}):", editables.len());
+    for el in editables {
+        println!(
+            "  role={:?} tag={} enabled={} visible={} focused={} rect={:?} label=\"{}\" text=\"{}\"",
+            el.role,
+            el.tag,
+            el.enabled,
+            el.visible,
+            el.focused,
+            el.rect,
+            el.redacted_label(),
+            vca::browser::models::redact_sensitive_text(&el.text, 80)
+        );
+    }
+    let action_btns: Vec<_> = elements
+        .iter()
+        .filter(|el| {
+            let l = el.redacted_label().to_ascii_lowercase();
+            l.contains("send") || l.contains("submit") || l.contains("ask") || l.contains("stop")
+        })
+        .collect();
+    println!("Action/send candidates ({}):", action_btns.len());
+    for el in action_btns {
+        println!(
+            "  role={:?} tag={} enabled={} visible={} rect={:?} label=\"{}\"",
+            el.role,
+            el.tag,
+            el.enabled,
+            el.visible,
+            el.rect,
+            el.redacted_label()
+        );
+    }
+    if let Ok(page_text) = discovery
+        .read_page_text(Some(&sid), 400, Some(&tok), op_timeout)
+        .await
+    {
+        println!(
+            "Page text sample ({} chars): {:?}",
+            page_text.len(),
+            page_text
         );
     }
     let _ = BrowserTargetManager::new(transport);
