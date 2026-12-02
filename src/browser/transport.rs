@@ -469,6 +469,51 @@ impl CdpTransport for NativeMessagingCdpTransport {
                 return Ok(json!({ "targetInfos": infos }));
             }
 
+            if method == "Target.getTargetInfo" {
+                // Keep Native Messaging target identity in the extension's numeric `tab_id`
+                // namespace instead of forwarding Chrome's internal 32-char hex CDP `targetId`.
+                let requested_id = session_id
+                    .map(|s| s.strip_prefix("nm-tab-").unwrap_or(s).to_string())
+                    .or_else(|| {
+                        params
+                            .get("targetId")
+                            .and_then(|v| v.as_str())
+                            .map(ToOwned::to_owned)
+                    })
+                    .or(self.active_tab_id.lock().await.clone());
+
+                let tabs = self.list_tabs(token).await?;
+                let matched = if let Some(ref tid) = requested_id {
+                    tabs.into_iter().find(|t| t.tab_id == *tid)
+                } else {
+                    tabs.into_iter().find(|t| t.active)
+                };
+
+                if let Some(tab) = matched {
+                    return Ok(json!({
+                        "targetInfo": {
+                            "targetId": tab.tab_id,
+                            "type": "page",
+                            "title": tab.title,
+                            "url": tab.url,
+                            "attached": tab.session_id.is_some(),
+                        }
+                    }));
+                }
+
+                if let Some(tid) = requested_id {
+                    let mut active = self.active_tab_id.lock().await;
+                    if active.as_deref() == Some(tid.as_str()) {
+                        *active = None;
+                    }
+                    return Err(BrowserError::TargetClosed(format!("tab '{tid}' closed")));
+                }
+
+                return Err(BrowserError::TargetNotFound(
+                    "no active Chrome tab for Target.getTargetInfo".to_string(),
+                ));
+            }
+
             if method == "Target.attachToTarget" {
                 let target_id = params
                     .get("targetId")

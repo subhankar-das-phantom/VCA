@@ -946,3 +946,85 @@ async fn extension_disconnect_and_chrome_restart_recovery_on_named_pipe() {
 
     server2.shutdown().await;
 }
+
+#[cfg(windows)]
+#[tokio::test]
+async fn target_get_target_info_keeps_extension_numeric_tab_id_namespace() {
+    use win_bridge::*;
+
+    let pipe = unique_pipe_name("target-info-namespace");
+    let state = SimulatedExtensionState::with_tabs(vec![sample_tab(
+        "137750773",
+        "ChatGPT",
+        "https://chatgpt.com/",
+        true,
+    )]);
+    let server = NamedPipeBridgeServer::start(&pipe, Arc::clone(&state)).unwrap();
+
+    let transport = Arc::new(NativeMessagingCdpTransport::new(
+        &pipe,
+        Duration::from_millis(1_000),
+    ));
+    let cancel = CancellationController::new();
+    let tok = cancel.begin_task(None);
+
+    let session_id = transport.attach_tab("137750773", Some(&tok)).await.unwrap();
+    assert_eq!(session_id, "nm-tab-137750773");
+
+    let info = transport
+        .send_command(
+            Some(&session_id),
+            "Target.getTargetInfo",
+            json!({}),
+            Some(&tok),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+    assert_eq!(info["targetInfo"]["targetId"], "137750773");
+    assert_eq!(info["targetInfo"]["url"], "https://chatgpt.com/");
+    assert!(
+        !state
+            .received_commands
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|cmd| matches!(cmd, NmCommand::SendCdpCommand { method, .. } if method == "Target.getTargetInfo")),
+        "Target.getTargetInfo must be resolved via ListTabs rather than returning Chrome's 32-hex CDP targetId"
+    );
+
+    let expected_identity = vca::browser::BrowserTargetIdentity {
+        target_id: "137750773".to_string(),
+        session_id: Some(session_id.clone()),
+        origin: "https://chatgpt.com".to_string(),
+        url: "https://chatgpt.com/".to_string(),
+        title: "ChatGPT".to_string(),
+    };
+    let actual_identity = vca::browser::BrowserTargetIdentity {
+        target_id: info["targetInfo"]["targetId"].as_str().unwrap().to_string(),
+        session_id: Some(session_id.clone()),
+        origin: "https://chatgpt.com".to_string(),
+        url: info["targetInfo"]["url"].as_str().unwrap().to_string(),
+        title: info["targetInfo"]["title"].as_str().unwrap().to_string(),
+    };
+    let targets = BrowserTargetManager::new(Arc::clone(&transport) as Arc<dyn CdpTransport>);
+    targets
+        .verify_target_identity(&expected_identity, &actual_identity)
+        .unwrap();
+
+    // Closing the tab causes Target.getTargetInfo to return TargetClosed.
+    state.tabs.lock().unwrap().clear();
+    let closed_err = transport
+        .send_command(
+            Some(&session_id),
+            "Target.getTargetInfo",
+            json!({}),
+            Some(&tok),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(closed_err, BrowserError::TargetClosed(_)));
+
+    server.shutdown().await;
+}

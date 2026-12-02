@@ -10,11 +10,11 @@
 |---|---|---|
 | Formatting | `cargo fmt --all -- --check` | Passed (`0` errors) |
 | Static lint | `cargo clippy --all-targets -j 2 -- -D warnings` | Passed (`0` warnings) |
-| Unit & integration test suite | `cargo test -j 2` | **399 passed, 0 failed, 10 ignored** (`252` `src/lib.rs`, `2` `src/bin/vca_setup.rs`, `144` non-Win-opt-in integration tests across 19 binaries, `1` default-run `windows_integration` test) |
+| Unit & integration test suite | `cargo test -j 2` | **401 passed, 0 failed, 10 ignored** (`253` `src/lib.rs`, `2` `src/bin/vca_setup.rs`, `145` non-Win-opt-in integration tests across 19 binaries including `10` `chrome_bridge_tests`, `1` default-run `windows_integration` test) |
 | Opt-in Windows integration checks verified individually | `cargo test -j 2 --test windows_integration -- --ignored wh_keyboard_ll_hook_lifecycle_installs_and_unhooks_cleanly` and `discovers_installed_windows_apps_without_hardcoded_paths` | Both passed (`1 passed; 0 failed` each) |
 | Live Chrome Native Messaging bridge & installed status | `& "$env:LOCALAPPDATA\Programs\VCA\vca.exe" status`, `.\target\release\vca.exe chrome-bridge-test --live` | Passed (`exit 0`, `stt=Ready (Moonshine base int8)`, `Chrome Bridge: Connected (Chrome extension live)`, `Extension GetStatus OK`, attached/discovered/detached live Chrome tab) |
-| Release binaries | `cargo build --release` | Passed (`target\release\vca.exe` = `11,736,576` B [`WINDOWS_GUI`]; `target\release\vca_setup.exe` = `848,896` B [`WINDOWS_GUI`]) |
-| Release staging & zip package | `powershell -ExecutionPolicy Bypass -File installer\build_installer_bundle.ps1` | Passed (`dist\VCA-0.1.0-win64\`, `dist\VCA-0.1.0-win64\vca_setup.exe`, `dist\VCA-0.1.0-win64.zip` = `79,380,307` B) |
+| Release binaries | `cargo build --release` | Passed (`target\release\vca.exe` = `11,750,912` B [`WINDOWS_GUI`]; `target\release\vca_setup.exe` = `848,896` B [`WINDOWS_GUI`]) |
+| Release staging & zip package | `powershell -ExecutionPolicy Bypass -File installer\build_installer_bundle.ps1` | Passed (`dist\VCA-0.1.0-win64\`, `dist\VCA-0.1.0-win64\vca_setup.exe`, `dist\VCA-0.1.0-win64.zip` = `79,382,833` B) |
 | Installed outside-repo upgrade | `.\target\release\vca_setup.exe install --quiet` | Passed (`exit 0`; cleanly stopped running `%LOCALAPPDATA%\Programs\VCA\vca.exe` processes, swept stale `.old.*` backups, installed updated `vca.exe` + `uninstall.exe`, preserved `%APPDATA%\VCA\config.toml`) |
 
 ---

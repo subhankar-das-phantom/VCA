@@ -799,6 +799,68 @@ fn parse_single_clause(
         }
     }
 
+    // Compound follow-ups on an AI chat / website tab opened earlier in the chain:
+    // - "open chrome then chatgpt ..." (bare destination name without repeating "open")
+    // - "... and ask it what day is today" / "... and tell it to summarize this"
+    if in_chain && (active_app.is_some_and(is_browser_id) || is_browser_id(active_browser)) {
+        let bare = clean_target_phrase(&norm);
+        if let Some(dest) = parse_ai_destination_name(&bare) {
+            return Some(vec![ActionKind::NavigateBrowser {
+                url: dest.url_for_query(None),
+                browser_id: active_browser.to_string(),
+            }]);
+        }
+        if let Some(site_url) = well_known_site_url(&bare) {
+            return Some(vec![ActionKind::NavigateBrowser {
+                url: site_url,
+                browser_id: active_browser.to_string(),
+            }]);
+        }
+
+        if let Some(raw_rest) = strip_any_prefix(
+            clean_raw.trim(),
+            &[
+                "ask it ",
+                "tell it ",
+                "prompt it ",
+                "ask that ",
+                "tell that ",
+            ],
+        ) {
+            let trimmed_rest = trim_trailing_sentence_punct(raw_rest)
+                .trim()
+                .trim_start_matches([':', '-'])
+                .trim();
+            let without_to = strip_any_prefix(trimmed_rest, &["to "])
+                .filter(|after| !after.trim().is_empty())
+                .unwrap_or(trimmed_rest)
+                .trim();
+            let lower_rest = without_to.to_ascii_lowercase();
+            let looks_ambiguous_alternative = lower_rest.contains(" or type ")
+                || lower_rest.contains("\" or ")
+                || lower_rest.contains("' or ");
+            let prompt_norm = normalize_command(without_to);
+            if !without_to.is_empty()
+                && !looks_ambiguous_alternative
+                && !is_reuse_query_phrase(&prompt_norm)
+            {
+                let target_browser = active_app
+                    .filter(|id| is_browser_id(id))
+                    .unwrap_or(active_browser)
+                    .to_string();
+                return Some(vec![
+                    ActionKind::TypeText {
+                        text: without_to.to_string(),
+                        expected_app_id: Some(target_browser.clone()),
+                    },
+                    ActionKind::SubmitPrompt {
+                        expected_app_id: Some(target_browser),
+                    },
+                ]);
+            }
+        }
+    }
+
     None
 }
 
@@ -1879,6 +1941,12 @@ pub fn normalize_command_stt_aliases(raw: &str) -> String {
         ("chat gipiti", "chatgpt"),
         ("chat chippy", "chatgpt"),
         ("chat zippy", "chatgpt"),
+        ("charge a bit", "chatgpt"),
+        ("charge a bt", "chatgpt"),
+        ("charge bit", "chatgpt"),
+        ("charged a bit", "chatgpt"),
+        ("chat a bit", "chatgpt"),
+        ("charge a p t", "chatgpt"),
         ("charge gpt", "chatgpt"),
         ("chargept", "chatgpt"),
         ("check gpt", "chatgpt"),
@@ -3282,6 +3350,76 @@ mod tests {
                 "chrome",
             ),
             ParsedIntent::DictationText("ask jammy-nine hello how are you".to_string())
+        );
+    }
+
+    #[test]
+    fn parses_chatgpt_charge_a_bit_stt_alias_and_ask_it_compound_prompt() {
+        let reg = test_registry();
+        let ctx = TaskContext::default();
+
+        assert_eq!(normalize_command_stt_aliases("charge a bit"), "chatgpt");
+        assert_eq!(
+            DeterministicParser::parse(
+                "Can you open the chrome then charge a bit and ask it what day is today",
+                false,
+                &ctx,
+                &reg,
+                "chrome",
+            ),
+            ParsedIntent::Actions {
+                actions: vec![
+                    ActionKind::OpenApplication {
+                        app_id: "chrome".to_string(),
+                        args: vec![],
+                    },
+                    ActionKind::NavigateBrowser {
+                        url: "https://chatgpt.com/".to_string(),
+                        browser_id: "chrome".to_string(),
+                    },
+                    ActionKind::WaitForWindow {
+                        app_id: "chrome".to_string(),
+                        timeout_ms: 0,
+                    },
+                    ActionKind::FocusApplication {
+                        app_id: "chrome".to_string(),
+                    },
+                    ActionKind::TypeText {
+                        text: "what day is today".to_string(),
+                        expected_app_id: Some("chrome".to_string()),
+                    },
+                    ActionKind::SubmitPrompt {
+                        expected_app_id: Some("chrome".to_string()),
+                    },
+                ],
+                supersedes_active: false,
+            }
+        );
+
+        assert_eq!(
+            DeterministicParser::parse(
+                "Open Gemini and ask it to summarize Rust",
+                false,
+                &ctx,
+                &reg,
+                "chrome",
+            ),
+            ParsedIntent::Actions {
+                actions: vec![
+                    ActionKind::NavigateBrowser {
+                        url: "https://gemini.google.com/app".to_string(),
+                        browser_id: "chrome".to_string(),
+                    },
+                    ActionKind::TypeText {
+                        text: "summarize Rust".to_string(),
+                        expected_app_id: Some("chrome".to_string()),
+                    },
+                    ActionKind::SubmitPrompt {
+                        expected_app_id: Some("chrome".to_string()),
+                    },
+                ],
+                supersedes_active: false,
+            }
         );
     }
 }
