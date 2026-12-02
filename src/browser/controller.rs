@@ -38,6 +38,7 @@ struct ControllerState {
     cdp_session_id: Option<String>,
     active_target: Option<BrowserTargetIdentity>,
     active_element_hint: Option<BrowserElementHint>,
+    active_tab_incognito: bool,
 }
 
 /// High-level async CDP controller scoped per `ExecutionEngine` / `VcaSession` instance.
@@ -92,6 +93,7 @@ impl BrowserController {
                 cdp_session_id,
                 active_target: Some(initial_target),
                 active_element_hint: None,
+                active_tab_incognito: false,
             }),
             connect_timeout: op_timeout,
             op_timeout,
@@ -151,6 +153,16 @@ impl BrowserController {
             .and(guard.browser)
     }
 
+    /// Returns `true` when the currently active connected browser session targets an incognito tab.
+    pub async fn is_active_tab_incognito(&self) -> bool {
+        let guard = self.state.lock().await;
+        guard
+            .transport
+            .as_ref()
+            .is_some_and(|t| t.connection_state() == BrowserConnectionState::Connected)
+            && guard.active_tab_incognito
+    }
+
     /// Connects or refreshes an active CDP session for standalone page actions (reading, typing,
     /// clicking, scrolling) without launching a duplicate managed browser or blocking on TCP.
     pub async fn connect_for_page_action(
@@ -182,6 +194,106 @@ impl BrowserController {
             return Ok(self.try_connect_native_messaging(token).await?.is_some());
         }
 
+        Ok(false)
+    }
+
+    /// Connects strictly to an existing incognito tab exposed by the browser extension
+    /// (available when the user enabled "Allow in Incognito" for VCA Browser Bridge).
+    pub async fn connect_incognito_page_action(
+        &self,
+        browser: BrowserKind,
+        token: &TaskToken,
+    ) -> Result<bool, BrowserError> {
+        if browser != BrowserKind::Chrome {
+            return Ok(false);
+        }
+        let Some(ref pipe_name) = self.native_messaging_pipe else {
+            return Ok(false);
+        };
+        let nm_transport = Arc::new(NativeMessagingCdpTransport::new(
+            pipe_name.clone(),
+            self.op_timeout,
+        ));
+        if nm_transport.probe_status(Some(token)).await.is_err() {
+            return Ok(false);
+        }
+        let transport: Arc<dyn CdpTransport> = nm_transport;
+        let targets = BrowserTargetManager::new(Arc::clone(&transport));
+        let Ok(live_targets) = targets.list_targets(Some(token), self.op_timeout).await else {
+            return Ok(false);
+        };
+        let mut incog_candidates: Vec<_> =
+            live_targets.iter().rev().filter(|t| t.incognito).collect();
+        incog_candidates.sort_by_key(|t| {
+            let tier = match (t.active, is_web_http_url(&t.identity.url)) {
+                (true, true) => 3u8,
+                (true, false) => 2,
+                (false, true) => 1,
+                (false, false) => 0,
+            };
+            std::cmp::Reverse(tier)
+        });
+        if incog_candidates.is_empty() {
+            return Ok(false);
+        }
+        let probe_timeout = self.op_timeout.min(TAB_PROBE_TIMEOUT);
+        for incog in incog_candidates {
+            let sid = match targets
+                .attach_to_target(&incog.identity.target_id, Some(token), probe_timeout)
+                .await
+            {
+                Ok(sid) => sid,
+                Err(err @ (BrowserError::Cancelled(_) | BrowserError::Disconnected(_))) => {
+                    return Err(err);
+                }
+                Err(_) => continue,
+            };
+            match transport
+                .send_command(
+                    Some(&sid),
+                    "Page.enable",
+                    serde_json::json!({}),
+                    Some(token),
+                    probe_timeout,
+                )
+                .await
+            {
+                Ok(_) => {
+                    let mut identity = incog.identity.clone();
+                    identity.session_id = Some(sid.clone());
+                    let tab = BrowserTab {
+                        tab_id: identity.target_id.clone(),
+                        session_id: Some(sid.clone()),
+                        title: identity.title.clone(),
+                        url: identity.url.clone(),
+                        origin: identity.origin.clone(),
+                        active: true,
+                        incognito: incog.incognito,
+                    };
+                    let mut guard = self.state.lock().await;
+                    store_connected_session_with_kind(
+                        &mut guard,
+                        browser,
+                        None,
+                        transport,
+                        BrowserTransportKind::NativeMessagingExtension,
+                        &tab,
+                        sid,
+                    );
+                    return Ok(true);
+                }
+                Err(BrowserError::Cancelled(reason)) => {
+                    detach_best_effort(&transport, &sid).await;
+                    return Err(BrowserError::Cancelled(reason));
+                }
+                Err(BrowserError::Disconnected(reason)) => {
+                    return Err(BrowserError::Disconnected(reason));
+                }
+                Err(_) => {
+                    detach_best_effort(&transport, &sid).await;
+                }
+            }
+        }
         Ok(false)
     }
 
@@ -699,7 +811,11 @@ impl BrowserController {
                 Ok(live_targets) => {
                     let active_web_id = live_targets
                         .iter()
-                        .find(|t| t.active && is_web_http_url(&t.identity.url))
+                        .find(|t| {
+                            t.incognito == guard.active_tab_incognito
+                                && t.active
+                                && is_web_http_url(&t.identity.url)
+                        })
                         .map(|t| t.identity.target_id.clone());
                     if let Some(target) = guard.active_target.as_ref() {
                         let switched_tab = active_web_id
@@ -712,6 +828,7 @@ impl BrowserController {
                         {
                             let identity = live.identity;
                             guard.active_target = Some(identity.clone());
+                            guard.active_tab_incognito = live.incognito;
                             return Ok(Some(BrowserTab {
                                 tab_id: identity.target_id,
                                 session_id: identity
@@ -721,6 +838,7 @@ impl BrowserController {
                                 url: identity.url,
                                 origin: identity.origin,
                                 active: true,
+                                incognito: live.incognito,
                             }));
                         }
                     }
@@ -743,6 +861,7 @@ impl BrowserController {
             {
                 Ok(live) => {
                     guard.active_target = Some(live.clone());
+                    guard.active_tab_incognito = false;
                     return Ok(Some(BrowserTab {
                         tab_id: live.target_id,
                         session_id: live.session_id.or_else(|| guard.cdp_session_id.clone()),
@@ -750,6 +869,7 @@ impl BrowserController {
                         url: live.url,
                         origin: live.origin,
                         active: true,
+                        incognito: false,
                     }));
                 }
                 Err(err @ BrowserError::Cancelled(_)) => return Err(err),
@@ -806,6 +926,19 @@ impl BrowserController {
         let wait_ms = self.op_timeout.as_millis() as u64;
         let mut guard = self.state.lock().await;
         let (transport, session_id, target) = snapshot_session(&mut guard)?;
+        if let Some(res) = try_reuse_open_ai_chat_tab(
+            &mut guard,
+            &transport,
+            &session_id,
+            &target,
+            validated_url,
+            self.op_timeout,
+            token,
+        )
+        .await?
+        {
+            return Ok(res);
+        }
         let navigator = BrowserNavigator::new(Arc::clone(&transport), self.op_timeout);
         match navigator
             .open_url(
@@ -1052,6 +1185,7 @@ impl BrowserController {
                     url: target.url,
                     origin: target.origin,
                     active: true,
+                    incognito: false,
                 }),
                 matched_element: None,
                 page_text: Some(raw),
@@ -1225,6 +1359,7 @@ impl BrowserController {
                 url: target.url,
                 origin: target.origin,
                 active: true,
+                incognito: false,
             }),
             matched_element: matched,
             page_text: None,
@@ -1390,6 +1525,7 @@ fn clear_active_tab(guard: &mut ControllerState) {
     guard.cdp_session_id = None;
     guard.active_target = None;
     guard.active_element_hint = None;
+    guard.active_tab_incognito = false;
 }
 
 fn store_connected_session(
@@ -1433,6 +1569,7 @@ fn store_connected_session_with_kind(
     guard.cdp_session_id = Some(cdp_session_id);
     guard.active_target = Some(identity);
     guard.active_element_hint = None;
+    guard.active_tab_incognito = tab.incognito;
 }
 
 fn is_stale_or_hung_target_error(err: &BrowserError) -> bool {
@@ -1558,23 +1695,215 @@ fn is_stop_generation_button(el: &crate::browser::models::BrowserElement) -> boo
         .any(|s| s == "stop" || s.starts_with("stop "))
 }
 
+fn ai_chat_root_host(validated_url: &str) -> Option<&'static str> {
+    let parsed = url::Url::parse(validated_url).ok()?;
+    if parsed.query().is_some() {
+        return None;
+    }
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    let path = parsed.path();
+    if (host == "chatgpt.com" || host == "www.chatgpt.com" || host == "chat.openai.com")
+        && (path.is_empty() || path == "/")
+    {
+        Some("chatgpt.com")
+    } else if host == "gemini.google.com"
+        && (path.is_empty() || path == "/" || path == "/app" || path == "/app/")
+    {
+        Some("gemini.google.com")
+    } else {
+        None
+    }
+}
+
+fn url_matches_ai_host(raw: &str, ai_host: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(raw) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let lower = host.to_ascii_lowercase();
+    match ai_host {
+        "chatgpt.com" => {
+            lower == "chatgpt.com" || lower == "www.chatgpt.com" || lower == "chat.openai.com"
+        }
+        "gemini.google.com" => lower == "gemini.google.com",
+        _ => false,
+    }
+}
+
+fn is_ai_conversation_thread_url(raw: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(raw) else {
+        return false;
+    };
+    let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+    let path = parsed.path().to_ascii_lowercase();
+    if host.contains("chatgpt.com") || host == "chat.openai.com" {
+        return path.starts_with("/c/") && path.len() > 3;
+    }
+    if host == "gemini.google.com"
+        && let Some(idx) = path.find("/app/")
+    {
+        return path.len() > idx + "/app/".len();
+    }
+    false
+}
+
+async fn try_reuse_open_ai_chat_tab(
+    guard: &mut ControllerState,
+    transport: &Arc<dyn CdpTransport>,
+    session_id: &str,
+    current_target: &BrowserTargetIdentity,
+    validated_url: &str,
+    op_timeout: Duration,
+    token: &TaskToken,
+) -> Result<Option<BrowserOperationResult>, BrowserError> {
+    let Some(ai_host) = ai_chat_root_host(validated_url) else {
+        return Ok(None);
+    };
+    let is_nm = guard.transport_kind == Some(BrowserTransportKind::NativeMessagingExtension);
+    let already_in_thread = is_ai_conversation_thread_url(&current_target.url);
+    if !is_nm && !already_in_thread {
+        return Ok(None);
+    }
+
+    let targets = BrowserTargetManager::new(Arc::clone(transport));
+    let live_targets = match targets.list_targets(Some(token), op_timeout).await {
+        Ok(list) => list,
+        Err(err @ BrowserError::Cancelled(_)) => return Err(err),
+        Err(_) => return Ok(None),
+    };
+    let current_incognito = live_targets
+        .iter()
+        .find(|t| t.identity.target_id == current_target.target_id)
+        .map_or(guard.active_tab_incognito, |t| t.incognito);
+
+    let best = live_targets
+        .into_iter()
+        .filter(|t| {
+            t.incognito == current_incognito && url_matches_ai_host(&t.identity.url, ai_host)
+        })
+        .max_by_key(|t| {
+            let thread_score = u8::from(is_ai_conversation_thread_url(&t.identity.url)) * 8;
+            let cur_score = u8::from(t.identity.target_id == current_target.target_id) * 4;
+            let active_score = u8::from(t.active) * 2;
+            let attached_score = u8::from(t.attached);
+            thread_score + cur_score + active_score + attached_score
+        });
+
+    let Some(chosen) = best else {
+        return Ok(None);
+    };
+
+    if chosen.identity.target_id == current_target.target_id {
+        let mut identity = chosen.identity;
+        identity.session_id = Some(session_id.to_string());
+        guard.active_target = Some(identity.clone());
+        guard.active_element_hint = None;
+        guard.active_tab_incognito = chosen.incognito;
+        wake_native_messaging_tab_focus(
+            transport,
+            guard.transport_kind,
+            Some(session_id),
+            token,
+            op_timeout,
+        )
+        .await;
+        let tab = BrowserTab {
+            tab_id: identity.target_id,
+            session_id: Some(session_id.to_string()),
+            title: identity.title,
+            url: identity.url.clone(),
+            origin: identity.origin,
+            active: true,
+            incognito: chosen.incognito,
+        };
+        return Ok(Some(tab_nav_result(
+            "continue_chat",
+            tab,
+            format!("continued active {ai_host} chat in '{}'", identity.url),
+        )));
+    }
+
+    let probe_timeout = op_timeout.min(TAB_PROBE_TIMEOUT);
+    let new_sid = match targets
+        .attach_to_target(&chosen.identity.target_id, Some(token), probe_timeout)
+        .await
+    {
+        Ok(sid) => sid,
+        Err(err @ (BrowserError::Cancelled(_) | BrowserError::Disconnected(_))) => {
+            return Err(err);
+        }
+        Err(_) => return Ok(None),
+    };
+    if let Err(err) = transport
+        .send_command(
+            Some(&new_sid),
+            "Page.enable",
+            serde_json::json!({}),
+            Some(token),
+            probe_timeout,
+        )
+        .await
+    {
+        if matches!(
+            err,
+            BrowserError::Cancelled(_) | BrowserError::Disconnected(_)
+        ) {
+            return Err(err);
+        }
+        detach_best_effort(transport, &new_sid).await;
+        return Ok(None);
+    }
+
+    let mut identity = chosen.identity;
+    identity.session_id = Some(new_sid.clone());
+    guard.cdp_session_id = Some(new_sid.clone());
+    guard.active_target = Some(identity.clone());
+    guard.active_element_hint = None;
+    guard.active_tab_incognito = chosen.incognito;
+    wake_native_messaging_tab_focus(
+        transport,
+        guard.transport_kind,
+        Some(&new_sid),
+        token,
+        op_timeout,
+    )
+    .await;
+
+    let tab = BrowserTab {
+        tab_id: identity.target_id,
+        session_id: Some(new_sid),
+        title: identity.title,
+        url: identity.url.clone(),
+        origin: identity.origin,
+        active: true,
+        incognito: chosen.incognito,
+    };
+    Ok(Some(tab_nav_result(
+        "continue_chat",
+        tab,
+        format!("switched to active {ai_host} chat in '{}'", identity.url),
+    )))
+}
+
 fn select_target_candidates(targets: &[BrowserTarget]) -> Vec<&BrowserTarget> {
     let mut out = Vec::with_capacity(targets.len());
     let mut seen = HashSet::with_capacity(targets.len());
 
-    // Tier 0: The user's currently active HTTP/HTTPS browser tab always comes first,
+    // Tier 0: The user's currently active non-incognito HTTP/HTTPS browser tab always comes first,
     // even if the VCA extension already left a debugger session attached to it.
     for t in targets.iter().rev() {
-        if t.active && is_web_http_url(&t.identity.url) {
+        if t.active && !t.incognito && is_web_http_url(&t.identity.url) {
             push_unique_candidate(&mut out, &mut seen, t);
         }
     }
 
-    // Tier 1: unattached http/https pages; try newest (last) and first before middle tabs
+    // Tier 1: unattached non-incognito http/https pages; try newest (last) and first before middle tabs
     // because Chrome lists older sleeping Memory Saver tabs alongside recently active tabs.
     let unattached_http: Vec<&BrowserTarget> = targets
         .iter()
-        .filter(|t| !t.attached && is_web_http_url(&t.identity.url))
+        .filter(|t| !t.attached && !t.incognito && is_web_http_url(&t.identity.url))
         .collect();
     if let Some(last) = unattached_http.last().copied() {
         push_unique_candidate(&mut out, &mut seen, last);
@@ -1586,16 +1915,16 @@ fn select_target_candidates(targets: &[BrowserTarget]) -> Vec<&BrowserTarget> {
         push_unique_candidate(&mut out, &mut seen, t);
     }
 
-    // Tier 2: unattached neutral pages (e.g. about:blank, chrome://newtab), preserving chrome://inspect.
+    // Tier 2: unattached non-incognito neutral pages (e.g. about:blank, chrome://newtab), preserving chrome://inspect.
     for t in targets.iter().rev() {
-        if !t.attached && !is_browser_settings_or_devtools_url(&t.identity.url) {
+        if !t.attached && !t.incognito && !is_browser_settings_or_devtools_url(&t.identity.url) {
             push_unique_candidate(&mut out, &mut seen, t);
         }
     }
 
-    // Tier 3: already-attached http/https tabs (e.g. user opened DevTools on an active tab).
+    // Tier 3: already-attached non-incognito http/https tabs (e.g. user opened DevTools on an active tab).
     for t in targets.iter().rev() {
-        if t.attached && is_web_http_url(&t.identity.url) {
+        if t.attached && !t.incognito && is_web_http_url(&t.identity.url) {
             push_unique_candidate(&mut out, &mut seen, t);
         }
     }
@@ -1655,6 +1984,7 @@ async fn attach_verified_target(
                         url: candidate.identity.url.clone(),
                         origin: candidate.identity.origin.clone(),
                         active: true,
+                        incognito: candidate.incognito,
                     },
                     sid,
                 ));
@@ -1701,6 +2031,7 @@ mod tests {
             target_type: "page".to_string(),
             attached,
             active: false,
+            incognito: false,
         }
     }
 
@@ -2158,5 +2489,118 @@ mod tests {
         assert!(cmds.iter().any(|(_, m, _)| m == "DOM.focus"));
         assert!(cmds.iter().any(|(_, m, _)| m == "Input.dispatchKeyEvent"));
         assert!(cmds.iter().any(|(_, m, _)| m == "Input.dispatchMouseEvent"));
+    }
+
+    #[tokio::test]
+    async fn navigate_url_ai_root_reuses_existing_active_chat_without_reloading() {
+        let attached_to_chat = Arc::new(AtomicBool::new(false));
+        let attached_flag = Arc::clone(&attached_to_chat);
+        let transport = Arc::new(MockCdpTransport::new());
+        transport.set_handler(move |_sid, method, params| match method {
+            "Target.getTargets" => Ok(json!({
+                "targetInfos": [
+                    {
+                        "targetId": "tab-extensions",
+                        "type": "page",
+                        "title": "Extensions",
+                        "url": "chrome://extensions/",
+                        "attached": true,
+                        "active": true,
+                        "incognito": false
+                    },
+                    {
+                        "targetId": "tab-incog-chat",
+                        "type": "page",
+                        "title": "Secret Chat",
+                        "url": "https://chatgpt.com/c/secret-incog",
+                        "attached": false,
+                        "active": true,
+                        "incognito": true
+                    },
+                    {
+                        "targetId": "tab-chat",
+                        "type": "page",
+                        "title": "Existing Conversation",
+                        "url": "https://chatgpt.com/c/691234-prev",
+                        "attached": false,
+                        "active": false,
+                        "incognito": false
+                    }
+                ]
+            })),
+            "Target.getTargetInfo" => Ok(json!({
+                "targetInfo": {
+                    "targetId": "tab-extensions",
+                    "type": "page",
+                    "title": "Extensions",
+                    "url": "chrome://extensions/",
+                    "active": true,
+                    "incognito": false
+                }
+            })),
+            "Target.attachToTarget" => {
+                assert_eq!(params["targetId"].as_str(), Some("tab-chat"));
+                attached_flag.store(true, Ordering::SeqCst);
+                Ok(json!({ "sessionId": "sid-chat" }))
+            }
+            "Page.enable"
+            | "Page.bringToFront"
+            | "Target.activateTarget"
+            | "Emulation.setFocusEmulationEnabled" => Ok(json!({})),
+            other => panic!("unexpected CDP method '{other}' (must not Page.navigate!)"),
+        });
+
+        let controller = BrowserController::for_transport(
+            BrowserKind::Chrome,
+            Arc::clone(&transport) as Arc<dyn CdpTransport>,
+            BrowserTargetIdentity {
+                target_id: "tab-extensions".to_string(),
+                session_id: Some("sid-ext".to_string()),
+                origin: "chrome://extensions".to_string(),
+                url: "chrome://extensions/".to_string(),
+                title: "Extensions".to_string(),
+            },
+            Some("sid-ext".to_string()),
+            Duration::from_secs(2),
+        );
+        controller.state.lock().await.transport_kind =
+            Some(BrowserTransportKind::NativeMessagingExtension);
+
+        let reg = ApplicationRegistry::default();
+        let cancel = CancellationController::new();
+        let token = cancel.begin_task(None);
+        let res = controller
+            .navigate_url(BrowserKind::Chrome, "https://chatgpt.com/", &reg, &token)
+            .await
+            .expect("should reuse existing normal ChatGPT conversation tab");
+        assert!(attached_to_chat.load(Ordering::SeqCst));
+        assert_eq!(
+            res.tab.as_ref().map(|t| t.url.as_str()),
+            Some("https://chatgpt.com/c/691234-prev")
+        );
+        assert_eq!(res.tab.as_ref().map(|t| t.incognito), Some(false));
+        assert!(!controller.is_active_tab_incognito().await);
+        assert!(
+            !transport
+                .take_commands()
+                .iter()
+                .any(|(_, m, _)| m == "Page.navigate")
+        );
+    }
+
+    #[test]
+    fn select_target_candidates_skips_incognito_for_normal_navigation() {
+        let mut incog = make_target("tab-incog", "https://chatgpt.com/c/secret", false);
+        incog.active = true;
+        incog.incognito = true;
+        let mut normal = make_target("tab-norm", "https://chatgpt.com/", false);
+        normal.active = false;
+        normal.incognito = false;
+
+        let targets = [incog, normal];
+        let chosen = select_target_candidates(&targets);
+        assert_eq!(chosen.len(), 1);
+        assert_eq!(chosen[0].identity.target_id, "tab-norm");
+        assert!(!chosen[0].incognito);
     }
 }

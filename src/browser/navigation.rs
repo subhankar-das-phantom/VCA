@@ -502,6 +502,7 @@ impl BrowserNavigator {
             url,
             origin,
             active: true,
+            incognito: false,
         })
     }
 

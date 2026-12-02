@@ -138,6 +138,7 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
         let mut blocked_reason = None;
         let mut confirmation_prompt = None;
         let mut pinned_target: Option<PinnedWindowTarget> = None;
+        let mut active_incognito: Option<(String, String)> = None;
 
         for kind in actions {
             if token.is_stale() {
@@ -145,8 +146,29 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                 break;
             }
 
+            let step_incognito_flag = match &kind {
+                ActionKind::OpenApplication { .. } => None,
+                ActionKind::SearchWeb { browser_id, .. }
+                | ActionKind::NavigateBrowser { browser_id, .. }
+                | ActionKind::BrowserNewTab { browser_id, .. } => active_incognito
+                    .as_ref()
+                    .filter(|(b, _)| b.eq_ignore_ascii_case(browser_id))
+                    .map(|(_, f)| f.clone()),
+                _ => active_incognito.as_ref().map(|(_, f)| f.clone()),
+            };
+            let launched_incognito = match &kind {
+                ActionKind::OpenApplication { app_id, args } => args
+                    .iter()
+                    .find(|a| {
+                        a.eq_ignore_ascii_case("--incognito")
+                            || a.eq_ignore_ascii_case("-inprivate")
+                    })
+                    .map(|flag| (app_id.clone(), flag.clone())),
+                _ => None,
+            };
+
             let outcome = self
-                .execute_single_with_cdp_policy(
+                .execute_single_with_options(
                     task_id,
                     kind,
                     registry,
@@ -156,8 +178,15 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                     None,
                     None,
                     allow_external_cdp_attach,
+                    step_incognito_flag.as_deref(),
                 )
                 .await;
+
+            if matches!(outcome.record.lifecycle, ExecutionLifecycle::Completed)
+                && let Some(pair) = launched_incognito
+            {
+                active_incognito = Some(pair);
+            }
 
             match &outcome.record.lifecycle {
                 ExecutionLifecycle::Cancelled { .. } => {
@@ -268,6 +297,35 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
         workflow_auth: Option<&WorkflowExecutionAuth>,
         allow_external_cdp_attach: bool,
     ) -> ActionOutcome {
+        self.execute_single_with_options(
+            task_id,
+            kind,
+            registry,
+            cancellation,
+            token,
+            pinned_target,
+            workflow_id,
+            workflow_auth,
+            allow_external_cdp_attach,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn execute_single_with_options(
+        &self,
+        task_id: TaskId,
+        kind: ActionKind,
+        registry: &ApplicationRegistry,
+        cancellation: &CancellationController,
+        token: &TaskToken,
+        pinned_target: Option<&mut Option<PinnedWindowTarget>>,
+        workflow_id: Option<WorkflowId>,
+        workflow_auth: Option<&WorkflowExecutionAuth>,
+        allow_external_cdp_attach: bool,
+        incognito_flag: Option<&str>,
+    ) -> ActionOutcome {
         let action_id = ActionId(self.next_action_id.fetch_add(1, Ordering::Relaxed));
         let mut record = ActionRecord::new(action_id, task_id, token.generation, kind);
         record.transition(ExecutionLifecycle::Planned);
@@ -355,6 +413,7 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                 eff_wf_id,
                 workflow_auth,
                 allow_external_cdp_attach,
+                incognito_flag,
             )
             .await;
 
@@ -493,7 +552,12 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
         workflow_id: WorkflowId,
         workflow_auth: Option<&WorkflowExecutionAuth>,
         allow_external_cdp_attach: bool,
+        incognito_flag: Option<&str>,
     ) -> Result<(String, VerificationStatus), ExecutionError> {
+        if let Some(flag) = incognito_flag {
+            self.guard_incognito_dispatch_action(&record.kind, flag, token)
+                .await?;
+        }
         match &record.kind {
             ActionKind::OpenApplication { app_id, args } => {
                 if let Some(ref bc) = self.browser
@@ -507,6 +571,7 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                             registry,
                             allow_external_cdp_attach,
                             true,
+                            None,
                             token,
                         )
                         .await;
@@ -622,7 +687,9 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                     .resolve_app(app_id)
                     .ok_or_else(|| AutomationError::ApplicationNotFound(app_id.clone()))?;
                 let query = app.to_window_query(None);
-                let nm_browser_active = self.is_native_messaging_browser_ready(app_id, token).await;
+                let nm_browser_active = self
+                    .is_native_messaging_browser_ready(app_id, incognito_flag, token)
+                    .await;
 
                 let found = match self.platform.find_window(&query)? {
                     Some(w) => w,
@@ -768,6 +835,7 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                             registry,
                             allow_external_cdp_attach,
                             true,
+                            incognito_flag,
                             token,
                         )
                         .await;
@@ -805,7 +873,8 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                     }
                 }
                 let url = AiDestination::SearchEngine.url_for_query(Some(query));
-                let app_name = self.launch_browser_url(browser_id, &url, registry)?;
+                let app_name =
+                    self.launch_browser_url_for_mode(browser_id, &url, registry, incognito_flag)?;
                 record.timestamps.native_api_returned_at = Some(Instant::now());
                 Ok((
                     format!("Opened search for '{query}' in {app_name}"),
@@ -827,6 +896,7 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                             registry,
                             allow_external_cdp_attach,
                             true,
+                            incognito_flag,
                             token,
                         )
                         .await;
@@ -863,7 +933,12 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                         }
                     }
                 }
-                let app_name = self.launch_browser_url(browser_id, &validated_url, registry)?;
+                let app_name = self.launch_browser_url_for_mode(
+                    browser_id,
+                    &validated_url,
+                    registry,
+                    incognito_flag,
+                )?;
                 record.timestamps.native_api_returned_at = Some(Instant::now());
                 Ok((
                     format!("Opened {validated_url} in {app_name}"),
@@ -877,6 +952,30 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                 let bc = self.require_browser_controller()?;
                 let kind = BrowserKind::from_app_id(browser_id)
                     .ok_or_else(|| AutomationError::ApplicationNotFound(browser_id.clone()))?;
+                if let Some(flag) = incognito_flag
+                    && bc.allows_managed_launch()
+                {
+                    let (target_desc, launch_args) = match url.as_deref() {
+                        Some(u) => {
+                            let validated_url =
+                                validate_navigation_url(u).map_err(map_browser_err)?;
+                            (
+                                format!("'{validated_url}'"),
+                                vec![flag.to_string(), validated_url],
+                            )
+                        }
+                        None => ("incognito tab".to_string(), vec![flag.to_string()]),
+                    };
+                    let app_name =
+                        self.launch_browser_url_with_args(browser_id, &launch_args, registry)?;
+                    record.timestamps.native_api_returned_at = Some(Instant::now());
+                    return Ok((
+                        format!("Opened {target_desc} in {app_name} (incognito)"),
+                        VerificationStatus::DispatchedOnly {
+                            detail: format!("opened {target_desc} in {app_name} ({flag})"),
+                        },
+                    ));
+                }
                 if !self
                     .should_use_cdp_for_browser_step(
                         bc,
@@ -884,13 +983,19 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                         registry,
                         allow_external_cdp_attach,
                         false,
+                        incognito_flag,
                         token,
                     )
                     .await
                     && let Some(u) = url.as_deref()
                 {
                     let validated_url = validate_navigation_url(u).map_err(map_browser_err)?;
-                    let app_name = self.launch_browser_url(browser_id, &validated_url, registry)?;
+                    let app_name = self.launch_browser_url_for_mode(
+                        browser_id,
+                        &validated_url,
+                        registry,
+                        incognito_flag,
+                    )?;
                     record.timestamps.native_api_returned_at = Some(Instant::now());
                     return Ok((
                         format!("Opened new tab '{validated_url}' in {app_name}"),
@@ -1016,7 +1121,9 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                     .resolve_app(app_id)
                     .ok_or_else(|| AutomationError::ApplicationNotFound(app_id.clone()))?;
                 let query = app.to_window_query(None);
-                let nm_browser_active = self.is_native_messaging_browser_ready(app_id, token).await;
+                let nm_browser_active = self
+                    .is_native_messaging_browser_ready(app_id, incognito_flag, token)
+                    .await;
                 let mut effective_timeout = if *timeout_ms == 0 {
                     self.general.window_wait_timeout_ms
                 } else {
@@ -1084,13 +1191,16 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                             bc,
                             expected_app_id.as_deref(),
                             registry,
+                            incognito_flag,
                             token,
                         )
                         .await;
                 }
                 if let Some(ref bc) = self.browser
                     && bc.is_active_session_for(expected_app_id.as_deref()).await
-                    && (expected_app_id.is_some() || !self.foreground_is_non_browser())
+                    && (expected_app_id.is_some()
+                        || incognito_flag.is_some()
+                        || !self.foreground_is_non_browser())
                 {
                     self.verify_browser_foreground_guard(bc, expected_app_id.as_deref(), registry)
                         .await?;
@@ -1144,6 +1254,7 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                             bc,
                             expected_app_id.as_deref(),
                             registry,
+                            incognito_flag,
                             token,
                         )
                         .await;
@@ -1151,7 +1262,9 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                 if let Some(ref bc) = self.browser
                     && chord.modifiers.is_empty()
                     && bc.is_active_session_for(expected_app_id.as_deref()).await
-                    && (expected_app_id.is_some() || !self.foreground_is_non_browser())
+                    && (expected_app_id.is_some()
+                        || incognito_flag.is_some()
+                        || !self.foreground_is_non_browser())
                 {
                     self.verify_browser_foreground_guard(bc, expected_app_id.as_deref(), registry)
                         .await?;
@@ -1189,13 +1302,16 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                             bc,
                             expected_app_id.as_deref(),
                             registry,
+                            incognito_flag,
                             token,
                         )
                         .await;
                 }
                 if let Some(ref bc) = self.browser
                     && bc.is_active_session_for(expected_app_id.as_deref()).await
-                    && (expected_app_id.is_some() || !self.foreground_is_non_browser())
+                    && (expected_app_id.is_some()
+                        || incognito_flag.is_some()
+                        || !self.foreground_is_non_browser())
                 {
                     self.verify_browser_foreground_guard(bc, expected_app_id.as_deref(), registry)
                         .await?;
@@ -1316,7 +1432,13 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                     && !self.foreground_is_non_browser()
                 {
                     let _ = self
-                        .try_auto_connect_browser_for_action(bc, None, registry, token)
+                        .try_auto_connect_browser_for_action(
+                            bc,
+                            None,
+                            registry,
+                            incognito_flag,
+                            token,
+                        )
                         .await;
                     if let Some(active) = bc.active_browser().await {
                         expected_app = Some(active.app_id().to_string());
@@ -1541,7 +1663,13 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                 let desktop_in_foreground = self.foreground_is_non_browser();
                 if !desktop_in_foreground && let Some(ref bc) = self.browser {
                     let _ = self
-                        .try_auto_connect_browser_for_action(bc, None, registry, token)
+                        .try_auto_connect_browser_for_action(
+                            bc,
+                            None,
+                            registry,
+                            incognito_flag,
+                            token,
+                        )
                         .await;
                 }
                 if !desktop_in_foreground
@@ -1589,7 +1717,10 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                 timeout_ms,
             } => {
                 let bc = self.require_browser_controller()?;
-                if !bc.is_active_session_for(None).await && allow_external_cdp_attach {
+                if incognito_flag.is_none()
+                    && !bc.is_active_session_for(None).await
+                    && allow_external_cdp_attach
+                {
                     let wait_deadline =
                         Instant::now() + std::time::Duration::from_millis((*timeout_ms).min(1_500));
                     loop {
@@ -1621,7 +1752,13 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
             ActionKind::ReadPage { max_chars } => {
                 let bc = self.require_browser_controller()?;
                 let _ = self
-                    .try_auto_connect_browser_for_action(bc, Some("chrome"), registry, token)
+                    .try_auto_connect_browser_for_action(
+                        bc,
+                        Some("chrome"),
+                        registry,
+                        incognito_flag,
+                        token,
+                    )
                     .await;
                 let (res, _quarantined) = bc
                     .read_page(*max_chars, token)
@@ -1645,10 +1782,10 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
         }
     }
 
-    fn launch_browser_url(
+    fn launch_browser_url_with_args(
         &self,
         browser_id: &str,
-        url: &str,
+        args: &[String],
         registry: &ApplicationRegistry,
     ) -> Result<String, ExecutionError> {
         let app = registry
@@ -1658,9 +1795,22 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
             .executable
             .as_ref()
             .ok_or_else(|| AutomationError::ApplicationNotFound(app.display_name.clone()))?;
-        self.platform
-            .launch_application(exe, std::slice::from_ref(&url.to_string()))?;
+        self.platform.launch_application(exe, args)?;
         Ok(app.display_name.clone())
+    }
+
+    fn launch_browser_url_for_mode(
+        &self,
+        browser_id: &str,
+        url: &str,
+        registry: &ApplicationRegistry,
+        incognito_flag: Option<&str>,
+    ) -> Result<String, ExecutionError> {
+        let args: Vec<String> = match incognito_flag {
+            Some(flag) => vec![flag.to_string(), url.to_string()],
+            None => vec![url.to_string()],
+        };
+        self.launch_browser_url_with_args(browser_id, &args, registry)
     }
 
     fn resolve_expected_query(
@@ -2103,6 +2253,7 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn should_use_cdp_for_browser_step(
         &self,
         bc: &BrowserController,
@@ -2110,8 +2261,12 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
         registry: &ApplicationRegistry,
         allow_external_cdp_attach: bool,
         launch_managed_if_closed: bool,
+        incognito_flag: Option<&str>,
         token: &TaskToken,
     ) -> bool {
+        if incognito_flag.is_some() {
+            return self.try_connect_incognito_session(bc, kind, token).await;
+        }
         let browser_id = kind.app_id();
         if !bc.allows_managed_launch() || bc.is_active_session_for(Some(browser_id)).await {
             return true;
@@ -2123,6 +2278,104 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
             return true;
         }
         launch_managed_if_closed && !self.has_open_browser_window(browser_id, registry)
+    }
+
+    fn incognito_browser_kind(flag: &str) -> BrowserKind {
+        if flag.eq_ignore_ascii_case("-inprivate") {
+            BrowserKind::Edge
+        } else {
+            BrowserKind::Chrome
+        }
+    }
+
+    fn incognito_extension_help_message(kind: BrowserKind) -> String {
+        match kind {
+            BrowserKind::Chrome => "Incognito page interaction requires enabling 'Allow in Incognito' for VCA Browser Bridge in chrome://extensions (VCA refused to touch normal Chrome tabs).".to_string(),
+            BrowserKind::Edge => "InPrivate page interaction is not connected in Microsoft Edge (VCA refused to touch normal Edge tabs).".to_string(),
+        }
+    }
+
+    async fn try_connect_incognito_session(
+        &self,
+        bc: &BrowserController,
+        kind: BrowserKind,
+        token: &TaskToken,
+    ) -> bool {
+        let browser_id = kind.app_id();
+        if bc.is_active_session_for(Some(browser_id)).await && bc.is_active_tab_incognito().await {
+            return true;
+        }
+        if !bc.allows_managed_launch() {
+            return false;
+        }
+        matches!(
+            bc.connect_incognito_page_action(kind, token).await,
+            Ok(true)
+        )
+    }
+
+    async fn ensure_incognito_cdp_or_error(
+        &self,
+        browser_id: Option<&str>,
+        incognito_flag: &str,
+        token: &TaskToken,
+    ) -> Result<(), ExecutionError> {
+        let kind = browser_id
+            .and_then(BrowserKind::from_app_id)
+            .unwrap_or_else(|| Self::incognito_browser_kind(incognito_flag));
+        let Some(ref bc) = self.browser else {
+            return Err(ExecutionError::Validation(
+                Self::incognito_extension_help_message(kind),
+            ));
+        };
+        if self.try_connect_incognito_session(bc, kind, token).await {
+            return Ok(());
+        }
+        if bc.allows_managed_launch() && !token.is_stale() {
+            for _ in 0..2 {
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                if token.is_stale() {
+                    break;
+                }
+                if self.try_connect_incognito_session(bc, kind, token).await {
+                    return Ok(());
+                }
+            }
+        }
+        Err(ExecutionError::Validation(
+            Self::incognito_extension_help_message(kind),
+        ))
+    }
+
+    async fn guard_incognito_dispatch_action(
+        &self,
+        kind: &ActionKind,
+        incognito_flag: &str,
+        token: &TaskToken,
+    ) -> Result<(), ExecutionError> {
+        let browser_id: Option<&str> = match kind {
+            ActionKind::TypeText {
+                expected_app_id, ..
+            }
+            | ActionKind::PressKey {
+                expected_app_id, ..
+            }
+            | ActionKind::SubmitPrompt { expected_app_id } => expected_app_id.as_deref(),
+            ActionKind::EnterDictation { target_app_id } => target_app_id.as_deref(),
+            ActionKind::ClickElement { .. }
+            | ActionKind::Scroll { .. }
+            | ActionKind::WaitForElement { .. }
+            | ActionKind::ReadPage { .. }
+            | ActionKind::BrowserCloseTab { .. } => None,
+            ActionKind::BrowserFocusElement { browser_id, .. } => browser_id.as_deref(),
+            ActionKind::BrowserSwitchTab { browser_id, .. }
+            | ActionKind::BrowserNavigateBack { browser_id }
+            | ActionKind::BrowserNavigateForward { browser_id }
+            | ActionKind::BrowserReload { browser_id } => Some(browser_id.as_str()),
+            _ => return Ok(()),
+        };
+        self.ensure_incognito_cdp_or_error(browser_id, incognito_flag, token)
+            .await
     }
 
     fn has_open_browser_window(&self, app_id: &str, registry: &ApplicationRegistry) -> bool {
@@ -2146,15 +2399,25 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
             })
     }
 
-    async fn is_native_messaging_browser_ready(&self, app_id: &str, token: &TaskToken) -> bool {
+    async fn is_native_messaging_browser_ready(
+        &self,
+        app_id: &str,
+        incognito_flag: Option<&str>,
+        token: &TaskToken,
+    ) -> bool {
         let Some(ref bc) = self.browser else {
             return false;
         };
         let Some(kind) = BrowserKind::from_app_id(app_id) else {
             return false;
         };
-        (bc.is_active_session_for(Some(app_id)).await
-            || matches!(bc.connect_for_page_action(kind, token).await, Ok(true)))
+        let connected = if incognito_flag.is_some() {
+            self.try_connect_incognito_session(bc, kind, token).await
+        } else {
+            bc.is_active_session_for(Some(app_id)).await
+                || matches!(bc.connect_for_page_action(kind, token).await, Ok(true))
+        };
+        connected
             && bc.transport_kind().await
                 == Some(crate::browser::BrowserTransportKind::NativeMessagingExtension)
     }
@@ -2164,8 +2427,15 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
         bc: &BrowserController,
         expected_app_id: Option<&str>,
         registry: &ApplicationRegistry,
+        incognito_flag: Option<&str>,
         token: &TaskToken,
     ) -> bool {
+        if let Some(flag) = incognito_flag {
+            let kind = expected_app_id
+                .and_then(BrowserKind::from_app_id)
+                .unwrap_or_else(|| Self::incognito_browser_kind(flag));
+            return self.try_connect_incognito_session(bc, kind, token).await;
+        }
         let target_kind = expected_app_id
             .and_then(BrowserKind::from_app_id)
             .or_else(|| {
@@ -2328,5 +2598,293 @@ fn cancel_record(mut record: ActionRecord, reason: &str) -> ActionOutcome {
         record,
         message: format!("Cancelled: {reason}"),
         latencies,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::automation::platform::{LaunchResult, PlatformCapabilities};
+    use crate::browser::models::MockCdpTransport;
+    use crate::browser::{BrowserTargetIdentity, CdpTransport};
+    use crate::config::{ApplicationsConfig, built_in_app_defaults};
+    use serde_json::json;
+    use std::collections::BTreeMap;
+    use std::path::Path;
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    struct MockPlatform {
+        launches: Mutex<Vec<(PathBuf, Vec<String>)>>,
+    }
+
+    impl MockPlatform {
+        fn new() -> Self {
+            Self {
+                launches: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn launched_args(&self) -> Vec<Vec<String>> {
+            self.launches
+                .lock()
+                .expect("launch lock")
+                .iter()
+                .map(|(_, args)| args.clone())
+                .collect()
+        }
+    }
+
+    impl PlatformAutomation for MockPlatform {
+        fn capabilities(&self) -> PlatformCapabilities {
+            PlatformCapabilities {
+                platform_name: "windows-mock",
+                can_launch_apps: true,
+                can_enumerate_windows: true,
+                can_focus_windows: true,
+                can_inject_input: true,
+                can_read_accessibility_tree: false,
+                can_capture_global_ptt: false,
+                notes: "unit-test",
+            }
+        }
+
+        fn launch_application(
+            &self,
+            executable: &Path,
+            args: &[String],
+        ) -> Result<LaunchResult, AutomationError> {
+            self.launches
+                .lock()
+                .expect("launch lock")
+                .push((executable.to_path_buf(), args.to_vec()));
+            Ok(LaunchResult {
+                pid: Some(4242),
+                launched_target: executable.to_path_buf(),
+            })
+        }
+
+        fn open_folder(&self, _path: &Path) -> Result<(), AutomationError> {
+            Ok(())
+        }
+
+        fn open_file(&self, _path: &Path) -> Result<(), AutomationError> {
+            Ok(())
+        }
+
+        fn enumerate_windows(&self) -> Result<Vec<WindowInfo>, AutomationError> {
+            Ok(vec![WindowInfo {
+                hwnd: 1001,
+                pid: 555,
+                process_name: "chrome.exe".to_string(),
+                exe_path: None,
+                title: "Google Chrome".to_string(),
+                class_name: "Chrome_WidgetWin_1".to_string(),
+                is_visible: true,
+                is_minimized: false,
+                is_elevated: false,
+            }])
+        }
+
+        fn foreground_window(&self) -> Result<Option<WindowInfo>, AutomationError> {
+            Ok(None)
+        }
+
+        fn focus_window(&self, hwnd: isize) -> Result<WindowInfo, AutomationError> {
+            Ok(WindowInfo {
+                hwnd,
+                pid: 555,
+                process_name: "chrome.exe".to_string(),
+                exe_path: None,
+                title: "Google Chrome".to_string(),
+                class_name: "Chrome_WidgetWin_1".to_string(),
+                is_visible: true,
+                is_minimized: false,
+                is_elevated: false,
+            })
+        }
+
+        fn close_window(&self, _hwnd: isize) -> Result<(), AutomationError> {
+            Ok(())
+        }
+
+        fn type_text(
+            &self,
+            _text: &str,
+            _expected_target: Option<&WindowQuery>,
+        ) -> Result<(), AutomationError> {
+            panic!("must not fall back to OS SendInput type_text during incognito test")
+        }
+
+        fn press_key(
+            &self,
+            _chord: &KeyChord,
+            _expected_target: Option<&WindowQuery>,
+        ) -> Result<(), AutomationError> {
+            panic!("must not fall back to OS SendInput press_key during incognito test")
+        }
+    }
+
+    fn test_chrome_registry() -> ApplicationRegistry {
+        let cfg = ApplicationsConfig {
+            applications: built_in_app_defaults(),
+            folders: BTreeMap::new(),
+        };
+        let mut discovered = BTreeMap::new();
+        discovered.insert(
+            "chrome".to_string(),
+            (
+                PathBuf::from(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+                "test".to_string(),
+            ),
+        );
+        ApplicationRegistry::from_config(&cfg, &discovered)
+    }
+
+    fn normal_connected_controller() -> (Arc<BrowserController>, Arc<MockCdpTransport>) {
+        let transport = Arc::new(MockCdpTransport::new());
+        transport.set_handler(|_sid, method, _params| match method {
+            "Page.navigate" | "Target.createTarget" | "Input.insertText" | "DOM.focus" => {
+                panic!("incognito step leaked CDP method '{method}' into normal tab!")
+            }
+            "Target.getTargets" => Ok(json!({
+                "targetInfos": [{
+                    "targetId": "tab-normal",
+                    "type": "page",
+                    "title": "Normal Tab",
+                    "url": "https://normal.example/",
+                    "attached": true,
+                    "active": true,
+                    "incognito": false
+                }]
+            })),
+            _ => Ok(json!({})),
+        });
+        let controller = Arc::new(BrowserController::for_transport(
+            BrowserKind::Chrome,
+            Arc::clone(&transport) as Arc<dyn CdpTransport>,
+            BrowserTargetIdentity {
+                target_id: "tab-normal".to_string(),
+                session_id: Some("sid-normal".to_string()),
+                origin: "https://normal.example".to_string(),
+                url: "https://normal.example/".to_string(),
+                title: "Normal Tab".to_string(),
+            },
+            Some("sid-normal".to_string()),
+            Duration::from_secs(2),
+        ));
+        (controller, transport)
+    }
+
+    #[tokio::test]
+    async fn incognito_chain_launches_with_incognito_flags_and_ignores_normal_cdp_tab() {
+        let platform = Arc::new(MockPlatform::new());
+        let (controller, transport) = normal_connected_controller();
+        let engine = ExecutionEngine::with_browser_controller(
+            Arc::clone(&platform),
+            GeneralConfig::default(),
+            SafetyConfig::default(),
+            controller,
+        );
+        let reg = test_chrome_registry();
+        let cancel = CancellationController::new();
+        let token = cancel.begin_task(None);
+
+        let report = engine
+            .execute_plan(
+                TaskId(1),
+                vec![
+                    ActionKind::OpenApplication {
+                        app_id: "chrome".to_string(),
+                        args: vec!["--incognito".to_string()],
+                    },
+                    ActionKind::NavigateBrowser {
+                        url: "https://github.com/".to_string(),
+                        browser_id: "chrome".to_string(),
+                    },
+                    ActionKind::SearchWeb {
+                        query: "rust".to_string(),
+                        browser_id: "chrome".to_string(),
+                    },
+                    ActionKind::BrowserNewTab {
+                        browser_id: "chrome".to_string(),
+                        url: Some("https://chatgpt.com/".to_string()),
+                    },
+                ],
+                &reg,
+                &cancel,
+                &token,
+            )
+            .await;
+
+        assert!(
+            report.outcomes.iter().all(ActionOutcome::is_completed),
+            "expected all incognito steps to succeed: {:?}",
+            report
+                .outcomes
+                .iter()
+                .map(|o| &o.message)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            platform.launched_args(),
+            vec![
+                vec!["--incognito".to_string()],
+                vec!["--incognito".to_string(), "https://github.com/".to_string()],
+                vec![
+                    "--incognito".to_string(),
+                    "https://www.google.com/search?q=rust".to_string()
+                ],
+                vec![
+                    "--incognito".to_string(),
+                    "https://chatgpt.com/".to_string()
+                ],
+            ]
+        );
+        assert!(transport.take_commands().is_empty());
+    }
+
+    #[tokio::test]
+    async fn incognito_chain_refuses_typing_into_normal_tab_without_extension_access() {
+        let platform = Arc::new(MockPlatform::new());
+        let (controller, transport) = normal_connected_controller();
+        let engine = ExecutionEngine::with_browser_controller(
+            Arc::clone(&platform),
+            GeneralConfig::default(),
+            SafetyConfig::default(),
+            controller,
+        );
+        let reg = test_chrome_registry();
+        let cancel = CancellationController::new();
+        let token = cancel.begin_task(None);
+
+        let report = engine
+            .execute_plan(
+                TaskId(2),
+                vec![
+                    ActionKind::OpenApplication {
+                        app_id: "chrome".to_string(),
+                        args: vec!["--incognito".to_string()],
+                    },
+                    ActionKind::TypeText {
+                        text: "secret query".to_string(),
+                        expected_app_id: Some("chrome".to_string()),
+                    },
+                ],
+                &reg,
+                &cancel,
+                &token,
+            )
+            .await;
+
+        assert_eq!(report.outcomes.len(), 2);
+        assert!(report.outcomes[0].is_completed());
+        assert!(!report.outcomes[1].is_completed());
+        assert!(
+            report.outcomes[1].message.contains("Allow in Incognito"),
+            "unexpected failure message: {}",
+            report.outcomes[1].message
+        );
+        assert!(transport.take_commands().is_empty());
     }
 }

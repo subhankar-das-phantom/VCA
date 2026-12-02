@@ -368,6 +368,7 @@ mod win_bridge {
             url: url.to_string(),
             active,
             attached: false,
+            incognito: false,
         }
     }
 }

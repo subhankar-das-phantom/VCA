@@ -95,6 +95,8 @@ pub struct BrowserTarget {
     pub attached: bool,
     #[serde(default)]
     pub active: bool,
+    #[serde(default)]
+    pub incognito: bool,
 }
 
 /// Simplified tab summary exposed to workflow orchestration and reference resolution.
@@ -106,6 +108,8 @@ pub struct BrowserTab {
     pub url: String,
     pub origin: String,
     pub active: bool,
+    #[serde(default)]
+    pub incognito: bool,
 }
 
 /// Semantic role inferred from CDP Accessibility + DOM metadata.

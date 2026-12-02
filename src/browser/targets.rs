@@ -23,6 +23,8 @@ struct RawTargetInfo {
     attached: bool,
     #[serde(default)]
     active: bool,
+    #[serde(default)]
+    incognito: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -97,6 +99,7 @@ impl BrowserTargetManager {
                     target_type: info.target_type,
                     attached: info.attached,
                     active: info.active,
+                    incognito: info.incognito,
                 }
             })
             .collect();
@@ -124,6 +127,7 @@ impl BrowserTargetManager {
                     url: target.identity.url,
                     origin: target.identity.origin,
                     active,
+                    incognito: target.incognito,
                 }
             })
             .collect();

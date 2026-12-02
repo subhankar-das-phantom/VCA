@@ -160,6 +160,7 @@ impl BrowserTransport for ExternalCdpTransport {
                         .get("attached")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false),
+                    incognito: false,
                 });
             }
             Ok(tabs)
@@ -350,6 +351,7 @@ impl BrowserTransport for NativeMessagingCdpTransport {
                     title: t.title,
                     url: t.url,
                     active: t.active,
+                    incognito: t.incognito,
                 })
                 .collect())
         })
@@ -451,9 +453,9 @@ impl CdpTransport for NativeMessagingCdpTransport {
 
             if method == "Target.getTargets" {
                 let mut tabs = self.list_tabs(token).await?;
-                // Sort inactive tabs first and active tabs last so BrowserController's `.rev()`
-                // candidate prioritization selects the user's active tab first.
-                tabs.sort_by_key(|t| t.active);
+                // Sort incognito & inactive tabs first and active non-incognito tabs last so
+                // BrowserController's `.rev()` selects the user's normal active tab first.
+                tabs.sort_by_key(|t| (!t.incognito, t.active));
                 let infos: Vec<Value> = tabs
                     .into_iter()
                     .map(|t| {
@@ -464,6 +466,7 @@ impl CdpTransport for NativeMessagingCdpTransport {
                             "url": t.url,
                             "attached": t.session_id.is_some(),
                             "active": t.active,
+                            "incognito": t.incognito,
                         })
                     })
                     .collect();
@@ -498,6 +501,8 @@ impl CdpTransport for NativeMessagingCdpTransport {
                             "title": tab.title,
                             "url": tab.url,
                             "attached": tab.session_id.is_some(),
+                            "active": tab.active,
+                            "incognito": tab.incognito,
                         }
                     }));
                 }

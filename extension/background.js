@@ -454,6 +454,7 @@ async function handleListTabs() {
       url,
       active: Boolean(tab.active),
       attached: attachedTabs.has(tab.id),
+      incognito: Boolean(tab.incognito),
     });
   }
 
@@ -647,6 +648,29 @@ async function handleSendCdpCommand(cmd) {
         code: NM_ERROR.INTERNAL_PAGE_BLOCKED,
         message: "Target.createTarget only allows http://, https://, or about:blank URLs",
       };
+    }
+    if (cdpParams.incognito === true) {
+      try {
+        const win = await chrome.windows.create({
+          incognito: true,
+          ...(targetUrl.length > 0 ? { url: targetUrl } : {}),
+        });
+        const firstTab = Array.isArray(win?.tabs) ? win.tabs[0] : null;
+        if (!firstTab || typeof firstTab.id !== "number") {
+          return {
+            ok: false,
+            code: NM_ERROR.PROTOCOL_ERROR,
+            message: "Chrome opened an incognito window without exposing a tab (enable 'Allow in Incognito' on VCA Browser Bridge in chrome://extensions)",
+          };
+        }
+        return { ok: true, result: { targetId: String(firstTab.id) } };
+      } catch (err) {
+        return {
+          ok: false,
+          code: NM_ERROR.PROTOCOL_ERROR,
+          message: err instanceof Error ? err.message : "Failed to create incognito window",
+        };
+      }
     }
     const created = await chrome.tabs.create(
       targetUrl.length > 0 ? { url: targetUrl } : {}

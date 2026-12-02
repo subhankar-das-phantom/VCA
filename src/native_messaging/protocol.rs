@@ -160,6 +160,8 @@ pub struct NmTabInfo {
     pub url: String,
     pub active: bool,
     pub attached: bool,
+    #[serde(default)]
+    pub incognito: bool,
 }
 
 /// Typed response envelope returned from the Chrome extension to VCA.

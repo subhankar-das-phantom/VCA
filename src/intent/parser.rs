@@ -187,6 +187,12 @@ impl DeterministicParser {
                                 active_browser_in_chain = browser_id.clone();
                                 active_app_in_chain = Some(browser_id.clone());
                             }
+                            ActionKind::ClickElement { target }
+                                if target.eq_ignore_ascii_case("New chat") =>
+                            {
+                                active_app_in_chain
+                                    .get_or_insert_with(|| active_browser_in_chain.clone());
+                            }
                             _ => {}
                         }
                     }
@@ -423,11 +429,40 @@ fn parse_single_clause(
             "open a new tab for ",
             "open new tab for ",
         ],
-    ) && let Some(url) = parse_web_url_candidate(rest)
+    ) && let Some(url) = resolve_tab_navigation_url(rest)
     {
         return Some(vec![ActionKind::BrowserNewTab {
             browser_id: active_browser.to_string(),
             url: Some(url),
+        }]);
+    }
+    if let Some(open_target) = strip_any_prefix(
+        clean_raw.trim(),
+        &["open ", "go to ", "navigate to ", "visit ", "launch "],
+    ) && let Some(inner) =
+        strip_trailing_ci(trim_trailing_sentence_punct(open_target), " in a new tab")
+            .or_else(|| strip_trailing_ci(trim_trailing_sentence_punct(open_target), " in new tab"))
+        && let Some(url) = resolve_tab_navigation_url(inner)
+    {
+        return Some(vec![ActionKind::BrowserNewTab {
+            browser_id: active_browser.to_string(),
+            url: Some(url),
+        }]);
+    }
+    if let Some((new_chat_dest, _matched)) = parse_new_chat_phrase(&norm) {
+        if let Some(dest) = new_chat_dest {
+            return Some(vec![
+                ActionKind::NavigateBrowser {
+                    url: dest.url_for_query(None),
+                    browser_id: active_browser.to_string(),
+                },
+                ActionKind::ClickElement {
+                    target: "New chat".to_string(),
+                },
+            ]);
+        }
+        return Some(vec![ActionKind::ClickElement {
+            target: "New chat".to_string(),
         }]);
     }
     if matches!(
@@ -738,6 +773,14 @@ fn parse_single_clause(
                 app_id: app.id.clone(),
             }]);
         }
+    }
+
+    // Incognito / InPrivate browser launch ("open incognito", "open chrome incognito", "open edge inprivate").
+    if let Some((app_id, flag)) = parse_incognito_launch(&norm, active_browser) {
+        return Some(vec![ActionKind::OpenApplication {
+            app_id,
+            args: vec![flag],
+        }]);
     }
 
     // Open application OR registered project folder ("open chrome", "launch notepad", "fire up vs code", "bring up edge", "run notepad").
@@ -1264,6 +1307,136 @@ fn parse_ai_destination_name(norm: &str) -> Option<AiDestination> {
     }
 }
 
+fn resolve_tab_navigation_url(raw: &str) -> Option<String> {
+    if let Some(url) = parse_web_url_candidate(raw) {
+        return Some(url);
+    }
+    let norm = clean_target_phrase(&normalize_command(raw));
+    if let Some(dest) = parse_ai_destination_name(&norm) {
+        return Some(dest.url_for_query(None));
+    }
+    well_known_site_url(&norm)
+}
+
+fn parse_new_chat_phrase(norm: &str) -> Option<(Option<AiDestination>, ())> {
+    let trimmed = norm.trim();
+    let mut base = trimmed;
+    let mut dest_opt = None;
+    for (suffix, dest) in [
+        (" on chatgpt", AiDestination::ChatGpt),
+        (" in chatgpt", AiDestination::ChatGpt),
+        (" with chatgpt", AiDestination::ChatGpt),
+        (" on chat gpt", AiDestination::ChatGpt),
+        (" in chat gpt", AiDestination::ChatGpt),
+        (" with chat gpt", AiDestination::ChatGpt),
+        (" on gemini", AiDestination::Gemini),
+        (" in gemini", AiDestination::Gemini),
+        (" with gemini", AiDestination::Gemini),
+    ] {
+        if let Some(prefix) = trimmed.strip_suffix(suffix) {
+            base = prefix.trim();
+            dest_opt = Some(dest);
+            break;
+        }
+    }
+    if matches!(
+        base,
+        "new chat"
+            | "start a new chat"
+            | "start new chat"
+            | "open a new chat"
+            | "open new chat"
+            | "fresh chat"
+            | "start a fresh chat"
+            | "create a new chat"
+            | "create new chat"
+    ) {
+        Some((dest_opt, ()))
+    } else {
+        None
+    }
+}
+
+fn parse_incognito_launch(norm: &str, active_browser: &str) -> Option<(String, String)> {
+    let rest = strip_any_prefix(
+        norm,
+        &[
+            "open an ",
+            "open a ",
+            "open ",
+            "launch an ",
+            "launch a ",
+            "launch ",
+            "start an ",
+            "start a ",
+            "start ",
+            "run ",
+            "bring up ",
+            "fire up ",
+            "switch to ",
+            "new ",
+        ],
+    )?;
+
+    let mut cur = rest.trim();
+    loop {
+        let before = cur;
+        for prefix in ["a ", "an ", "the ", "new "] {
+            if let Some(next) = cur.strip_prefix(prefix) {
+                cur = next.trim();
+            }
+        }
+        for suffix in [" window", " mode", " browser", " tab"] {
+            if let Some(next) = cur.strip_suffix(suffix) {
+                cur = next.trim();
+            }
+        }
+        if cur == before {
+            break;
+        }
+    }
+
+    let flag_for = |browser_id: &str| -> String {
+        if browser_id == "edge" {
+            "-inprivate".to_string()
+        } else {
+            "--incognito".to_string()
+        }
+    };
+
+    match cur {
+        "incognito" | "private" => {
+            let browser = if active_browser == "edge" {
+                "edge"
+            } else {
+                "chrome"
+            };
+            Some((browser.to_string(), flag_for(browser)))
+        }
+        "chrome incognito"
+        | "chrome in incognito"
+        | "google chrome incognito"
+        | "google chrome in incognito"
+        | "incognito chrome"
+        | "chrome private"
+        | "chrome in private"
+        | "browser incognito"
+        | "browser in incognito" => Some(("chrome".to_string(), "--incognito".to_string())),
+        "inprivate"
+        | "in private"
+        | "edge inprivate"
+        | "edge in inprivate"
+        | "edge in private"
+        | "edge incognito"
+        | "edge in incognito"
+        | "microsoft edge inprivate"
+        | "microsoft edge in private"
+        | "microsoft edge incognito"
+        | "inprivate edge" => Some(("edge".to_string(), "-inprivate".to_string())),
+        _ => None,
+    }
+}
+
 fn well_known_site_url(norm: &str) -> Option<String> {
     let url = match strip_web_noun_suffix(norm) {
         "github" | "git hub" => "https://github.com/",
@@ -1626,6 +1799,12 @@ fn split_compound_clauses(input: &str) -> Vec<&str> {
 
 fn starts_with_compound_command_verb(raw: &str) -> bool {
     let norm = normalize_command(strip_polite_prefixes(raw));
+    if matches!(
+        norm.as_str(),
+        "new chat" | "new tab" | "new incognito" | "new inprivate"
+    ) {
+        return true;
+    }
     strip_any_prefix(
         &norm,
         &[
@@ -1661,6 +1840,10 @@ fn starts_with_compound_command_verb(raw: &str) -> bool {
             "select ",
             "check ",
             "uncheck ",
+            "new chat ",
+            "new tab ",
+            "new incognito ",
+            "new inprivate ",
         ],
     )
     .is_some()
@@ -3591,5 +3774,146 @@ mod tests {
                 "failed for Turn-2 follow-up `{phrase}`"
             );
         }
+    }
+
+    #[test]
+    fn parses_incognito_new_chat_and_new_tab_commands() {
+        let reg = test_registry();
+        let cold_ctx = TaskContext::default();
+
+        for phrase in [
+            "open incognito",
+            "open chrome incognito",
+            "open chrome in incognito mode",
+            "launch incognito window",
+        ] {
+            assert_eq!(
+                DeterministicParser::parse(phrase, false, &cold_ctx, &reg, "chrome"),
+                ParsedIntent::Actions {
+                    actions: vec![ActionKind::OpenApplication {
+                        app_id: "chrome".to_string(),
+                        args: vec!["--incognito".to_string()],
+                    }],
+                    supersedes_active: false,
+                },
+                "failed for incognito phrase `{phrase}`"
+            );
+        }
+
+        assert_eq!(
+            DeterministicParser::parse("open edge inprivate", false, &cold_ctx, &reg, "chrome"),
+            ParsedIntent::Actions {
+                actions: vec![ActionKind::OpenApplication {
+                    app_id: "edge".to_string(),
+                    args: vec!["-inprivate".to_string()],
+                }],
+                supersedes_active: false,
+            }
+        );
+
+        assert_eq!(
+            DeterministicParser::parse(
+                "open incognito and go to github.com",
+                false,
+                &cold_ctx,
+                &reg,
+                "chrome",
+            ),
+            ParsedIntent::Actions {
+                actions: vec![
+                    ActionKind::OpenApplication {
+                        app_id: "chrome".to_string(),
+                        args: vec!["--incognito".to_string()],
+                    },
+                    ActionKind::NavigateBrowser {
+                        url: "https://github.com".to_string(),
+                        browser_id: "chrome".to_string(),
+                    },
+                ],
+                supersedes_active: false,
+            }
+        );
+
+        assert_eq!(
+            DeterministicParser::parse(
+                "open incognito and search rust lang",
+                false,
+                &cold_ctx,
+                &reg,
+                "chrome",
+            ),
+            ParsedIntent::Actions {
+                actions: vec![
+                    ActionKind::OpenApplication {
+                        app_id: "chrome".to_string(),
+                        args: vec!["--incognito".to_string()],
+                    },
+                    ActionKind::SearchWeb {
+                        query: "rust lang".to_string(),
+                        browser_id: "chrome".to_string(),
+                    },
+                ],
+                supersedes_active: false,
+            }
+        );
+
+        for phrase in ["new chat", "start a new chat", "open new chat"] {
+            assert_eq!(
+                DeterministicParser::parse(phrase, false, &cold_ctx, &reg, "chrome"),
+                ParsedIntent::Actions {
+                    actions: vec![ActionKind::ClickElement {
+                        target: "New chat".to_string(),
+                    }],
+                    supersedes_active: false,
+                },
+                "failed for new chat phrase `{phrase}`"
+            );
+        }
+
+        assert_eq!(
+            DeterministicParser::parse(
+                "start a new chat on chatgpt and ask what is Rust",
+                false,
+                &cold_ctx,
+                &reg,
+                "chrome",
+            ),
+            ParsedIntent::Actions {
+                actions: vec![
+                    ActionKind::NavigateBrowser {
+                        url: "https://chatgpt.com/".to_string(),
+                        browser_id: "chrome".to_string(),
+                    },
+                    ActionKind::ClickElement {
+                        target: "New chat".to_string(),
+                    },
+                    ActionKind::TypeText {
+                        text: "what is Rust".to_string(),
+                        expected_app_id: Some("chrome".to_string()),
+                    },
+                    ActionKind::SubmitPrompt {
+                        expected_app_id: Some("chrome".to_string()),
+                    },
+                ],
+                supersedes_active: false,
+            }
+        );
+
+        assert_eq!(
+            DeterministicParser::parse(
+                "open chatgpt in a new tab",
+                false,
+                &cold_ctx,
+                &reg,
+                "chrome",
+            ),
+            ParsedIntent::Actions {
+                actions: vec![ActionKind::BrowserNewTab {
+                    browser_id: "chrome".to_string(),
+                    url: Some("https://chatgpt.com/".to_string()),
+                }],
+                supersedes_active: false,
+            }
+        );
     }
 }

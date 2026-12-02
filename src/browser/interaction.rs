@@ -941,6 +941,7 @@ fn tab_from_identity(identity: &BrowserTargetIdentity, active: bool) -> BrowserT
         url: identity.url.clone(),
         origin: identity.origin.clone(),
         active,
+        incognito: false,
     }
 }
 

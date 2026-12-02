@@ -1,5 +1,5 @@
 # VCA Project — Full Context Handoff (Complete Master History & Current State)
-*Updated: 2026-12-02T15:31:00+05:30 | Preserves the full Phases 0–5 foundation AND documents Phases 6, 6B, 7, 8, Desktop Polish, Parakeet TDT 0.6B v3 INT8, active-tab CDP auto-attach + Send button fallback + Turn-2 ChatGPT/Gemini submission fix, and installed live-verified release status.*
+*Updated: 2026-12-02T16:30:00+05:30 | Preserves the full Phases 0–5 foundation AND documents Phases 6, 6B, 7, 8, Desktop Polish, Parakeet TDT 0.6B v3 INT8, active-tab CDP auto-attach + same-chat ChatGPT/Gemini reuse + isolated Incognito/InPrivate execution, and installed live-verified release status.*
 
 ---
 
@@ -129,7 +129,7 @@ Recent timeline (newest -> baseline):
 
 | Check / Test Target | Result | Notes |
 |---|---|---|
-| `src/lib.rs` unit tests | **256 passed** | Includes Parakeet TDT 0.6B v3 INT8 model verification/corrupt-asset tests, >1 MiB Chrome AX/DOM NM framing, `"charge a bit"` / `"charger bt"` / `"okay so"` / `"ask <prompt>"` chains, AI web `open_application` -> `navigate_browser` fallback, and Ollama cold first-request budget tests |
+| `src/lib.rs` unit tests | **266 passed** | Includes Parakeet TDT 0.6B v3 INT8 model verification/corrupt-asset tests, >1 MiB Chrome AX/DOM NM framing, incognito/new-chat/new-tab parser & engine isolation checks, same-chat AI reuse controller tests, `"charge a bit"` / `"charger bt"` / `"okay so"` / `"ask <prompt>"` chains, and Ollama cold first-request budget tests |
 | `src/bin/vca_setup.rs` unit tests | **2 passed** | Installer CLI / path resolution + locked-target `.old.<pid>` rename upgrade & backup cleanup |
 | `browser_adversarial_tests` | **17 passed** | |
 | `cancellation_tests` | **1 passed** | |
@@ -151,12 +151,12 @@ Recent timeline (newest -> baseline):
 | `unified_integration_tests` | **9 passed** | |
 | `unified_safety_tests` | **7 passed** | |
 | `windows_integration` | **1 passed, 10 ignored** | 10 live hardware/desktop tests are `#[ignore]` opt-in |
-| **TOTAL (`cargo test -j 2`)** | **404 passed, 0 failed, 10 ignored** | Run cleanly with `cargo fmt --all -- --check` & `cargo clippy --all-targets -j 2 -- -D warnings` (0 warnings) |
+| **TOTAL (`cargo test -j 2`)** | **414 passed, 0 failed, 10 ignored** | Run cleanly with `cargo fmt --all -- --check` & `cargo clippy --all-targets -j 2 -- -D warnings` (0 warnings) |
 
 Additional verified runtime checks on latest code:
-- `cargo build --release`: passed (`vca.exe` = `12,516,352` B, `vca_setup.exe` = `848,896` B, `dist\VCA-0.1.0-win64.zip` = `79,695,056` B)
-- `.\target\release\vca_setup.exe install --quiet | Out-String`: exited `0` (upgraded `%LOCALAPPDATA%\Programs\VCA\vca.exe` & `uninstall.exe` over running processes)
-- `& "$env:LOCALAPPDATA\Programs\VCA\vca.exe" status | Out-String` & `.\target\release\vca.exe chrome-bridge-test --live`: exited `0` (`Speech: Ready (Parakeet TDT 0.6B v3 (int8))`, `Chrome Bridge: Connected (Chrome extension live)`, discovered 119 accessible/DOM elements on live `https://chatgpt.com/` tab `137750786` after shallow `DOM.getDocument { depth: 2 }` fix)
+- `cargo build --release -j 2 --bin vca --bin vca_setup`: passed (`vca.exe` = `12,678,656` B, `vca_setup.exe` = `848,896` B, `dist\VCA-0.1.0-win64.zip` = `79,755,588` B)
+- `& .\dist\VCA-0.1.0-win64\vca_setup.exe install --quiet | Out-String`: exited `0` (upgraded `%LOCALAPPDATA%\Programs\VCA\vca.exe` & `uninstall.exe`; SHA-256 verified match `333B7455...` with `dist\VCA-0.1.0-win64\vca.exe`)
+- `& "$env:LOCALAPPDATA\Programs\VCA\vca.exe" status`, `chrome-bridge-test --live`, live `"Ask ChatGPT, add 10 to that"`, and `"open incognito and go to github.com"`: exited `0` (`Speech: Ready (Parakeet TDT 0.6B v3 (int8))`, `Chrome Bridge: Connected (Chrome extension live)`, reused active ChatGPT thread `tab_id=137750803` `https://chatgpt.com/c/6b0ff9c6-7fdc-83ee-bbbb-e8aaac5d492c` in `10.1 ms` without reloading or opening a new tab, and opened GitHub in incognito while keeping the 5 normal Chrome tabs untouched)
 
 ---
 
