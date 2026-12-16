@@ -105,11 +105,16 @@
 
 ## Phase 8 — Security Audit, Benchmarks, Native Installer & Documentation (Completed)
 - [x] Security audit & regression tests (`tests/phase8_security_audit_tests.rs`), fixing `OpenFolder` unregistered-path `SafetyPolicy` enforcement and GUI dictation redaction.
-- [x] Full automated suite verified (`cargo test -j 2`: **414 passed, 0 failed, 10 ignored**; `cargo fmt --all -- --check` & `cargo clippy --all-targets -j 2 -- -D warnings` clean; `node --check extension\background.js` clean).
+- [x] Full automated suite verified (`cargo test -j 2`: **425 passed, 0 failed, 10 ignored**; `cargo fmt --all -- --check` & `cargo clippy --all-targets -j 2 -- -D warnings` clean; `node --check extension\background.js` clean).
 - [x] Self-contained Win32 installer/uninstaller (`src/bin/vca_setup.rs`, hardened `.old.<pid>` locked-binary upgrade) and bundle script (`installer/build_installer_bundle.ps1`) persisting settings to `%APPDATA%\VCA\config.toml` and bundling speech ONNX assets without copying large LLMs. See [RELEASE_CHECKLIST.md](file:///d:/SIDE%20PROJECTS/VCA/docs/RELEASE_CHECKLIST.md) and [Vca Context Handoff.md](file:///d:/SIDE%20PROJECTS/VCA/Vca%20Context%20Handoff.md).
 - [x] **Post-Phase 8 Live Browser & Speech Upgrades (Verified Live on `main`):**
   - Added NVIDIA Parakeet TDT 0.6B v3 (`int8`) speech engine alongside Moonshine (`src/speech/`).
   - Upgraded live ChatGPT/Gemini Chrome bridge (`depth: 2` shallow DOM + per-candidate `describeNode`, nested `contenteditable` pruning, `DOM.focus(Send) + Enter` submission fallback, VCA-GUI active-tab auto-attach, and Turn-2 AI prompt handling).
   - Added **same-chat AI tab continuation** (`try_reuse_open_ai_chat_tab` keeps active ChatGPT/Gemini `/c/...` or `/app/...` threads until `"new chat"` or `"open ... in a new tab"`) and **strictly isolated Incognito / InPrivate support** (`--incognito` / `-inprivate`, `guard_incognito_dispatch_action`, and `incognito: bool` tab separation).
+- [x] **Autonomous Continuous Evolution Iterations 1–3 (Verified on `main` — see [ENGINEERING_JOURNAL.md](ENGINEERING_JOURNAL.md)):**
+  - **Iteration 1 (Pre-Emptive Runtime):** Supervised non-blocking `VcaRuntime` task execution (`pending_exec`), caller-thread `cancel_active_now`, PTT voice-correction interruption (`begin_task`), async speech ONNX hot-swap (`spawn_speech_model_load`), and bounded shutdown.
+  - **Iteration 2 (Screen & Error Understanding):** Fixed `BrowserController::read_page` incognito flag propagation; implemented UIA COM STA `inspect_window_text` (`ReadActiveWindow` with password redaction & offscreen filtering) + actionable quarantined `ReadPage`/`ReadActiveWindow` error/content summaries.
+  - **Iteration 3 (Desktop Window Tiling & Quarantined Clipboard):** Native Win32 `ManageWindow` (`Maximize`, `Minimize`, `Restore`, multi-monitor `SnapLeft`/`SnapRight`), read-only `CF_UNICODETEXT` `ReadClipboard` (`UntrustedSource::Clipboard`), and compound `WaitForWindow` readiness insertion.
 - [ ] Optional **Allow in Incognito** extension toggle in `chrome://extensions` if DOM typing/reading inside Chrome incognito windows is desired.
+- [ ] Optional local TOML user preference/alias memory store & local Windows TTS toggle (backlog items in `docs/ENGINEERING_JOURNAL.md`).
 - [ ] Future `#[cfg(target_os = "linux")]` backend (post-v0.1.0).

@@ -328,8 +328,8 @@ uiautomation = "0.25.3"
 ## 7. Authoritative Execution Primitives & Reasoning Schema
 
 ### Execution Engine `ActionKind` Variants (`src/execution/action.rs`)
-- **Application & Window:** `OpenApplication`, `CloseApplication`, `FocusApplication`, `FocusControl`, `WaitForWindow`
-- **Files / Folders:** `OpenFolder`, `OpenFile`
+- **Application & Window:** `OpenApplication`, `CloseApplication`, `FocusApplication`, `FocusControl`, `ManageWindow`, `ReadActiveWindow`, `WaitForWindow`
+- **Clipboard / Files / Folders:** `ReadClipboard`, `OpenFolder`, `OpenFile`
 - **Browser / Web:** `SearchWeb`, `NavigateBrowser`, `BrowserNewTab`, `BrowserSwitchTab`, `BrowserCloseTab`, `BrowserNavigateBack`, `BrowserNavigateForward`, `BrowserReload`, `BrowserFocusElement`, `ReadPage`, `WaitForElement`
 - **Desktop / UI Interaction:** `ClickElement`, `ToggleControl`, `SelectOption`, `ExpandCollapseControl`, `TypeText`, `PressKey`, `Scroll`, `SubmitPrompt`
 - **Session & Dictation:** `EnterDictation`, `ExitDictation`, `CancelTask`
@@ -381,6 +381,7 @@ Key reasoning defaults & fields (`src/config/schema.rs`):
 ## 10. Key Reference & Documentation Links
 
 - [`README.md`](file:///d:/SIDE%20PROJECTS/VCA/README.md) — Overview & Quick Start
+- [`docs/ENGINEERING_JOURNAL.md`](file:///d:/SIDE%20PROJECTS/VCA/docs/ENGINEERING_JOURNAL.md) — Capability Matrix, Prioritized Backlog, and Autonomous Evolution Iterations 1–3 log
 - [`docs/ARCHITECTURE.md`](file:///d:/SIDE%20PROJECTS/VCA/docs/ARCHITECTURE.md) — Full 10-stage pipeline, UIA/CDP, Reasoning, Bridge & UI architecture
 - [`docs/PHASE_6B_VALIDATION.md`](file:///d:/SIDE%20PROJECTS/VCA/docs/PHASE_6B_VALIDATION.md) — Ollama lifecycle, 52-case comparison benchmark & audio probe results
 - [`docs/PHASE_7_UI.md`](file:///d:/SIDE%20PROJECTS/VCA/docs/PHASE_7_UI.md) — Fluent Dark Win32 UI, Tray, `VcaVoiceOverlayPill`, Model Inventory & 9-step shutdown

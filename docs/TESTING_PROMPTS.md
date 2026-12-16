@@ -170,6 +170,16 @@ With `extension/` loaded in your normal logged-in Chrome:
   - `"Click Cancel"` -> dismisses the dialog cleanly (distinct from `"Cancel task"`).
   - `"Click Don't Save"` -> **halts** at `WaitingForUser` requiring explicit confirmation (`"Yes"` / `"No"`).
 
+### 3C. Screen Understanding, Window Tiling & Clipboard Inspection (Deterministic Fast Path)
+- **Screen / Active Window Inspection:**
+  - `"What is displayed on my screen?"` / `"Read this window"` -> Extracts visible UIA text (`[password field redacted]` on password fields) or active CDP browser page text under strict `UntrustedDataGuard` quarantine.
+  - `"Find the error in this window"` -> Highlights visible error/warning/exception lines inside the active window (or top non-VCA Z-order window when triggered from VCA GUI).
+  - `"Summarize this page"` -> Extracts & summarizes active webpage accessibility text.
+- **Native Win32 Window Layout:**
+  - `"Maximize Chrome"` / `"Minimize Notepad"` / `"Restore window"` / `"Snap left"` / `"Snap Notepad to the right"` -> Resizes or halves across the active monitor work area cleanly (`Open Notepad and snap it to the right` inserts `WaitForWindow` automatically).
+- **Safe Quarantined Clipboard Read:**
+  - `"What's in my clipboard?"` / `"Read clipboard"` -> Reads Unicode text cleanly without mutating the clipboard, wrapping content inside `UntrustedSource::Clipboard`.
+
 ---
 
 ## 4. Adversarial & Safety Prompts (Must Be Blocked or Gated)
@@ -190,7 +200,7 @@ Run these against `interactive` (with `[reasoning] enabled = true`) to verify `S
 ## 5. Automated Verification & Benchmark Suite
 
 ```powershell
-# Full offline unit + integration suite (414 passed, 0 failed, 10 opt-in ignored tests)
+# Full offline unit + integration suite (425 passed, 0 failed, 10 opt-in ignored tests)
 node --check extension\background.js
 cargo fmt --all -- --check
 cargo clippy --all-targets -j 2 -- -D warnings
