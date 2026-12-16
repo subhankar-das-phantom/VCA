@@ -9,7 +9,7 @@ use crate::automation::platform::{
     AutomationError, LaunchResult, PlatformAutomation, PlatformCapabilities, UiAutomationBackend,
     WindowInfo, WindowQuery,
 };
-use crate::execution::action::KeyChord;
+use crate::execution::action::{KeyChord, WindowLayoutOp};
 use std::path::Path;
 use std::sync::OnceLock;
 
@@ -97,6 +97,18 @@ impl PlatformAutomation for WindowsPlatform {
         expected_target: Option<&WindowQuery>,
     ) -> Result<(), AutomationError> {
         input::press_key(chord, expected_target)
+    }
+
+    fn set_window_layout(
+        &self,
+        hwnd: isize,
+        layout: WindowLayoutOp,
+    ) -> Result<WindowInfo, AutomationError> {
+        window::set_window_layout(hwnd, layout)
+    }
+
+    fn read_clipboard_text(&self, max_chars: usize) -> Result<Option<String>, AutomationError> {
+        input::read_clipboard_text(max_chars)
     }
 }
 

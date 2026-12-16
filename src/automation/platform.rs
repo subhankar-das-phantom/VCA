@@ -1,4 +1,6 @@
-use crate::execution::action::{ExpandDesiredState, KeyChord, ScrollDirection, ToggleDesiredState};
+use crate::execution::action::{
+    ExpandDesiredState, KeyChord, ScrollDirection, ToggleDesiredState, WindowLayoutOp,
+};
 use crate::execution::cancellation::TaskToken;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
@@ -341,6 +343,19 @@ pub trait UiAutomationBackend: Send + Sync {
             ),
         })
     }
+
+    /// Extracts visible non-sensitive text snippets from a native window's UIA tree,
+    /// skipping offscreen controls and redacting password fields.
+    fn inspect_window_text(
+        &self,
+        hwnd: isize,
+        max_chars: usize,
+        options: &UiaSearchOptions,
+        token: Option<&TaskToken>,
+    ) -> Result<Vec<String>, AutomationError> {
+        let _ = (hwnd, max_chars, options, token);
+        Ok(Vec::new())
+    }
 }
 
 /// Thin platform interface implemented directly by `WindowsPlatform` on Windows
@@ -400,4 +415,23 @@ pub trait PlatformAutomation: Send + Sync {
         chord: &KeyChord,
         expected_target: Option<&WindowQuery>,
     ) -> Result<(), AutomationError>;
+
+    /// Applies a native window layout state (maximize, minimize, restore, snap left/right).
+    fn set_window_layout(
+        &self,
+        hwnd: isize,
+        layout: WindowLayoutOp,
+    ) -> Result<WindowInfo, AutomationError> {
+        let _ = (hwnd, layout);
+        Err(AutomationError::NativeFailure {
+            op: "set_window_layout",
+            detail: "window layout control not supported on this backend".to_string(),
+        })
+    }
+
+    /// Reads plain Unicode text from the OS clipboard without modifying clipboard contents.
+    fn read_clipboard_text(&self, max_chars: usize) -> Result<Option<String>, AutomationError> {
+        let _ = max_chars;
+        Ok(None)
+    }
 }

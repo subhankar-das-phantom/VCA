@@ -57,6 +57,27 @@ pub enum ExpandDesiredState {
     Toggle,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum WindowLayoutOp {
+    Maximize,
+    Minimize,
+    Restore,
+    SnapLeft,
+    SnapRight,
+}
+
+impl WindowLayoutOp {
+    pub fn verb_past_tense(self) -> &'static str {
+        match self {
+            Self::Maximize => "Maximized",
+            Self::Minimize => "Minimized",
+            Self::Restore => "Restored",
+            Self::SnapLeft => "Snapped left",
+            Self::SnapRight => "Snapped right",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Modifier {
     Ctrl,
@@ -258,6 +279,17 @@ pub enum ActionKind {
         timeout_ms: u64,
     },
     ReadPage {
+        max_chars: usize,
+    },
+    ReadActiveWindow {
+        max_chars: usize,
+        focus_query: Option<String>,
+    },
+    ManageWindow {
+        app_id: Option<String>,
+        layout: WindowLayoutOp,
+    },
+    ReadClipboard {
         max_chars: usize,
     },
     SubmitPrompt {

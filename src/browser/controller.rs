@@ -1170,6 +1170,7 @@ impl BrowserController {
     ) -> Result<(BrowserOperationResult, QuarantinedText), BrowserError> {
         let mut guard = self.state.lock().await;
         let (transport, session_id, target) = snapshot_session(&mut guard)?;
+        let incognito = guard.active_tab_incognito;
         let discovery = BrowserElementDiscovery::new(transport);
         let raw = discovery
             .read_page_text(Some(&session_id), max_chars, Some(token), self.op_timeout)
@@ -1185,7 +1186,7 @@ impl BrowserController {
                     url: target.url,
                     origin: target.origin,
                     active: true,
-                    incognito: false,
+                    incognito,
                 }),
                 matched_element: None,
                 page_text: Some(raw),
@@ -2602,5 +2603,50 @@ mod tests {
         assert_eq!(chosen.len(), 1);
         assert_eq!(chosen[0].identity.target_id, "tab-norm");
         assert!(!chosen[0].incognito);
+    }
+
+    #[tokio::test]
+    async fn read_page_preserves_active_tab_incognito_flag() {
+        let transport = Arc::new(MockCdpTransport::new());
+        transport.set_handler(|_sid, method, _params| match method {
+            "Accessibility.getFullAXTree" => Ok(json!({
+                "nodes": [
+                    {
+                        "nodeId": "0",
+                        "role": { "value": "RootWebArea" },
+                        "name": { "value": "Private Page" },
+                        "childIds": ["1"]
+                    },
+                    {
+                        "nodeId": "1",
+                        "parentId": "0",
+                        "role": { "value": "StaticText" },
+                        "name": { "value": "Secret note" }
+                    }
+                ]
+            })),
+            other => panic!("unexpected CDP method '{other}'"),
+        });
+
+        let controller = BrowserController::for_transport(
+            BrowserKind::Chrome,
+            Arc::clone(&transport) as Arc<dyn CdpTransport>,
+            BrowserTargetIdentity {
+                target_id: "tab-incog".to_string(),
+                session_id: Some("sid-incog".to_string()),
+                origin: "https://example.com".to_string(),
+                url: "https://example.com/private".to_string(),
+                title: "Private Page".to_string(),
+            },
+            Some("sid-incog".to_string()),
+            Duration::from_secs(2),
+        );
+        controller.state.lock().await.active_tab_incognito = true;
+
+        let cancel = CancellationController::new();
+        let token = cancel.begin_task(None);
+        let (res, quarantined) = controller.read_page(1000, &token).await.unwrap();
+        assert_eq!(res.tab.as_ref().map(|t| t.incognito), Some(true));
+        assert!(quarantined.as_escaped_body().contains("Secret note"));
     }
 }

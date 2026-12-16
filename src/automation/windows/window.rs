@@ -1,8 +1,12 @@
 use crate::automation::platform::{AutomationError, WindowInfo, WindowQuery};
 use crate::automation::windows::from_wide_slice;
+use crate::execution::action::WindowLayoutOp;
 use std::path::PathBuf;
 use windows::Win32::Foundation::{
     CloseHandle, HANDLE, HWND, LPARAM, SetLastError, WIN32_ERROR, WPARAM,
+};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
 };
 use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows::Win32::System::Threading::{
@@ -13,8 +17,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows::Win32::UI::WindowsAndMessaging::{
     ASFW_ANY, AllowSetForegroundWindow, BringWindowToTop, EnumWindows, GetClassNameW,
     GetForegroundWindow, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
-    IsWindow, IsWindowVisible, PostMessageW, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow,
-    WM_CLOSE,
+    IsWindow, IsWindowVisible, PostMessageW, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
+    SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow, SetWindowPos, ShowWindow, WM_CLOSE,
 };
 use windows::core::{BOOL, PWSTR};
 
@@ -230,6 +234,97 @@ pub fn close_window(hwnd_raw: isize) -> Result<(), AutomationError> {
             op: "PostMessageW(WM_CLOSE)",
             detail: err.to_string(),
         }
+    })
+}
+
+/// Computes target `(x, y, width, height)` inside a monitor's `rcWork` rectangle for tiling ops.
+pub(crate) fn compute_snap_bounds(
+    work_left: i32,
+    work_top: i32,
+    work_right: i32,
+    work_bottom: i32,
+    layout: WindowLayoutOp,
+) -> Option<(i32, i32, i32, i32)> {
+    let total_w = work_right.saturating_sub(work_left).max(200);
+    let total_h = work_bottom.saturating_sub(work_top).max(150);
+    let half_w = total_w / 2;
+    match layout {
+        WindowLayoutOp::SnapLeft => Some((work_left, work_top, half_w, total_h)),
+        WindowLayoutOp::SnapRight => Some((
+            work_left + half_w,
+            work_top,
+            total_w.saturating_sub(half_w),
+            total_h,
+        )),
+        WindowLayoutOp::Maximize | WindowLayoutOp::Minimize | WindowLayoutOp::Restore => None,
+    }
+}
+
+/// Applies maximize/minimize/restore/snap-half placement on a validated non-elevated Win32 window.
+pub fn set_window_layout(
+    hwnd_raw: isize,
+    layout: WindowLayoutOp,
+) -> Result<WindowInfo, AutomationError> {
+    let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
+    if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+        return Err(AutomationError::WindowNotFound(format!(
+            "HWND {hwnd_raw} is no longer valid"
+        )));
+    }
+
+    let initial_info = inspect_hwnd(hwnd).ok_or_else(|| {
+        AutomationError::WindowNotFound(format!("failed to inspect target HWND {hwnd_raw}"))
+    })?;
+    verify_window_not_elevated(&initial_info)?;
+
+    if !initial_info.is_visible {
+        return Err(AutomationError::WindowNotFound(format!(
+            "{} is hidden and cannot be repositioned",
+            window_label(&initial_info)
+        )));
+    }
+
+    match layout {
+        WindowLayoutOp::Maximize => {
+            let _ = unsafe { ShowWindow(hwnd, SW_MAXIMIZE) };
+        }
+        WindowLayoutOp::Minimize => {
+            let _ = unsafe { ShowWindow(hwnd, SW_MINIMIZE) };
+        }
+        WindowLayoutOp::Restore => {
+            let _ = unsafe { ShowWindow(hwnd, SW_RESTORE) };
+        }
+        WindowLayoutOp::SnapLeft | WindowLayoutOp::SnapRight => {
+            let _ = unsafe { ShowWindow(hwnd, SW_RESTORE) };
+            let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if !unsafe { GetMonitorInfoW(hmon, &mut mi) }.as_bool() {
+                return Err(AutomationError::NativeFailure {
+                    op: "GetMonitorInfoW",
+                    detail: format!("failed to query monitor work area for HWND {hwnd_raw}"),
+                });
+            }
+            if let Some((x, y, w, h)) = compute_snap_bounds(
+                mi.rcWork.left,
+                mi.rcWork.top,
+                mi.rcWork.right,
+                mi.rcWork.bottom,
+                layout,
+            ) {
+                unsafe { SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE) }
+                    .map_err(|err| AutomationError::NativeFailure {
+                        op: "SetWindowPos(Snap)",
+                        detail: err.to_string(),
+                    })?;
+            }
+        }
+    }
+
+    inspect_hwnd(hwnd).ok_or_else(|| {
+        AutomationError::WindowNotFound(format!("target HWND {hwnd_raw} closed during resize"))
     })
 }
 
@@ -590,5 +685,22 @@ mod tests {
             verify_window_identity(&spoofed_exe, &query).unwrap_err(),
             AutomationError::WrongForegroundWindow { .. }
         ));
+    }
+
+    #[test]
+    fn compute_snap_bounds_splits_work_area_evenly_with_taskbar_offset() {
+        // 1921px wide odd monitor width starting at x=100, taskbar inset top=40 bottom=1040.
+        assert_eq!(
+            compute_snap_bounds(100, 40, 2021, 1040, WindowLayoutOp::SnapLeft),
+            Some((100, 40, 960, 1000))
+        );
+        assert_eq!(
+            compute_snap_bounds(100, 40, 2021, 1040, WindowLayoutOp::SnapRight),
+            Some((1060, 40, 961, 1000))
+        );
+        assert_eq!(
+            compute_snap_bounds(0, 0, 1920, 1080, WindowLayoutOp::Maximize),
+            None
+        );
     }
 }

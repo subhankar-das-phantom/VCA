@@ -388,9 +388,105 @@ fn parse_single_clause(
     }
     if matches!(
         norm.as_str(),
-        "read page" | "read the page" | "read this page" | "summarize page" | "read current page"
+        "read page"
+            | "read the page"
+            | "read this page"
+            | "summarize page"
+            | "summarize the page"
+            | "summarize this page"
+            | "summarize current page"
+            | "read current page"
+            | "what is on this page"
+            | "what's on this page"
+            | "whats on this page"
+            | "what is on the page"
+            | "what's on the page"
+            | "whats on the page"
+            | "what does this page say"
+            | "find the error on this page"
+            | "find errors on this page"
+            | "find the error on the page"
+            | "check this page for errors"
     ) {
         return Some(vec![ActionKind::ReadPage { max_chars: 4000 }]);
+    }
+
+    if matches!(
+        norm.as_str(),
+        "what is on my screen"
+            | "what's on my screen"
+            | "whats on my screen"
+            | "what is displayed on my screen"
+            | "what's displayed on my screen"
+            | "whats displayed on my screen"
+            | "what is on the screen"
+            | "what's on the screen"
+            | "whats on the screen"
+            | "what is on screen"
+            | "read screen"
+            | "read my screen"
+            | "read the screen"
+            | "inspect screen"
+            | "read window"
+            | "read this window"
+            | "read the window"
+            | "read active window"
+            | "read the active window"
+            | "read current window"
+            | "what is in this window"
+            | "what's in this window"
+            | "whats in this window"
+            | "what does this window show"
+            | "explain what this window is showing"
+            | "explain what this application is showing"
+            | "summarize this window"
+            | "summarize active window"
+    ) {
+        return Some(vec![ActionKind::ReadActiveWindow {
+            max_chars: 4000,
+            focus_query: None,
+        }]);
+    }
+
+    if matches!(
+        norm.as_str(),
+        "find the error in this window"
+            | "find error in this window"
+            | "find errors in this window"
+            | "find the error on screen"
+            | "find the error on my screen"
+            | "check this window for errors"
+            | "what is the error in this window"
+            | "what's the error in this window"
+            | "whats the error in this window"
+    ) {
+        return Some(vec![ActionKind::ReadActiveWindow {
+            max_chars: 4000,
+            focus_query: Some("error".to_string()),
+        }]);
+    }
+
+    if matches!(
+        norm.as_str(),
+        "read clipboard"
+            | "read the clipboard"
+            | "read my clipboard"
+            | "show clipboard"
+            | "check clipboard"
+            | "what is in my clipboard"
+            | "what's in my clipboard"
+            | "whats in my clipboard"
+            | "what is on my clipboard"
+            | "what's on my clipboard"
+            | "whats on my clipboard"
+    ) {
+        return Some(vec![ActionKind::ReadClipboard { max_chars: 4000 }]);
+    }
+
+    if let Some(actions) =
+        parse_window_layout_command(&norm, active_browser, active_app, in_chain, registry)
+    {
+        return Some(actions);
     }
 
     // Browser scrolling ("scroll down", "scroll up", "scroll left", "scroll right").
@@ -1487,6 +1583,133 @@ fn extract_focus_target(norm: &str) -> Option<&str> {
     .filter(|t| !t.is_empty())
 }
 
+fn parse_window_layout_command(
+    norm: &str,
+    active_browser: &str,
+    active_app: Option<&str>,
+    in_chain: bool,
+    registry: &ApplicationRegistry,
+) -> Option<Vec<ActionKind>> {
+    use crate::execution::action::WindowLayoutOp;
+
+    if matches!(
+        norm,
+        "maximize"
+            | "maximize window"
+            | "maximize the window"
+            | "maximize this window"
+            | "maximize active window"
+            | "maximize current window"
+    ) {
+        return Some(vec![ActionKind::ManageWindow {
+            app_id: None,
+            layout: WindowLayoutOp::Maximize,
+        }]);
+    }
+    if matches!(
+        norm,
+        "minimize"
+            | "minimize window"
+            | "minimize the window"
+            | "minimize this window"
+            | "minimize active window"
+            | "minimize current window"
+    ) {
+        return Some(vec![ActionKind::ManageWindow {
+            app_id: None,
+            layout: WindowLayoutOp::Minimize,
+        }]);
+    }
+    if matches!(
+        norm,
+        "restore" | "restore window" | "restore the window" | "unminimize" | "unminimize window"
+    ) {
+        return Some(vec![ActionKind::ManageWindow {
+            app_id: None,
+            layout: WindowLayoutOp::Restore,
+        }]);
+    }
+    if matches!(
+        norm,
+        "snap left"
+            | "snap window left"
+            | "snap the window left"
+            | "snap this window left"
+            | "snap active window left"
+            | "tile left"
+            | "move window left"
+    ) {
+        return Some(vec![ActionKind::ManageWindow {
+            app_id: None,
+            layout: WindowLayoutOp::SnapLeft,
+        }]);
+    }
+    if matches!(
+        norm,
+        "snap right"
+            | "snap window right"
+            | "snap the window right"
+            | "snap this window right"
+            | "snap active window right"
+            | "tile right"
+            | "move window right"
+    ) {
+        return Some(vec![ActionKind::ManageWindow {
+            app_id: None,
+            layout: WindowLayoutOp::SnapRight,
+        }]);
+    }
+
+    let resolve_layout_target = |target: &str| -> Option<String> {
+        let trimmed = target.trim();
+        if in_chain
+            && is_target_pronoun(trimmed)
+            && let Some(app_id) = active_app
+        {
+            return Some(app_id.to_string());
+        }
+        resolve_app_target(trimmed, active_browser, registry).map(|app| app.id.clone())
+    };
+
+    for (prefix, layout) in [
+        ("maximize ", WindowLayoutOp::Maximize),
+        ("minimize ", WindowLayoutOp::Minimize),
+        ("restore ", WindowLayoutOp::Restore),
+        ("unminimize ", WindowLayoutOp::Restore),
+    ] {
+        if let Some(target) = norm.strip_prefix(prefix)
+            && let Some(app_id) = resolve_layout_target(target)
+        {
+            return Some(vec![ActionKind::ManageWindow {
+                app_id: Some(app_id),
+                layout,
+            }]);
+        }
+    }
+
+    if let Some(rest) = norm.strip_prefix("snap ") {
+        for (suffix, layout) in [
+            (" to the left", WindowLayoutOp::SnapLeft),
+            (" to left", WindowLayoutOp::SnapLeft),
+            (" left", WindowLayoutOp::SnapLeft),
+            (" to the right", WindowLayoutOp::SnapRight),
+            (" to right", WindowLayoutOp::SnapRight),
+            (" right", WindowLayoutOp::SnapRight),
+        ] {
+            if let Some(target) = rest.strip_suffix(suffix)
+                && let Some(app_id) = resolve_layout_target(target)
+            {
+                return Some(vec![ActionKind::ManageWindow {
+                    app_id: Some(app_id),
+                    layout,
+                }]);
+            }
+        }
+    }
+
+    None
+}
+
 fn resolve_app_target<'a>(
     raw_target: &str,
     active_browser: &str,
@@ -1801,7 +2024,14 @@ fn starts_with_compound_command_verb(raw: &str) -> bool {
     let norm = normalize_command(strip_polite_prefixes(raw));
     if matches!(
         norm.as_str(),
-        "new chat" | "new tab" | "new incognito" | "new inprivate"
+        "new chat"
+            | "new tab"
+            | "new incognito"
+            | "new inprivate"
+            | "maximize"
+            | "minimize"
+            | "restore"
+            | "unminimize"
     ) {
         return true;
     }
@@ -1840,6 +2070,13 @@ fn starts_with_compound_command_verb(raw: &str) -> bool {
             "select ",
             "check ",
             "uncheck ",
+            "maximize ",
+            "minimize ",
+            "restore ",
+            "unminimize ",
+            "snap ",
+            "tile ",
+            "read ",
             "new chat ",
             "new tab ",
             "new incognito ",
@@ -2010,7 +2247,7 @@ fn ensure_readiness_before_input_actions(actions: Vec<ActionKind>) -> Vec<Action
                     launched_unwaited_app = None;
                 }
             }
-            ActionKind::ClickElement { .. } => {
+            ActionKind::ClickElement { .. } | ActionKind::ReadActiveWindow { .. } => {
                 if let Some(launched) = launched_unwaited_app.take() {
                     let already_waited = out.iter().rev().any(|prev| {
                         matches!(prev, ActionKind::WaitForWindow { app_id, .. } if app_id == &launched)
@@ -2022,6 +2259,22 @@ fn ensure_readiness_before_input_actions(actions: Vec<ActionKind>) -> Vec<Action
                         });
                     }
                     out.push(ActionKind::FocusApplication { app_id: launched });
+                }
+            }
+            ActionKind::ManageWindow { app_id, .. } => {
+                if let Some(ref launched) = launched_unwaited_app
+                    && (app_id.as_deref() == Some(launched.as_str()) || app_id.is_none())
+                {
+                    let already_waited = out.iter().rev().any(|prev| {
+                        matches!(prev, ActionKind::WaitForWindow { app_id, .. } if app_id == launched)
+                    });
+                    if !already_waited {
+                        out.push(ActionKind::WaitForWindow {
+                            app_id: launched.clone(),
+                            timeout_ms: 0,
+                        });
+                    }
+                    launched_unwaited_app = None;
                 }
             }
             _ => {}
@@ -3912,6 +4165,159 @@ mod tests {
                     browser_id: "chrome".to_string(),
                     url: Some("https://chatgpt.com/".to_string()),
                 }],
+                supersedes_active: false,
+            }
+        );
+    }
+
+    #[test]
+    fn screen_and_window_inspection_phrases_parse_without_shadowing_web_search() {
+        let reg = test_registry();
+        let ctx = TaskContext::default();
+
+        assert_eq!(
+            DeterministicParser::parse(
+                "What is displayed on my screen?",
+                false,
+                &ctx,
+                &reg,
+                "chrome"
+            ),
+            ParsedIntent::Actions {
+                actions: vec![ActionKind::ReadActiveWindow {
+                    max_chars: 4000,
+                    focus_query: None,
+                }],
+                supersedes_active: false,
+            }
+        );
+
+        assert_eq!(
+            DeterministicParser::parse(
+                "Find the error in this window",
+                false,
+                &ctx,
+                &reg,
+                "chrome"
+            ),
+            ParsedIntent::Actions {
+                actions: vec![ActionKind::ReadActiveWindow {
+                    max_chars: 4000,
+                    focus_query: Some("error".to_string()),
+                }],
+                supersedes_active: false,
+            }
+        );
+
+        assert_eq!(
+            DeterministicParser::parse("Summarize this page", false, &ctx, &reg, "chrome"),
+            ParsedIntent::Actions {
+                actions: vec![ActionKind::ReadPage { max_chars: 4000 }],
+                supersedes_active: false,
+            }
+        );
+
+        // Regression guard: general "Find Windows ..." search stays SearchWeb.
+        assert_eq!(
+            DeterministicParser::parse("Find Windows 11 shortcuts", false, &ctx, &reg, "chrome"),
+            ParsedIntent::Actions {
+                actions: vec![ActionKind::SearchWeb {
+                    query: "Windows 11 shortcuts".to_string(),
+                    browser_id: "chrome".to_string(),
+                }],
+                supersedes_active: false,
+            }
+        );
+    }
+
+    #[test]
+    fn window_management_and_clipboard_phrases_parse_deterministically() {
+        use crate::execution::action::WindowLayoutOp;
+        let reg = test_registry();
+        let ctx = TaskContext::default();
+
+        assert_eq!(
+            DeterministicParser::parse("Maximize Chrome", false, &ctx, &reg, "chrome"),
+            ParsedIntent::Actions {
+                actions: vec![ActionKind::ManageWindow {
+                    app_id: Some("chrome".to_string()),
+                    layout: WindowLayoutOp::Maximize,
+                }],
+                supersedes_active: false,
+            }
+        );
+        assert_eq!(
+            DeterministicParser::parse("Snap Notepad to the right", false, &ctx, &reg, "chrome"),
+            ParsedIntent::Actions {
+                actions: vec![ActionKind::ManageWindow {
+                    app_id: Some("notepad".to_string()),
+                    layout: WindowLayoutOp::SnapRight,
+                }],
+                supersedes_active: false,
+            }
+        );
+        assert_eq!(
+            DeterministicParser::parse("Snap left", false, &ctx, &reg, "chrome"),
+            ParsedIntent::Actions {
+                actions: vec![ActionKind::ManageWindow {
+                    app_id: None,
+                    layout: WindowLayoutOp::SnapLeft,
+                }],
+                supersedes_active: false,
+            }
+        );
+        assert_eq!(
+            DeterministicParser::parse("What's in my clipboard?", false, &ctx, &reg, "chrome"),
+            ParsedIntent::Actions {
+                actions: vec![ActionKind::ReadClipboard { max_chars: 4000 }],
+                supersedes_active: false,
+            }
+        );
+
+        assert_eq!(
+            DeterministicParser::parse(
+                "Open notepad and snap it to the right",
+                false,
+                &ctx,
+                &reg,
+                "chrome"
+            ),
+            ParsedIntent::Actions {
+                actions: vec![
+                    ActionKind::OpenApplication {
+                        app_id: "notepad".to_string(),
+                        args: Vec::new(),
+                    },
+                    ActionKind::WaitForWindow {
+                        app_id: "notepad".to_string(),
+                        timeout_ms: 0,
+                    },
+                    ActionKind::ManageWindow {
+                        app_id: Some("notepad".to_string()),
+                        layout: WindowLayoutOp::SnapRight,
+                    },
+                ],
+                supersedes_active: false,
+            }
+        );
+
+        assert_eq!(
+            DeterministicParser::parse("Open notepad. Maximize it.", false, &ctx, &reg, "chrome"),
+            ParsedIntent::Actions {
+                actions: vec![
+                    ActionKind::OpenApplication {
+                        app_id: "notepad".to_string(),
+                        args: Vec::new(),
+                    },
+                    ActionKind::WaitForWindow {
+                        app_id: "notepad".to_string(),
+                        timeout_ms: 0,
+                    },
+                    ActionKind::ManageWindow {
+                        app_id: Some("notepad".to_string()),
+                        layout: WindowLayoutOp::Maximize,
+                    },
+                ],
                 supersedes_active: false,
             }
         );

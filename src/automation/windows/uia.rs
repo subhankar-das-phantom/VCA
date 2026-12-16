@@ -4,7 +4,7 @@ use crate::automation::platform::{
 };
 use crate::execution::action::{ExpandDesiredState, ScrollDirection, ToggleDesiredState};
 use crate::execution::cancellation::TaskToken;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::Mutex;
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::thread::JoinHandle;
@@ -66,6 +66,14 @@ enum UiaRequest {
         token: Option<TaskToken>,
         deadline: Instant,
         reply: SyncSender<Result<UiaPatternOutcome, AutomationError>>,
+    },
+    InspectText {
+        hwnd: isize,
+        max_chars: usize,
+        options: UiaSearchOptions,
+        token: Option<TaskToken>,
+        deadline: Instant,
+        reply: SyncSender<Result<Vec<String>, AutomationError>>,
     },
 }
 
@@ -344,6 +352,27 @@ impl UiAutomationBackend for WindowsUiaWorker {
             }
         })
     }
+
+    fn inspect_window_text(
+        &self,
+        hwnd: isize,
+        max_chars: usize,
+        options: &UiaSearchOptions,
+        token: Option<&TaskToken>,
+    ) -> Result<Vec<String>, AutomationError> {
+        let opts = *options;
+        let tok = token.cloned();
+        self.enqueue_and_wait(opts.timeout_ms, token, move |reply, deadline| {
+            UiaRequest::InspectText {
+                hwnd,
+                max_chars,
+                options: opts,
+                token: tok,
+                deadline,
+                reply,
+            }
+        })
+    }
 }
 
 fn run_sta_worker(rx: Receiver<UiaRequest>, init_tx: SyncSender<Result<(), AutomationError>>) {
@@ -443,6 +472,18 @@ fn run_sta_worker(rx: Receiver<UiaRequest>, init_tx: SyncSender<Result<(), Autom
                     token.as_ref(),
                     deadline,
                 );
+                let _ = reply.send(res);
+            }
+            UiaRequest::InspectText {
+                hwnd,
+                max_chars,
+                options,
+                token,
+                deadline,
+                reply,
+            } => {
+                let res =
+                    handle_inspect_text(&uia, hwnd, max_chars, &options, token.as_ref(), deadline);
                 let _ = reply.send(res);
             }
         }
@@ -1047,6 +1088,186 @@ fn locate_interactive_element(
         walker,
         dialog_ctx,
     })
+}
+
+fn handle_inspect_text(
+    uia: &UIAutomation,
+    hwnd: isize,
+    max_chars: usize,
+    options: &UiaSearchOptions,
+    token: Option<&TaskToken>,
+    deadline: Instant,
+) -> Result<Vec<String>, AutomationError> {
+    const OP: &str = "inspect_window_text";
+    check_budget(token, deadline, options.timeout_ms, OP)?;
+    let (raw_hwnd, win_pid) = validate_window_hwnd(hwnd)?;
+
+    let root = uia
+        .element_from_handle(Handle::from(raw_hwnd))
+        .map_err(|e| AutomationError::NativeFailure {
+            op: "element_from_handle",
+            detail: e.to_string(),
+        })?;
+    let walker = uia
+        .get_control_view_walker()
+        .map_err(|e| AutomationError::NativeFailure {
+            op: "get_control_view_walker",
+            detail: e.to_string(),
+        })?;
+
+    let char_budget = max_chars.clamp(128, 32_768);
+    let max_depth = options.max_depth.clamp(1, 10);
+    let max_nodes = options.max_nodes.clamp(1, 300);
+
+    let mut queue = VecDeque::with_capacity(64);
+    queue.push_back((root, 0usize, DialogContext::default()));
+
+    let mut visited = 0usize;
+    let mut total_chars = 0usize;
+    let mut snippets = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut checked_enabled_popup = false;
+
+    while let Some((elem, depth, dialog_ctx)) = queue.pop_front() {
+        check_budget(token, deadline, options.timeout_ms, OP)?;
+        visited += 1;
+        if visited > max_nodes || total_chars >= char_budget {
+            break;
+        }
+
+        let is_root = depth == 0;
+        if !is_root && elem.is_offscreen().unwrap_or(false) {
+            continue;
+        }
+
+        let raw_control_type = elem.get_control_type().ok();
+        let is_password = elem.is_password().unwrap_or(false);
+        let name = elem.get_name().unwrap_or_default();
+        let class_name = elem.get_classname().unwrap_or_default();
+        let uia_is_dialog = elem.is_dialog().unwrap_or(false);
+        let (_, children_dialog_ctx) = next_dialog_context(
+            &dialog_ctx,
+            raw_control_type,
+            &name,
+            &class_name,
+            uia_is_dialog,
+            is_root,
+        );
+
+        if is_password {
+            // Never query ValuePattern or TextPattern on password controls.
+            if push_dedup_text_snippet(
+                &mut snippets,
+                &mut seen,
+                &mut total_chars,
+                char_budget,
+                "[password field redacted]",
+            ) {
+                break;
+            }
+        } else {
+            if !name.trim().is_empty()
+                && push_dedup_text_snippet(
+                    &mut snippets,
+                    &mut seen,
+                    &mut total_chars,
+                    char_budget,
+                    &name,
+                )
+            {
+                break;
+            }
+
+            let remaining = char_budget.saturating_sub(total_chars);
+            if remaining > 0 {
+                if let Ok(text_pat) = elem.get_pattern::<UITextPattern>()
+                    && let Ok(range) = text_pat.get_document_range()
+                    && let Ok(text_val) = range.get_text(remaining.min(4096) as i32)
+                    && push_dedup_text_snippet(
+                        &mut snippets,
+                        &mut seen,
+                        &mut total_chars,
+                        char_budget,
+                        &text_val,
+                    )
+                {
+                    break;
+                }
+
+                if let Ok(val_pat) = elem.get_pattern::<UIValuePattern>()
+                    && let Ok(val) = val_pat.get_value()
+                    && push_dedup_text_snippet(
+                        &mut snippets,
+                        &mut seen,
+                        &mut total_chars,
+                        char_budget,
+                        &val,
+                    )
+                {
+                    break;
+                }
+            }
+        }
+
+        if depth >= max_depth
+            || matches!(
+                raw_control_type,
+                Some(ControlType::ScrollBar | ControlType::Separator)
+            )
+        {
+            continue;
+        }
+
+        enqueue_children_with_popup_fallback(
+            uia,
+            &walker,
+            &elem,
+            raw_hwnd,
+            win_pid,
+            depth,
+            max_nodes,
+            visited,
+            &mut queue,
+            &children_dialog_ctx,
+            &mut checked_enabled_popup,
+            token,
+            deadline,
+            options.timeout_ms,
+            OP,
+        )?;
+    }
+
+    Ok(snippets)
+}
+
+fn push_dedup_text_snippet(
+    snippets: &mut Vec<String>,
+    seen: &mut HashSet<String>,
+    total_chars: &mut usize,
+    max_chars: usize,
+    raw: &str,
+) -> bool {
+    for raw_line in raw.lines() {
+        if *total_chars >= max_chars {
+            return true;
+        }
+        let collapsed = raw_line.split_whitespace().collect::<Vec<_>>().join(" ");
+        if collapsed.is_empty() {
+            continue;
+        }
+        let key = collapsed.to_ascii_lowercase();
+        if !seen.insert(key) {
+            continue;
+        }
+        let remaining = max_chars.saturating_sub(*total_chars);
+        let clipped: String = collapsed.chars().take(remaining).collect();
+        if clipped.is_empty() {
+            return true;
+        }
+        *total_chars += clipped.chars().count();
+        snippets.push(clipped);
+    }
+    *total_chars >= max_chars
 }
 
 fn handle_revalidate_interactive(
@@ -2736,5 +2957,37 @@ mod tests {
         let err = resolve_unique_option_index(&ambig, "option", "List")
             .expect_err("ambiguous options must not pick first");
         assert!(matches!(err, AutomationError::AmbiguousTarget { .. }));
+    }
+
+    #[test]
+    fn push_dedup_text_snippet_deduplicates_and_enforces_char_budget() {
+        let mut snippets = Vec::new();
+        let mut seen = HashSet::new();
+        let mut total = 0usize;
+
+        assert!(push_dedup_text_snippet(
+            &mut snippets,
+            &mut seen,
+            &mut total,
+            32,
+            "  Build failed:\r\n  error[E0308]: mismatched types\r\n  build failed:  "
+        ));
+        assert_eq!(
+            snippets,
+            vec!["Build failed:", "error[E0308]: misma"]
+                .into_iter()
+                .map(String::from)
+                .collect::<Vec<_>>()
+        );
+        // Budget reached exact 32-char limit without duplicating "Build failed:".
+        assert_eq!(total, 32);
+        assert!(push_dedup_text_snippet(
+            &mut snippets,
+            &mut seen,
+            &mut total,
+            32,
+            "Ignored overflow line"
+        ));
+        assert_eq!(snippets.len(), 2);
     }
 }

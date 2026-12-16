@@ -1,6 +1,13 @@
 use crate::automation::platform::{AutomationError, WindowInfo, WindowQuery};
+use crate::automation::windows::from_wide_slice;
 use crate::automation::windows::window::{foreground_window, is_current_process_elevated};
 use crate::execution::action::{KeyChord, KeyCode, Modifier};
+use windows::Win32::Foundation::HGLOBAL;
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+};
+use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+use windows::Win32::System::Ole::CF_UNICODETEXT;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, SendInput,
     VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_HOME,
@@ -283,9 +290,106 @@ fn map_key_code(code: KeyCode) -> Result<VIRTUAL_KEY, AutomationError> {
     Ok(vk)
 }
 
+struct ClipboardGuard;
+
+impl Drop for ClipboardGuard {
+    fn drop(&mut self) {
+        let _ = unsafe { CloseClipboard() };
+    }
+}
+
+struct GlobalLockGuard(HGLOBAL);
+
+impl Drop for GlobalLockGuard {
+    fn drop(&mut self) {
+        let _ = unsafe { GlobalUnlock(self.0) };
+    }
+}
+
+/// Reads plain Unicode text (`CF_UNICODETEXT`) from the Windows clipboard without mutating it.
+/// Returns `Ok(None)` when clipboard is empty or contains non-text data (images, files, etc.).
+pub fn read_clipboard_text(max_chars: usize) -> Result<Option<String>, AutomationError> {
+    if unsafe { IsClipboardFormatAvailable(u32::from(CF_UNICODETEXT.0)) }.is_err() {
+        return Ok(None);
+    }
+
+    let mut opened = false;
+    for attempt in 0..3 {
+        if unsafe { OpenClipboard(None) }.is_ok() {
+            opened = true;
+            break;
+        }
+        if attempt < 2 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+    if !opened {
+        return Err(AutomationError::NativeFailure {
+            op: "OpenClipboard",
+            detail: "clipboard is currently locked by another application".to_string(),
+        });
+    }
+    let _clip_guard = ClipboardGuard;
+
+    if unsafe { IsClipboardFormatAvailable(u32::from(CF_UNICODETEXT.0)) }.is_err() {
+        return Ok(None);
+    }
+
+    let handle = unsafe { GetClipboardData(u32::from(CF_UNICODETEXT.0)) }.map_err(|err| {
+        AutomationError::NativeFailure {
+            op: "GetClipboardData(CF_UNICODETEXT)",
+            detail: err.to_string(),
+        }
+    })?;
+    if handle.is_invalid() || handle.0.is_null() {
+        return Ok(None);
+    }
+
+    let hmem = HGLOBAL(handle.0);
+    let byte_len = unsafe { GlobalSize(hmem) };
+    if byte_len < 2 {
+        return Ok(None);
+    }
+
+    let ptr = unsafe { GlobalLock(hmem) };
+    if ptr.is_null() {
+        return Err(AutomationError::NativeFailure {
+            op: "GlobalLock",
+            detail: "failed to lock clipboard Unicode buffer".to_string(),
+        });
+    }
+    let _lock_guard = GlobalLockGuard(hmem);
+
+    let max_bytes = max_chars.clamp(64, 32_768).saturating_mul(2).min(byte_len);
+    let raw_bytes = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), max_bytes) };
+    let decoded = decode_clipboard_utf16_bytes(raw_bytes, max_chars);
+    if decoded.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(decoded))
+    }
+}
+
+pub(crate) fn decode_clipboard_utf16_bytes(raw_bytes: &[u8], max_chars: usize) -> String {
+    let cap = max_chars.clamp(64, 32_768);
+    let word_count = raw_bytes.len() / 2;
+    let mut words = Vec::with_capacity(word_count);
+    for &[lo, hi] in raw_bytes[..word_count * 2].as_chunks::<2>().0 {
+        let code = u16::from_le_bytes([lo, hi]);
+        if code == 0 {
+            break;
+        }
+        words.push(code);
+    }
+    let text = from_wide_slice(&words);
+    text.chars().take(cap).collect()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{sanitize_dictation_text, validate_foreground_window};
+    use super::{
+        decode_clipboard_utf16_bytes, sanitize_dictation_text, validate_foreground_window,
+    };
     use crate::automation::platform::{AutomationError, WindowInfo, WindowQuery};
 
     fn sample_window() -> WindowInfo {
@@ -404,5 +508,16 @@ mod tests {
             validate_foreground_window(None, None, false),
             Err(AutomationError::WindowNotFound(_))
         ));
+    }
+
+    #[test]
+    fn decode_clipboard_utf16_bytes_handles_null_terminator_and_limit() {
+        let mut bytes = Vec::new();
+        for unit in "hello café\0ignored".encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        assert_eq!(decode_clipboard_utf16_bytes(&bytes, 200), "hello café");
+        // Ignores trailing odd byte safely.
+        assert_eq!(decode_clipboard_utf16_bytes(&[b'A', 0, 0x7f], 200), "A");
     }
 }
