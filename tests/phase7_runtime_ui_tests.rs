@@ -610,6 +610,290 @@ async fn phase7_model_offload_and_switch_updates_diagnostics() {
 }
 
 #[tokio::test]
+async fn phase7_cancel_active_and_ptt_preempt_stalled_execution_immediately() {
+    use std::sync::atomic::AtomicBool;
+    use std::time::Instant;
+    use tokio::sync::Notify;
+    use vca::config::ReasoningConfig;
+    use vca::execution::cancellation::TaskToken;
+    use vca::reasoning::{
+        ReasoningError, ReasoningFuture, ReasoningHealth, ReasoningProvider, ReasoningRequest,
+        ReasoningResponse,
+    };
+
+    struct SlowCancelableReasoning {
+        cfg: ReasoningConfig,
+        started: Arc<Notify>,
+        cancelled_observed: Arc<AtomicBool>,
+    }
+
+    impl ReasoningProvider for SlowCancelableReasoning {
+        fn config(&self) -> &ReasoningConfig {
+            &self.cfg
+        }
+
+        fn health(&self) -> ReasoningFuture<'_, ReasoningHealth> {
+            Box::pin(async {
+                ReasoningHealth {
+                    available: true,
+                    ready: true,
+                    endpoint: None,
+                    model_path: None,
+                    pid: None,
+                    last_error: None,
+                }
+            })
+        }
+
+        fn warm_up<'a>(
+            &'a self,
+            _token: &'a TaskToken,
+        ) -> ReasoningFuture<'a, Result<(), ReasoningError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn propose_actions(
+            &self,
+            request: ReasoningRequest,
+        ) -> ReasoningFuture<'_, Result<ReasoningResponse, ReasoningError>> {
+            Box::pin(async move {
+                self.started.notify_waiters();
+                tokio::select! {
+                    _ = request.token.cancelled() => {
+                        self.cancelled_observed.store(true, Ordering::SeqCst);
+                        Err(ReasoningError::Cancelled("aborted during reasoning".to_string()))
+                    }
+                    _ = tokio::time::sleep(Duration::from_secs(5)) => {
+                        Err(ReasoningError::Timeout { timeout_ms: 5000 })
+                    }
+                }
+            })
+        }
+
+        fn shutdown(&self) -> ReasoningFuture<'_, Result<(), ReasoningError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    let mut cfg = default_test_config();
+    cfg.reasoning = ReasoningConfig {
+        enabled: true,
+        warm_up: false,
+        ..Default::default()
+    };
+
+    let started = Arc::new(Notify::new());
+    let cancelled_observed = Arc::new(AtomicBool::new(false));
+    let provider: Arc<dyn ReasoningProvider> = Arc::new(SlowCancelableReasoning {
+        cfg: cfg.reasoning.clone(),
+        started: Arc::clone(&started),
+        cancelled_observed: Arc::clone(&cancelled_observed),
+    });
+
+    let platform = MockPlatform::new();
+    let registry = build_test_registry(None);
+    let browser = Arc::new(BrowserController::new(500, 1000));
+    let worker = SpeechPipelineWorker::spawn_with_backends(
+        cfg.audio.clone(),
+        cfg.speech.clone(),
+        EnergyVad::new(512, 0.01),
+        MockStt {
+            reply: Arc::new(Mutex::new(Ok("open chrome".to_string()))),
+        },
+        false,
+    );
+    let running = spawn_vca_runtime(
+        Arc::clone(&platform),
+        MockAudio::ready(),
+        browser,
+        registry,
+        cfg,
+        worker,
+        Some(provider),
+        FirstRunDiagnostics::default(),
+        None,
+        None,
+    );
+
+    // 1. Trigger slow reasoning fallback and cancel immediately mid-flight.
+    let notified = started.notified();
+    running
+        .handle
+        .send(RuntimeCommand::SubmitUtterance(
+            "please handle some unparsed slow request".to_string(),
+        ))
+        .await
+        .unwrap();
+    notified.await;
+
+    let cancel_t0 = Instant::now();
+    running
+        .handle
+        .try_send(RuntimeCommand::CancelActive("user clicked Cancel".into()))
+        .unwrap();
+    while running.handle.snapshot().phase != RuntimePhase::Cancelled {
+        assert!(
+            cancel_t0.elapsed() < Duration::from_millis(500),
+            "CancelActive stalled behind in-flight execution!"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(cancelled_observed.load(Ordering::SeqCst));
+
+    // 2. Follow-up deterministic command runs cleanly right after preemption.
+    running
+        .handle
+        .send(RuntimeCommand::SubmitUtterance("open chrome".to_string()))
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_millis(500);
+    while running.handle.snapshot().phase != RuntimePhase::Completed {
+        assert!(
+            Instant::now() < deadline,
+            "follow-up command failed to complete"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    // 3. Pressing StartListening while a slow command is active interrupts and transitions to Listening.
+    cancelled_observed.store(false, Ordering::SeqCst);
+    let notified2 = started.notified();
+    running
+        .handle
+        .send(RuntimeCommand::SubmitUtterance(
+            "another slow request interrupted by voice".to_string(),
+        ))
+        .await
+        .unwrap();
+    notified2.await;
+
+    let ptt_t0 = Instant::now();
+    running
+        .handle
+        .try_send(RuntimeCommand::StartListening)
+        .unwrap();
+    while running.handle.snapshot().phase != RuntimePhase::Listening {
+        assert!(
+            ptt_t0.elapsed() < Duration::from_millis(500),
+            "StartListening stalled behind in-flight execution!"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(cancelled_observed.load(Ordering::SeqCst));
+
+    running.handle.request_shutdown().await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), running.join_handle).await;
+}
+
+#[tokio::test]
+async fn phase7_shutdown_completes_quickly_even_when_execution_ignores_token() {
+    use std::time::Instant;
+    use tokio::sync::Notify;
+    use vca::config::ReasoningConfig;
+    use vca::execution::cancellation::TaskToken;
+    use vca::reasoning::{
+        ReasoningError, ReasoningFuture, ReasoningHealth, ReasoningProvider, ReasoningRequest,
+        ReasoningResponse,
+    };
+
+    struct HungReasoning {
+        cfg: ReasoningConfig,
+        started: Arc<Notify>,
+    }
+
+    impl ReasoningProvider for HungReasoning {
+        fn config(&self) -> &ReasoningConfig {
+            &self.cfg
+        }
+
+        fn health(&self) -> ReasoningFuture<'_, ReasoningHealth> {
+            Box::pin(async { ReasoningHealth::default() })
+        }
+
+        fn warm_up<'a>(
+            &'a self,
+            _token: &'a TaskToken,
+        ) -> ReasoningFuture<'a, Result<(), ReasoningError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn propose_actions(
+            &self,
+            _request: ReasoningRequest,
+        ) -> ReasoningFuture<'_, Result<ReasoningResponse, ReasoningError>> {
+            Box::pin(async move {
+                self.started.notify_waiters();
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                Err(ReasoningError::Timeout { timeout_ms: 10000 })
+            })
+        }
+
+        fn shutdown(&self) -> ReasoningFuture<'_, Result<(), ReasoningError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    let mut cfg = default_test_config();
+    cfg.reasoning = ReasoningConfig {
+        enabled: true,
+        warm_up: false,
+        ..Default::default()
+    };
+
+    let started = Arc::new(Notify::new());
+    let provider: Arc<dyn ReasoningProvider> = Arc::new(HungReasoning {
+        cfg: cfg.reasoning.clone(),
+        started: Arc::clone(&started),
+    });
+
+    let platform = MockPlatform::new();
+    let registry = build_test_registry(None);
+    let browser = Arc::new(BrowserController::new(500, 1000));
+    let worker = SpeechPipelineWorker::spawn_with_backends(
+        cfg.audio.clone(),
+        cfg.speech.clone(),
+        EnergyVad::new(512, 0.01),
+        MockStt {
+            reply: Arc::new(Mutex::new(Ok("open chrome".to_string()))),
+        },
+        false,
+    );
+    let running = spawn_vca_runtime(
+        platform,
+        MockAudio::ready(),
+        browser,
+        registry,
+        cfg,
+        worker,
+        Some(provider),
+        FirstRunDiagnostics::default(),
+        None,
+        None,
+    );
+
+    let notified = started.notified();
+    running
+        .handle
+        .send(RuntimeCommand::SubmitUtterance(
+            "hang inside reasoning provider".to_string(),
+        ))
+        .await
+        .unwrap();
+    notified.await;
+
+    let shutdown_t0 = Instant::now();
+    running.handle.request_shutdown().await;
+    let joined = tokio::time::timeout(Duration::from_secs(2), running.join_handle).await;
+    assert!(
+        joined.is_ok(),
+        "runtime shutdown hung waiting on unresponsive execution!"
+    );
+    assert!(shutdown_t0.elapsed() < Duration::from_millis(1500));
+    assert!(running.handle.snapshot().shutdown_completed);
+}
+
+#[tokio::test]
 async fn phase7_empty_gguf_path_adopts_loaded_ollama_without_crashing() {
     use vca::config::ReasoningBackend;
     use vca::runtime::{DiscoveredModelInfo, ManagedModelKind};
