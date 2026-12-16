@@ -142,3 +142,19 @@ Measured after Phase 7/8 GUI, shared runtime, and security hardening using `targ
 | Reasoning (`q35-2b-igpu:latest`, Ollama iGPU, 52 cases) | Live iGPU (`ctx=2048`) | Warm TTFT `p50 = 602.0 ms`, full `p50 = 1,786.8 ms`, `26.3 tok/s`, GPU compute `76.9%` mean, OS free RAM `3,289.7 MB` min |
 | Reasoning (`Qwen3-4B-Q4_K_M`, `llama-server` CPU, 52 cases) | Live CPU 4T (`ctx=2048`) | Warm TTFT `p50 = 875.1 ms`, full `p50 = 4,037.2 ms`, `10.9 tok/s`, CPU `38.7%` mean, OS free RAM `804.0 MB` min |
 
+---
+
+## 11. Cycle 2 Release Verification Measurements (`vca.exe bench --iterations 50`, `--release`)
+
+Measured after Cycle 2 unified UI inspection, selection reading, contextual content memory, workflow dependency/retry orchestration, and local TOML preference aliases using `target\release\vca.exe`:
+
+| Operation | Mode | Key Observed Result |
+|---|---|---|
+| Transcript parsing warm (`vca bench`) | Release (`n = 49`) | `p50 = 0.0136 ms`, `p95 = 0.0146 ms`, `max = 0.0171 ms` |
+| Cycle 2 workflow + alias routing warm (`vca bench`) | Release (`n = 49`) | `p50 = 0.0133 ms`, `p95 = 0.0242 ms`, `max = 0.0280 ms` |
+| Engine validate+dispatch (`vca bench`) | Release (`n = 50`) | `p50 = 0.029 ms`, `p95 = 0.064 ms`, `max = 0.165 ms` |
+| Win32 `EnumWindows` snapshot (`vca bench`) | Release (`n = 50`) | `p50 = 1.054 ms`, `p95 = 1.626 ms`, `max = 1.807 ms` |
+| Live WinUI 3 Notepad STA controls (`windows_integration -- --ignored --test-threads=1`) | Live Windows 11 | `180.83 ms` (`RichEditD2DPT` `"Text editor"`) |
+| Live Cycle 1 inspect/layout/clipboard/cancel (`windows_integration -- --ignored --test-threads=1`) | Live Windows 11 | Passed in `0.72 s` (`InspectText`, `Maximize`/`Restore`/`SnapLeft`/`SnapRight`, `ReadClipboard`, UIA cancel) |
+| Release binary memory (`vca status` / `vca bench`) | Release | `20.6 MB` WS / `3.3 MB` Private (`bench`: `29.79 MB` WS / `3.23 MB` Private) |
+

@@ -328,8 +328,8 @@ uiautomation = "0.25.3"
 ## 7. Authoritative Execution Primitives & Reasoning Schema
 
 ### Execution Engine `ActionKind` Variants (`src/execution/action.rs`)
-- **Application & Window:** `OpenApplication`, `CloseApplication`, `FocusApplication`, `FocusControl`, `ManageWindow`, `ReadActiveWindow`, `WaitForWindow`
-- **Clipboard / Files / Folders:** `ReadClipboard`, `OpenFolder`, `OpenFile`
+- **Application & Window:** `OpenApplication`, `CloseApplication`, `FocusApplication`, `FocusControl`, `InspectControls`, `ManageWindow`, `ReadActiveWindow`, `ReadSelectedText`, `WaitForWindow`
+- **Clipboard / Files / Folders / Summaries:** `ReadClipboard`, `WriteClipboard`, `ReportContextSummary`, `VerifyFileSaved`, `OpenFolder`, `OpenFile`
 - **Browser / Web:** `SearchWeb`, `NavigateBrowser`, `BrowserNewTab`, `BrowserSwitchTab`, `BrowserCloseTab`, `BrowserNavigateBack`, `BrowserNavigateForward`, `BrowserReload`, `BrowserFocusElement`, `ReadPage`, `WaitForElement`
 - **Desktop / UI Interaction:** `ClickElement`, `ToggleControl`, `SelectOption`, `ExpandCollapseControl`, `TypeText`, `PressKey`, `Scroll`, `SubmitPrompt`
 - **Session & Dictation:** `EnterDictation`, `ExitDictation`, `CancelTask`

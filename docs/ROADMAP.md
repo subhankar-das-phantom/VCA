@@ -105,7 +105,7 @@
 
 ## Phase 8 — Security Audit, Benchmarks, Native Installer & Documentation (Completed)
 - [x] Security audit & regression tests (`tests/phase8_security_audit_tests.rs`), fixing `OpenFolder` unregistered-path `SafetyPolicy` enforcement and GUI dictation redaction.
-- [x] Full automated suite verified (`cargo test -j 2`: **425 passed, 0 failed, 10 ignored**; `cargo fmt --all -- --check` & `cargo clippy --all-targets -j 2 -- -D warnings` clean; `node --check extension\background.js` clean).
+- [x] Full automated suite verified (`cargo test -j 2`: **435 passed, 0 failed, 11 ignored**; sequential live `windows_integration -- --ignored --test-threads=1`: **5 passed**; `cargo fmt --all -- --check` & `cargo clippy --all-targets -j 2 -- -D warnings` clean; `node --check extension\background.js` clean).
 - [x] Self-contained Win32 installer/uninstaller (`src/bin/vca_setup.rs`, hardened `.old.<pid>` locked-binary upgrade) and bundle script (`installer/build_installer_bundle.ps1`) persisting settings to `%APPDATA%\VCA\config.toml` and bundling speech ONNX assets without copying large LLMs. See [RELEASE_CHECKLIST.md](file:///d:/SIDE%20PROJECTS/VCA/docs/RELEASE_CHECKLIST.md) and [Vca Context Handoff.md](file:///d:/SIDE%20PROJECTS/VCA/Vca%20Context%20Handoff.md).
 - [x] **Post-Phase 8 Live Browser & Speech Upgrades (Verified Live on `main`):**
   - Added NVIDIA Parakeet TDT 0.6B v3 (`int8`) speech engine alongside Moonshine (`src/speech/`).
