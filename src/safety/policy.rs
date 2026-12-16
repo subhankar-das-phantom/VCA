@@ -325,7 +325,36 @@ impl SafetyPolicy {
                 reject_optional_untrusted(&[app_id.as_deref()])
             }
 
-            ActionKind::ReadClipboard { .. } => SafetyVerdict::Allowed,
+            ActionKind::ReadClipboard { .. } | ActionKind::ReadSelectedText { .. } => {
+                SafetyVerdict::Allowed
+            }
+
+            ActionKind::InspectControls { query, app_id, .. } => {
+                reject_optional_untrusted(&[query.as_deref(), app_id.as_deref()])
+            }
+
+            ActionKind::WriteClipboard { text } => {
+                if let Err(verdict) = UntrustedDataGuard::reject_if_untrusted(text) {
+                    return verdict;
+                }
+                let check = UntrustedDataGuard::wrap_untrusted_text(UntrustedSource::Other, text);
+                if check.has_injection_signals() {
+                    return SafetyVerdict::Blocked {
+                        reason: "Clipboard write refused because payload contains prompt-injection directives.".to_string(),
+                    };
+                }
+                SafetyVerdict::Allowed
+            }
+
+            ActionKind::ReportContextSummary {
+                source_label,
+                summary,
+            } => reject_optional_untrusted(&[Some(source_label.as_str()), Some(summary.as_str())]),
+
+            ActionKind::VerifyFileSaved { path, .. } => {
+                let p = path.to_string_lossy();
+                reject_optional_untrusted(&[Some(p.as_ref())])
+            }
 
             ActionKind::CloseApplication { app_id } => {
                 if config.require_confirm_for_close {
@@ -805,6 +834,11 @@ fn action_tag(action: &ActionKind) -> &'static str {
         ActionKind::ReadActiveWindow { .. } => "READ_ACTIVE_WINDOW",
         ActionKind::ManageWindow { .. } => "MANAGE_WINDOW",
         ActionKind::ReadClipboard { .. } => "READ_CLIPBOARD",
+        ActionKind::WriteClipboard { .. } => "WRITE_CLIPBOARD",
+        ActionKind::ReportContextSummary { .. } => "REPORT_CONTEXT_SUMMARY",
+        ActionKind::VerifyFileSaved { .. } => "VERIFY_FILE_SAVED",
+        ActionKind::ReadSelectedText { .. } => "READ_SELECTED_TEXT",
+        ActionKind::InspectControls { .. } => "INSPECT_CONTROLS",
         ActionKind::SubmitPrompt { .. } => "SUBMIT_PROMPT",
         ActionKind::EnterDictation { .. } => "ENTER_DICTATION",
         ActionKind::ExitDictation => "EXIT_DICTATION",

@@ -60,6 +60,17 @@ pub struct InputTargetHint {
     pub hwnd_raw: Option<isize>,
 }
 
+/// Sanitized snapshot of text recently extracted via `ReadPage`, `ReadActiveWindow`,
+/// `ReadSelectedText`, or `ReadClipboard` for immediate contextual follow-ups (`Summarize it`, `Copy important points`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtractedContentSnapshot {
+    pub source_label: String,
+    pub summary: String,
+    pub important_points: Vec<String>,
+    pub sanitized_body: String,
+    pub has_injection_signals: bool,
+}
+
 /// Bounded record of a recently planned or executed task.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskHistoryEntry {
@@ -84,6 +95,8 @@ pub struct TaskContext {
     pub active_workflow_id: Option<u64>,
     pub last_task_id: Option<u64>,
     pub interrupted_utterance: Option<String>,
+    #[serde(skip)]
+    pub last_extracted_content: Option<ExtractedContentSnapshot>,
     history: VecDeque<TaskHistoryEntry>,
     turns: VecDeque<ConversationTurn>,
     recent_apps: VecDeque<String>,
@@ -146,6 +159,7 @@ impl TaskContext {
         self.active_workflow_id = None;
         self.last_task_id = None;
         self.interrupted_utterance = None;
+        self.last_extracted_content = None;
         self.history.clear();
         self.turns.clear();
         self.recent_apps.clear();

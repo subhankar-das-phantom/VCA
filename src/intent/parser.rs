@@ -22,6 +22,10 @@ pub enum ReferenceKind {
         action_hint: Option<String>,
         raw_target: String,
     },
+    /// E.g., "Summarize it", "Summarize that"
+    SummarizeLast,
+    /// E.g., "Copy the important points", "Copy the summary", "Copy that"
+    CopyPoints,
 }
 
 /// Structured output from the deterministic command router (Layer 1 & Layer 2).
@@ -151,6 +155,14 @@ impl DeterministicParser {
             default_browser,
         ) {
             return intent;
+        }
+
+        // Structured multi-step desktop note + save + verify workflow ("Open Notepad, write a short development note, save it on my desktop, and tell me when it is done").
+        if let Some(actions) = parse_create_and_save_note_command(&cmd_norm, cmd_raw) {
+            return ParsedIntent::Actions {
+                actions,
+                supersedes_active: false,
+            };
         }
 
         // Compound clauses split cleanly on ", and then " / " and then " / ", then " / " then " / " and "
@@ -391,6 +403,7 @@ fn parse_single_clause(
         "read page"
             | "read the page"
             | "read this page"
+            | "read that page"
             | "summarize page"
             | "summarize the page"
             | "summarize this page"
@@ -429,6 +442,7 @@ fn parse_single_clause(
             | "inspect screen"
             | "read window"
             | "read this window"
+            | "read that window"
             | "read the window"
             | "read active window"
             | "read the active window"
@@ -481,6 +495,41 @@ fn parse_single_clause(
             | "whats on my clipboard"
     ) {
         return Some(vec![ActionKind::ReadClipboard { max_chars: 4000 }]);
+    }
+
+    if matches!(
+        norm.as_str(),
+        "paste"
+            | "paste it"
+            | "paste them"
+            | "paste the summary"
+            | "paste the points"
+            | "paste clipboard"
+    ) {
+        return Some(vec![ActionKind::PressKey {
+            chord: KeyChord {
+                modifiers: vec![crate::execution::action::Modifier::Ctrl],
+                key: crate::execution::action::KeyCode::Char('V'),
+            },
+            expected_app_id: active_app.map(str::to_string),
+        }]);
+    }
+
+    if matches!(
+        norm.as_str(),
+        "read the currently selected text"
+            | "read currently selected text"
+            | "read the selected text"
+            | "read selected text"
+            | "what text is selected"
+            | "whats selected"
+            | "what is selected"
+    ) {
+        return Some(vec![ActionKind::ReadSelectedText { max_chars: 4000 }]);
+    }
+
+    if let Some(actions) = parse_inspect_controls_command(&norm, active_browser, registry) {
+        return Some(actions);
     }
 
     if let Some(actions) =
@@ -733,12 +782,22 @@ fn parse_single_clause(
     }
 
     // Browser semantic element locate/focus before SearchWeb's "find " ("find the search box").
-    if let Some(elem_raw) = strip_any_prefix(clean_raw.trim(), &["find ", "locate "]) {
+    if let Some(elem_raw) = strip_any_prefix(clean_raw.trim(), &["find ", "locate ", "where is "]) {
         let elem_trimmed = trim_trailing_sentence_punct(elem_raw).trim();
-        if is_browser_ui_element_phrase(elem_trimmed) {
+        let elem_norm = elem_trimmed.to_ascii_lowercase();
+        let kind_filter = ui_control_kind_from_phrase(&elem_norm);
+        if is_browser_ui_element_phrase(elem_trimmed) && kind_filter.is_none() {
             return Some(vec![ActionKind::BrowserFocusElement {
                 hint: elem_trimmed.to_string(),
                 browser_id: Some(active_browser.to_string()),
+            }]);
+        }
+        if let Some(kind) = kind_filter {
+            let query_clean = strip_leading_the_article(elem_trimmed);
+            return Some(vec![ActionKind::InspectControls {
+                filter_kind: Some(kind),
+                query: (!query_clean.is_empty()).then_some(query_clean),
+                app_id: active_app.map(str::to_string),
             }]);
         }
     }
@@ -772,7 +831,7 @@ fn parse_single_clause(
         }
     }
 
-    // Direct literal type command ("type hello world", "type prompt ...", "insert ...").
+    // Direct literal type command ("type hello world", "enter X into the active search field", "insert ...").
     if let Some(literal) = strip_any_prefix(
         clean_raw.trim(),
         &[
@@ -782,13 +841,37 @@ fn parse_single_clause(
             "type prompt ",
             "type ",
             "insert ",
+            "enter ",
         ],
     ) {
-        let text = literal
-            .trim()
-            .trim_start_matches([':', '-'])
-            .trim()
-            .to_string();
+        let body = literal.trim().trim_start_matches([':', '-']).trim();
+        let body_lower = body.to_ascii_lowercase();
+        if let Some(into_idx) = body_lower.rfind(" into ") {
+            let text_part = body[..into_idx].trim().trim_matches(['"', '\'']).trim();
+            let raw_target = trim_trailing_sentence_punct(&body[into_idx + " into ".len()..]);
+            let cleaned_target = strip_leading_the_article(raw_target)
+                .strip_prefix("active ")
+                .map(str::to_string)
+                .unwrap_or_else(|| strip_leading_the_article(raw_target));
+            let target_lower = cleaned_target.to_ascii_lowercase();
+            let looks_like_field = [
+                " field", " box", " bar", " input", " editor", " search", " prompt",
+            ]
+            .iter()
+            .any(|sfx| target_lower.ends_with(sfx) || target_lower == sfx.trim());
+            if !text_part.is_empty() && !cleaned_target.is_empty() && looks_like_field {
+                return Some(vec![
+                    ActionKind::ClickElement {
+                        target: cleaned_target,
+                    },
+                    ActionKind::TypeText {
+                        text: text_part.to_string(),
+                        expected_app_id: active_app.map(str::to_string),
+                    },
+                ]);
+            }
+        }
+        let text = body.to_string();
         if !text.is_empty() {
             return Some(vec![ActionKind::TypeText {
                 text,
@@ -1157,7 +1240,40 @@ fn try_parse_context_or_reference(
         }
     }
 
-    // 6. Pronoun / ambiguous target references ("Use that one", "Open that application", "Focus it", "Close it").
+    // 6. Content summary / key-point clipboard copy references ("Summarize it", "Copy the important points").
+    if matches!(
+        cmd_norm,
+        "summarize it"
+            | "summarize that"
+            | "summarize the content"
+            | "give me a summary"
+            | "what is the summary"
+            | "whats the summary"
+            | "what's the summary"
+    ) {
+        return Some(ParsedIntent::ReferenceRequest {
+            kind: ReferenceKind::SummarizeLast,
+            raw: raw.to_string(),
+        });
+    }
+    if matches!(
+        cmd_norm,
+        "copy the important points"
+            | "copy important points"
+            | "copy the key points"
+            | "copy key points"
+            | "copy the summary"
+            | "copy summary"
+            | "copy them"
+            | "copy that"
+    ) {
+        return Some(ParsedIntent::ReferenceRequest {
+            kind: ReferenceKind::CopyPoints,
+            raw: raw.to_string(),
+        });
+    }
+
+    // 7. Pronoun / ambiguous target references ("Use that one", "Open that application", "Focus it", "Close it").
     if let Some((action_hint, raw_target)) = extract_pronoun_reference(cmd_norm) {
         return Some(ParsedIntent::ReferenceRequest {
             kind: ReferenceKind::TargetPronoun {
@@ -1581,6 +1697,205 @@ fn extract_focus_target(norm: &str) -> Option<&str> {
     )
     .map(str::trim)
     .filter(|t| !t.is_empty())
+}
+
+fn parse_create_and_save_note_command(norm: &str, raw: &str) -> Option<Vec<ActionKind>> {
+    use crate::execution::action::{KeyCode, Modifier};
+
+    if !(norm.contains("notepad") && norm.contains("save ") && norm.contains("desktop")) {
+        return None;
+    }
+
+    let note_text = if let Some(idx) = norm.find("write ") {
+        let after_write = raw[idx..]
+            .split_once("save ")
+            .map(|(head, _)| head)
+            .unwrap_or(&raw[idx..]);
+        let body = after_write
+            .strip_prefix("write ")
+            .or_else(|| after_write.strip_prefix("Write "))
+            .unwrap_or(after_write)
+            .trim()
+            .trim_end_matches([',', ';', '.'])
+            .trim();
+        let lower_body = body.to_ascii_lowercase();
+        if lower_body.is_empty()
+            || matches!(
+                lower_body.as_str(),
+                "a short development note" | "a development note" | "a note" | "a short note"
+            )
+        {
+            "Development Note: VCA local-first task workflow check.".to_string()
+        } else {
+            body.trim_matches(['"', '\'']).to_string()
+        }
+    } else {
+        "Development Note: VCA local-first task workflow check.".to_string()
+    };
+
+    let filename = if let Some(as_idx) = norm.rfind(" as ") {
+        let raw_name = norm[as_idx + 4..]
+            .split(" and ")
+            .next()
+            .unwrap_or("")
+            .trim();
+        let safe: String = raw_name
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+            .take(48)
+            .collect();
+        if safe.is_empty() {
+            "development_note.txt".to_string()
+        } else if safe.ends_with(".txt") {
+            safe
+        } else {
+            format!("{safe}.txt")
+        }
+    } else {
+        "development_note.txt".to_string()
+    };
+
+    let desktop_dir = std::env::var_os("USERPROFILE")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("Desktop");
+    let save_path = desktop_dir.join(filename);
+    let save_path_text = save_path.display().to_string();
+
+    Some(vec![
+        ActionKind::OpenApplication {
+            app_id: "notepad".to_string(),
+            args: Vec::new(),
+        },
+        ActionKind::WaitForWindow {
+            app_id: "notepad".to_string(),
+            timeout_ms: 0,
+        },
+        ActionKind::FocusApplication {
+            app_id: "notepad".to_string(),
+        },
+        ActionKind::TypeText {
+            text: note_text,
+            expected_app_id: Some("notepad".to_string()),
+        },
+        ActionKind::PressKey {
+            chord: KeyChord {
+                modifiers: vec![Modifier::Ctrl],
+                key: KeyCode::Char('S'),
+            },
+            expected_app_id: Some("notepad".to_string()),
+        },
+        ActionKind::TypeText {
+            text: save_path_text,
+            expected_app_id: Some("notepad".to_string()),
+        },
+        ActionKind::PressKey {
+            chord: KeyChord {
+                modifiers: Vec::new(),
+                key: KeyCode::Enter,
+            },
+            expected_app_id: Some("notepad".to_string()),
+        },
+        ActionKind::VerifyFileSaved {
+            path: save_path,
+            timeout_ms: 3000,
+        },
+    ])
+}
+
+fn ui_control_kind_from_phrase(lower: &str) -> Option<crate::interaction::contracts::TargetKind> {
+    use crate::interaction::contracts::TargetKind;
+    let trimmed = lower.trim();
+    if trimmed.ends_with(" button") || trimmed == "buttons" || trimmed == "button" {
+        Some(TargetKind::Button)
+    } else if trimmed.ends_with(" tab") || trimmed == "tabs" {
+        Some(TargetKind::Tab)
+    } else if trimmed.ends_with(" checkbox") || trimmed == "checkboxes" {
+        Some(TargetKind::Checkbox)
+    } else if trimmed.ends_with(" menu item") || trimmed.ends_with(" menu") {
+        Some(TargetKind::MenuItem)
+    } else if trimmed.ends_with(" link") || trimmed == "links" {
+        Some(TargetKind::Link)
+    } else if trimmed.ends_with(" panel") {
+        Some(TargetKind::Group)
+    } else {
+        None
+    }
+}
+
+fn parse_inspect_controls_command(
+    norm: &str,
+    active_browser: &str,
+    registry: &ApplicationRegistry,
+) -> Option<Vec<ActionKind>> {
+    use crate::interaction::contracts::TargetKind;
+
+    let clean = norm
+        .strip_prefix("tell me ")
+        .or_else(|| norm.strip_prefix("show me "))
+        .unwrap_or(norm)
+        .trim();
+
+    let (rest, filter_kind) = if let Some(r) = clean
+        .strip_prefix("what buttons are available")
+        .or_else(|| clean.strip_prefix("what buttons are"))
+        .or_else(|| clean.strip_prefix("list buttons"))
+        .or_else(|| clean.strip_prefix("list all buttons"))
+    {
+        (r.trim(), Some(TargetKind::Button))
+    } else if let Some(r) = clean
+        .strip_prefix("what controls are available")
+        .or_else(|| clean.strip_prefix("what controls are"))
+        .or_else(|| clean.strip_prefix("what elements are available"))
+        .or_else(|| clean.strip_prefix("what elements are"))
+        .or_else(|| clean.strip_prefix("list controls"))
+    {
+        (r.trim(), None)
+    } else if let Some(r) = clean
+        .strip_prefix("what tabs are available")
+        .or_else(|| clean.strip_prefix("what tabs are open"))
+        .or_else(|| clean.strip_prefix("what tabs are"))
+    {
+        (r.trim(), Some(TargetKind::Tab))
+    } else if let Some(r) = clean
+        .strip_prefix("what links are available")
+        .or_else(|| clean.strip_prefix("what links are"))
+    {
+        (r.trim(), Some(TargetKind::Link))
+    } else {
+        let r = clean
+            .strip_prefix("what fields are available")
+            .or_else(|| clean.strip_prefix("what fields are"))
+            .or_else(|| clean.strip_prefix("what inputs are"))?;
+        (r.trim(), Some(TargetKind::Edit))
+    };
+
+    let app_id = if rest.is_empty()
+        || matches!(
+            rest,
+            "in this window"
+                | "in the window"
+                | "in active window"
+                | "in the active window"
+                | "on this screen"
+                | "on screen"
+                | "on this page"
+                | "on the page"
+                | "here"
+        ) {
+        None
+    } else {
+        let target_app = rest
+            .strip_prefix("in ")
+            .or_else(|| rest.strip_prefix("on "))?;
+        resolve_app_target(target_app, active_browser, registry).map(|app| app.id.clone())
+    };
+
+    Some(vec![ActionKind::InspectControls {
+        filter_kind,
+        query: None,
+        app_id,
+    }])
 }
 
 fn parse_window_layout_command(
@@ -2059,6 +2374,7 @@ fn starts_with_compound_command_verb(raw: &str) -> bool {
             "look up ",
             "find ",
             "type ",
+            "enter ",
             "ask ",
             "tell ",
             "prompt ",
@@ -2070,6 +2386,9 @@ fn starts_with_compound_command_verb(raw: &str) -> bool {
             "select ",
             "check ",
             "uncheck ",
+            "paste ",
+            "copy ",
+            "summarize ",
             "maximize ",
             "minimize ",
             "restore ",
@@ -2644,6 +2963,8 @@ fn is_browser_ui_element_phrase(raw: &str) -> bool {
         "text field",
         "prompt box",
         "prompt input",
+        "settings panel",
+        "panel",
         "textarea",
     ]
     .iter()
@@ -4321,5 +4642,136 @@ mod tests {
                 supersedes_active: false,
             }
         );
+    }
+
+    #[test]
+    fn ui_inspection_selection_panel_and_field_entry_phrases_parse_cleanly() {
+        use crate::interaction::contracts::TargetKind;
+        let reg = test_registry();
+        let ctx = TaskContext::default();
+
+        assert_eq!(
+            DeterministicParser::parse(
+                "Tell me what buttons are available in this window",
+                false,
+                &ctx,
+                &reg,
+                "chrome",
+            ),
+            ParsedIntent::Actions {
+                actions: vec![ActionKind::InspectControls {
+                    filter_kind: Some(TargetKind::Button),
+                    query: None,
+                    app_id: None,
+                }],
+                supersedes_active: false,
+            }
+        );
+
+        assert_eq!(
+            DeterministicParser::parse("Find the Save button", false, &ctx, &reg, "chrome"),
+            ParsedIntent::Actions {
+                actions: vec![ActionKind::InspectControls {
+                    filter_kind: Some(TargetKind::Button),
+                    query: Some("Save button".to_string()),
+                    app_id: None,
+                }],
+                supersedes_active: false,
+            }
+        );
+
+        assert_eq!(
+            DeterministicParser::parse(
+                "Read the currently selected text",
+                false,
+                &ctx,
+                &reg,
+                "chrome",
+            ),
+            ParsedIntent::Actions {
+                actions: vec![ActionKind::ReadSelectedText { max_chars: 4000 }],
+                supersedes_active: false,
+            }
+        );
+
+        assert_eq!(
+            DeterministicParser::parse(
+                "Enter hello world into the active search field",
+                false,
+                &ctx,
+                &reg,
+                "chrome",
+            ),
+            ParsedIntent::Actions {
+                actions: vec![
+                    ActionKind::ClickElement {
+                        target: "search field".to_string(),
+                    },
+                    ActionKind::TypeText {
+                        text: "hello world".to_string(),
+                        expected_app_id: None,
+                    },
+                ],
+                supersedes_active: false,
+            }
+        );
+
+        assert_eq!(
+            DeterministicParser::parse("Open the settings panel", false, &ctx, &reg, "chrome"),
+            ParsedIntent::Actions {
+                actions: vec![ActionKind::ClickElement {
+                    target: "settings panel".to_string(),
+                }],
+                supersedes_active: false,
+            }
+        );
+
+        assert_eq!(
+            DeterministicParser::parse("Read that page", false, &ctx, &reg, "chrome"),
+            ParsedIntent::Actions {
+                actions: vec![ActionKind::ReadPage { max_chars: 4000 }],
+                supersedes_active: false,
+            }
+        );
+
+        assert_eq!(
+            DeterministicParser::parse("Open Notepad and paste them", false, &ctx, &reg, "chrome"),
+            ParsedIntent::Actions {
+                actions: vec![
+                    ActionKind::OpenApplication {
+                        app_id: "notepad".to_string(),
+                        args: Vec::new(),
+                    },
+                    ActionKind::WaitForWindow {
+                        app_id: "notepad".to_string(),
+                        timeout_ms: 0,
+                    },
+                    ActionKind::FocusApplication {
+                        app_id: "notepad".to_string(),
+                    },
+                    ActionKind::PressKey {
+                        chord: KeyChord {
+                            modifiers: vec![crate::execution::action::Modifier::Ctrl],
+                            key: crate::execution::action::KeyCode::Char('V'),
+                        },
+                        expected_app_id: Some("notepad".to_string()),
+                    },
+                ],
+                supersedes_active: false,
+            }
+        );
+
+        let ParsedIntent::Actions { actions, .. } = DeterministicParser::parse(
+            "Open Notepad, write a short development note, save it on my desktop, and tell me when it is done",
+            false,
+            &ctx,
+            &reg,
+            "chrome",
+        ) else {
+            panic!("note+save workflow must resolve deterministically");
+        };
+        assert_eq!(actions.len(), 8);
+        assert!(matches!(actions[3], ActionKind::TypeText { .. }));
+        assert!(matches!(actions[7], ActionKind::VerifyFileSaved { .. }));
     }
 }

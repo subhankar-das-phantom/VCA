@@ -863,4 +863,169 @@ mod win_tests {
 
         drop(kill_guard);
     }
+
+    #[tokio::test]
+    #[ignore = "Live Windows 11 validation of Cycle 1 capabilities (STA UIA inspect, Win32 Maximize/Restore/Snap, safe clipboard, compound readiness, runtime cancel)"]
+    async fn live_cycle1_desktop_inspection_window_layout_and_runtime_cancel() {
+        use std::time::Duration;
+        use vca::automation::platform::{UiaSearchOptions, WindowQuery};
+        use vca::config::VcaConfig;
+        use vca::execution::action::{ActionKind, WindowLayoutOp};
+        use vca::execution::cancellation::CancellationController;
+        use vca::intent::parser::{DeterministicParser, ParsedIntent};
+
+        let apps = built_in_app_defaults();
+        let discovered = discover_applications(&apps);
+        let cfg = ApplicationsConfig {
+            applications: apps,
+            folders: BTreeMap::new(),
+        };
+        let registry = ApplicationRegistry::from_config(&cfg, &discovered);
+        let platform = Arc::new(NativePlatform::new());
+        let app = registry
+            .resolve_app("notepad")
+            .expect("Notepad must be discovered for Cycle 1 live test");
+        let exe = app.executable.as_ref().expect("notepad.exe path");
+
+        let launched = platform.launch_application(exe, &[]).unwrap();
+        let query = WindowQuery {
+            app_id: "notepad".to_string(),
+            process_names: vec!["notepad.exe".to_string(), "Notepad.exe".to_string()],
+            title_contains: vec!["Notepad".to_string()],
+            pid: launched.pid,
+        };
+
+        struct KillPidGuard(Option<u32>);
+        impl Drop for KillPidGuard {
+            fn drop(&mut self) {
+                if let Some(pid) = self.0.take() {
+                    let _ = std::process::Command::new("taskkill")
+                        .args(["/PID", &pid.to_string(), "/F"])
+                        .output();
+                }
+            }
+        }
+        let mut kill_guard = KillPidGuard(launched.pid);
+
+        let mut win = None;
+        for _ in 0..30 {
+            if let Ok(Some(w)) = platform.find_window(&query) {
+                win = Some(w);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let win = win.expect("live Notepad window should appear");
+        if kill_guard.0.is_none() {
+            kill_guard.0 = Some(win.pid);
+        }
+
+        // 1. Live COM STA UIA screen/window text inspection
+        let cancel = CancellationController::new();
+        let tok = cancel.begin_task(None);
+        let uia = platform
+            .uia_backend()
+            .expect("Windows UIA backend must be initialized");
+        let snippets = uia
+            .inspect_window_text(win.hwnd, 2000, &UiaSearchOptions::default(), Some(&tok))
+            .expect("inspect_window_text must succeed on live Notepad");
+        assert!(
+            !snippets.is_empty(),
+            "live Notepad window must yield readable UIA snippets"
+        );
+        println!("Live Cycle 1 UIA InspectText snippets: {snippets:?}");
+
+        // 2. Live Win32 Maximize, Restore, SnapLeft, SnapRight layout control
+        let max_info = platform
+            .set_window_layout(win.hwnd, WindowLayoutOp::Maximize)
+            .expect("Maximize should succeed");
+        assert_eq!(max_info.hwnd, win.hwnd);
+        let rest_info = platform
+            .set_window_layout(win.hwnd, WindowLayoutOp::Restore)
+            .expect("Restore should succeed");
+        assert_eq!(rest_info.hwnd, win.hwnd);
+        let left_info = platform
+            .set_window_layout(win.hwnd, WindowLayoutOp::SnapLeft)
+            .expect("SnapLeft should succeed");
+        let right_info = platform
+            .set_window_layout(win.hwnd, WindowLayoutOp::SnapRight)
+            .expect("SnapRight should succeed");
+        println!(
+            "Live Win32 layout transitions verified: hwnd={} left={} right={}",
+            win.hwnd, left_info.title, right_info.title
+        );
+
+        // 3. Live non-mutating ReadClipboard check (must not fail or modify user clipboard)
+        let clip_res = platform
+            .read_clipboard_text(512)
+            .expect("read_clipboard_text should handle any current clipboard state cleanly");
+        println!(
+            "Live ReadClipboard check ok (text_present={})",
+            clip_res.is_some()
+        );
+
+        // 4. Compound command plan ("Open notepad and snap it to the right") & live token cancellation
+        let cancelled_tok = cancel.begin_task(None);
+        cancel.cancel_active("Cycle 1 live UIA cancel check");
+        let cancel_err = uia
+            .inspect_window_text(
+                win.hwnd,
+                2000,
+                &UiaSearchOptions::default(),
+                Some(&cancelled_tok),
+            )
+            .expect_err("cancelled TaskToken must abort live STA inspection immediately");
+        println!("Live UIA STA cancellation check passed cleanly: {cancel_err}");
+
+        let session = VcaSession::new(Arc::clone(&platform), VcaConfig::default(), registry);
+        let ParsedIntent::Actions { actions, .. } = DeterministicParser::parse(
+            "Open notepad and snap it to the right",
+            false,
+            &session.context,
+            &session.registry,
+            "chrome",
+        ) else {
+            panic!("compound window layout phrase should resolve deterministically");
+        };
+        assert!(matches!(actions[0], ActionKind::OpenApplication { .. }));
+        assert!(matches!(actions[1], ActionKind::WaitForWindow { .. }));
+        assert!(matches!(
+            actions[2],
+            ActionKind::ManageWindow {
+                layout: WindowLayoutOp::SnapRight,
+                ..
+            }
+        ));
+
+        // Execute live ManageWindow(SnapLeft) + ReadClipboard via ExecutionEngine
+        let run_tok = cancel.begin_task(None);
+        let engine_rep = session
+            .engine
+            .execute_plan(
+                vca::execution::action::TaskId(901),
+                vec![
+                    ActionKind::ManageWindow {
+                        app_id: Some("notepad".to_string()),
+                        layout: WindowLayoutOp::SnapLeft,
+                    },
+                    ActionKind::ReadClipboard { max_chars: 256 },
+                ],
+                &session.registry,
+                &cancel,
+                &run_tok,
+            )
+            .await;
+        assert!(
+            engine_rep.outcomes[0].is_completed() && engine_rep.outcomes[1].is_completed(),
+            "live ExecutionEngine layout + clipboard outcomes failed: {engine_rep:?}"
+        );
+        println!(
+            "Live ExecutionEngine outcomes: [0]='{}', [1]='{}'",
+            engine_rep.outcomes[0].message, engine_rep.outcomes[1].message
+        );
+
+        // 5. Close test Notepad cleanly
+        let _ = platform.close_window(win.hwnd);
+        drop(kill_guard);
+    }
 }

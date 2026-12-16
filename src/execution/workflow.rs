@@ -48,6 +48,12 @@ pub struct WorkflowStep {
     pub action: ActionKind,
     pub state: WorkflowStepState,
     pub message: Option<String>,
+    #[serde(default)]
+    pub depends_on: Option<usize>,
+    #[serde(default)]
+    pub max_retries: u8,
+    #[serde(default)]
+    pub attempts: u8,
 }
 
 /// Ordered sequence of deterministic actions tracked across generation boundaries.
@@ -77,6 +83,9 @@ impl WorkflowPlan {
                 action,
                 state: WorkflowStepState::Pending,
                 message: None,
+                depends_on: None,
+                max_retries: 0,
+                attempts: 0,
             })
             .collect();
         Self {
@@ -87,6 +96,14 @@ impl WorkflowPlan {
             state: WorkflowState::Pending,
             supersedes_active,
         }
+    }
+
+    /// Marks each step after index 0 as explicitly dependent on the immediately preceding step.
+    pub fn with_sequential_dependencies(mut self) -> Self {
+        for idx in 1..self.steps.len() {
+            self.steps[idx].depends_on = Some(idx - 1);
+        }
+        self
     }
 
     /// Returns remaining uncompleted (`Pending` or `Resumable`) actions in order.
@@ -167,6 +184,9 @@ pub struct WorkflowExecutionOptions {
     pub step_timeout: Option<Duration>,
     /// Maximum cumulative duration allowed for the entire workflow.
     pub workflow_timeout: Option<Duration>,
+    /// Optional bounded retry attempts strictly for idempotent readiness/inspection steps.
+    #[serde(default)]
+    pub retry_readiness_attempts: u8,
 }
 
 impl WorkflowExecutionOptions {
@@ -181,6 +201,11 @@ impl WorkflowExecutionOptions {
 
     pub fn with_workflow_timeout(mut self, timeout: Duration) -> Self {
         self.workflow_timeout = Some(timeout);
+        self
+    }
+
+    pub fn with_readiness_retries(mut self, retries: u8) -> Self {
+        self.retry_readiness_attempts = retries.min(3);
         self
     }
 }
@@ -533,6 +558,24 @@ impl WorkflowCoordinator {
                     continue;
                 }
 
+                if let Some(dep_idx) = plan.steps[step_idx].depends_on
+                    && !matches!(
+                        plan.steps.get(dep_idx).map(|s| s.state),
+                        Some(WorkflowStepState::Completed)
+                    )
+                {
+                    let msg = format!(
+                        "step {} blocked because prerequisite step {} did not complete",
+                        step_idx, dep_idx
+                    );
+                    let action = plan.steps[step_idx].action.clone();
+                    let outcome = synthetic_failed_outcome(task_id, token.generation, action, &msg);
+                    plan.steps[step_idx].state = WorkflowStepState::Failed;
+                    plan.steps[step_idx].message = Some(msg);
+                    outcomes.push(outcome);
+                    break;
+                }
+
                 let remaining_wf = options
                     .workflow_timeout
                     .map(|limit| limit.saturating_sub(started_at.elapsed()));
@@ -568,68 +611,93 @@ impl WorkflowCoordinator {
                 let action = plan.steps[step_idx].action.clone();
                 let eff_wf_id = env.workflow_id.unwrap_or(plan.id);
                 let wf_auth = env.authorization.as_ref();
-                let outcome = match effective_timeout {
-                    Some(limit) => {
-                        match tokio::time::timeout(
-                            limit,
-                            engine.execute_single_with_cdp_policy(
-                                task_id,
-                                action.clone(),
-                                registry,
-                                cancellation,
-                                token,
-                                Some(&mut pinned_target),
-                                Some(eff_wf_id),
-                                wf_auth,
-                                allow_external_cdp_attach,
-                            ),
-                        )
-                        .await
-                        {
-                            Ok(outcome) => outcome,
-                            Err(_elapsed) => {
-                                if token.is_stale() {
-                                    let reason = cancellation
-                                        .last_cancel_reason()
-                                        .unwrap_or_else(|| "cancelled during step".to_string());
-                                    synthetic_cancelled_outcome(
-                                        task_id,
-                                        token.generation,
-                                        action,
-                                        &reason,
-                                    )
-                                } else {
-                                    let msg = format!(
-                                        "step {} timed out after {} ms",
-                                        step_idx,
-                                        limit.as_millis()
-                                    );
-                                    timed_out = true;
-                                    synthetic_failed_outcome(
-                                        task_id,
-                                        token.generation,
-                                        action,
-                                        &msg,
-                                    )
+                let configured_retries = if is_retryable_readiness_action(&action) {
+                    plan.steps[step_idx]
+                        .max_retries
+                        .max(options.retry_readiness_attempts)
+                        .min(3)
+                } else {
+                    0
+                };
+
+                let mut attempt_idx = 0u8;
+                let outcome = loop {
+                    plan.steps[step_idx].attempts = attempt_idx.saturating_add(1);
+                    let run_res = match effective_timeout {
+                        Some(limit) => {
+                            match tokio::time::timeout(
+                                limit,
+                                engine.execute_single_with_cdp_policy(
+                                    task_id,
+                                    action.clone(),
+                                    registry,
+                                    cancellation,
+                                    token,
+                                    Some(&mut pinned_target),
+                                    Some(eff_wf_id),
+                                    wf_auth,
+                                    allow_external_cdp_attach,
+                                ),
+                            )
+                            .await
+                            {
+                                Ok(outcome) => outcome,
+                                Err(_elapsed) => {
+                                    if token.is_stale() {
+                                        let reason = cancellation
+                                            .last_cancel_reason()
+                                            .unwrap_or_else(|| "cancelled during step".to_string());
+                                        synthetic_cancelled_outcome(
+                                            task_id,
+                                            token.generation,
+                                            action.clone(),
+                                            &reason,
+                                        )
+                                    } else {
+                                        let msg = format!(
+                                            "step {} timed out after {} ms",
+                                            step_idx,
+                                            limit.as_millis()
+                                        );
+                                        timed_out = true;
+                                        synthetic_failed_outcome(
+                                            task_id,
+                                            token.generation,
+                                            action.clone(),
+                                            &msg,
+                                        )
+                                    }
                                 }
                             }
                         }
+                        None => {
+                            engine
+                                .execute_single_with_cdp_policy(
+                                    task_id,
+                                    action.clone(),
+                                    registry,
+                                    cancellation,
+                                    token,
+                                    Some(&mut pinned_target),
+                                    Some(eff_wf_id),
+                                    wf_auth,
+                                    allow_external_cdp_attach,
+                                )
+                                .await
+                        }
+                    };
+
+                    let should_retry = attempt_idx < configured_retries
+                        && !token.is_stale()
+                        && !timed_out
+                        && matches!(run_res.record.lifecycle, ExecutionLifecycle::Failed { .. })
+                        && !is_non_retryable_failure(&run_res);
+                    if should_retry {
+                        attempt_idx += 1;
+                        tokio::time::sleep(Duration::from_millis(35)).await;
+                        continue;
                     }
-                    None => {
-                        engine
-                            .execute_single_with_cdp_policy(
-                                task_id,
-                                action,
-                                registry,
-                                cancellation,
-                                token,
-                                Some(&mut pinned_target),
-                                Some(eff_wf_id),
-                                wf_auth,
-                                allow_external_cdp_attach,
-                            )
-                            .await
-                    }
+                    break run_res;
                 };
 
                 let step = &mut plan.steps[step_idx];
@@ -855,6 +923,30 @@ impl WorkflowCoordinator {
         }
         self.history.push_back(entry);
     }
+}
+
+fn is_retryable_readiness_action(action: &ActionKind) -> bool {
+    matches!(
+        action,
+        ActionKind::WaitForWindow { .. }
+            | ActionKind::WaitForElement { .. }
+            | ActionKind::FocusApplication { .. }
+            | ActionKind::ReadPage { .. }
+            | ActionKind::ReadActiveWindow { .. }
+            | ActionKind::ReadSelectedText { .. }
+            | ActionKind::VerifyFileSaved { .. }
+    )
+}
+
+fn is_non_retryable_failure(outcome: &ActionOutcome) -> bool {
+    if let VerificationStatus::Failed { ref reason } = outcome.record.verification
+        && (reason.starts_with("BLOCKED:")
+            || reason.starts_with("CONFIRM:")
+            || reason.contains("elevated (Administrator)"))
+    {
+        return true;
+    }
+    false
 }
 
 fn synthetic_failed_outcome(
@@ -1601,6 +1693,157 @@ mod tests {
                 .iter()
                 .any(|c| matches!(c, RecordedCall::Launch { exe, args: _ } if exe.to_string_lossy().contains("chrome.exe"))),
             "plain Open Chrome must fall back to native app focus/launch cleanly"
+        );
+    }
+
+    #[tokio::test]
+    async fn workflow_dependency_gate_and_bounded_readiness_retry_work_safely() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct FlakyWindowPlatform {
+            calls: AtomicUsize,
+        }
+
+        impl PlatformAutomation for FlakyWindowPlatform {
+            fn capabilities(&self) -> PlatformCapabilities {
+                PlatformCapabilities {
+                    platform_name: "windows-flaky-mock",
+                    can_launch_apps: false,
+                    can_enumerate_windows: true,
+                    can_focus_windows: true,
+                    can_inject_input: false,
+                    can_read_accessibility_tree: false,
+                    can_capture_global_ptt: false,
+                    notes: "retry-test",
+                }
+            }
+
+            fn launch_application(
+                &self,
+                _exe: &std::path::Path,
+                _args: &[String],
+            ) -> Result<LaunchResult, AutomationError> {
+                unreachable!()
+            }
+
+            fn open_folder(&self, _path: &std::path::Path) -> Result<(), AutomationError> {
+                Ok(())
+            }
+
+            fn open_file(&self, _path: &std::path::Path) -> Result<(), AutomationError> {
+                Ok(())
+            }
+
+            fn enumerate_windows(&self) -> Result<Vec<WindowInfo>, AutomationError> {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    return Ok(Vec::new());
+                }
+                Ok(vec![WindowInfo {
+                    hwnd: 501,
+                    pid: 888,
+                    process_name: "notepad.exe".to_string(),
+                    exe_path: None,
+                    title: "Untitled - Notepad".to_string(),
+                    class_name: "Notepad".to_string(),
+                    is_visible: true,
+                    is_minimized: false,
+                    is_elevated: false,
+                }])
+            }
+
+            fn foreground_window(&self) -> Result<Option<WindowInfo>, AutomationError> {
+                Ok(Some(WindowInfo {
+                    hwnd: 501,
+                    pid: 888,
+                    process_name: "notepad.exe".to_string(),
+                    exe_path: None,
+                    title: "Untitled - Notepad".to_string(),
+                    class_name: "Notepad".to_string(),
+                    is_visible: true,
+                    is_minimized: false,
+                    is_elevated: false,
+                }))
+            }
+
+            fn focus_window(&self, _hwnd: isize) -> Result<WindowInfo, AutomationError> {
+                Ok(self.foreground_window()?.unwrap())
+            }
+
+            fn close_window(&self, _hwnd: isize) -> Result<(), AutomationError> {
+                Ok(())
+            }
+
+            fn type_text(
+                &self,
+                _text: &str,
+                _expected: Option<&WindowQuery>,
+            ) -> Result<(), AutomationError> {
+                Ok(())
+            }
+
+            fn press_key(
+                &self,
+                _chord: &KeyChord,
+                _expected: Option<&WindowQuery>,
+            ) -> Result<(), AutomationError> {
+                Ok(())
+            }
+        }
+
+        let platform = Arc::new(FlakyWindowPlatform {
+            calls: AtomicUsize::new(0),
+        });
+        let engine =
+            ExecutionEngine::new(platform, GeneralConfig::default(), SafetyConfig::default());
+        let reg = ApplicationRegistry::from_config(
+            &ApplicationsConfig {
+                applications: built_in_app_defaults(),
+                folders: BTreeMap::new(),
+            },
+            &BTreeMap::new(),
+        );
+        let cancel = CancellationController::new();
+        let mut coordinator = WorkflowCoordinator::new()
+            .with_execution_options(WorkflowExecutionOptions::new().with_readiness_retries(2));
+
+        let (plan, token) = coordinator.begin_workflow(
+            "Focus notepad with retry",
+            vec![ActionKind::FocusApplication {
+                app_id: "notepad".to_string(),
+            }],
+            false,
+            &cancel,
+        );
+        let report = coordinator
+            .execute_plan(
+                &engine,
+                TaskId(55),
+                plan.with_sequential_dependencies(),
+                &reg,
+                &cancel,
+                &token,
+            )
+            .await;
+        assert!(report.is_completed());
+        assert_eq!(report.plan.steps[0].attempts, 2);
+
+        // Explicit unmet dependency fails step cleanly without executing it.
+        let (mut dep_plan, dep_tok) = coordinator.begin_workflow(
+            "Dependent step guard",
+            vec![ActionKind::ReadClipboard { max_chars: 100 }],
+            false,
+            &cancel,
+        );
+        dep_plan.steps[0].depends_on = Some(99);
+        let dep_rep = coordinator
+            .execute_plan(&engine, TaskId(56), dep_plan, &reg, &cancel, &dep_tok)
+            .await;
+        assert!(dep_rep.is_failed());
+        assert!(
+            dep_rep.task_report.outcomes[0]
+                .message
+                .contains("prerequisite step 99")
         );
     }
 }

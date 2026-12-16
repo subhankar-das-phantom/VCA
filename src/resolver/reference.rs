@@ -106,7 +106,81 @@ pub fn resolve_reference(
             action_hint,
             raw_target,
         } => resolve_target_pronoun(action_hint.as_deref(), raw_target, context, default_browser),
+        ReferenceKind::SummarizeLast => resolve_summarize_last(context, default_browser),
+        ReferenceKind::CopyPoints => resolve_copy_points(context),
     }
+}
+
+fn resolve_summarize_last(
+    context: &TaskContext,
+    default_browser: &str,
+) -> ResolutionResult<ResolvedCommand> {
+    if let Some(ref snap) = context.last_extracted_content {
+        return ResolutionResult::Resolved(ResolvedCommand {
+            actions: vec![ActionKind::ReportContextSummary {
+                source_label: snap.source_label.clone(),
+                summary: snap.summary.clone(),
+            }],
+            supersedes_active: false,
+            summary: format!("summarize last extracted content ({})", snap.source_label),
+            clarified_browser: None,
+            clarified_destination: None,
+        });
+    }
+    let last_app = context.last_app().unwrap_or("");
+    if context.active_browser.is_some() || is_browser_id(last_app) {
+        let browser = context.preferred_browser(default_browser);
+        return ResolutionResult::Resolved(ResolvedCommand {
+            actions: vec![ActionKind::ReadPage { max_chars: 4000 }],
+            supersedes_active: false,
+            summary: format!("read and summarize active {browser} page"),
+            clarified_browser: None,
+            clarified_destination: None,
+        });
+    }
+    ResolutionResult::Resolved(ResolvedCommand {
+        actions: vec![ActionKind::ReadActiveWindow {
+            max_chars: 4000,
+            focus_query: None,
+        }],
+        supersedes_active: false,
+        summary: "inspect and summarize active window".to_string(),
+        clarified_browser: None,
+        clarified_destination: None,
+    })
+}
+
+fn resolve_copy_points(context: &TaskContext) -> ResolutionResult<ResolvedCommand> {
+    if let Some(ref snap) = context.last_extracted_content
+        && !snap.important_points.is_empty()
+    {
+        return ResolutionResult::Resolved(ResolvedCommand {
+            actions: vec![ActionKind::WriteClipboard {
+                text: snap.important_points.join("\r\n"),
+            }],
+            supersedes_active: false,
+            summary: format!(
+                "copy {} key point(s) from {}",
+                snap.important_points.len(),
+                snap.source_label
+            ),
+            clarified_browser: None,
+            clarified_destination: None,
+        });
+    }
+    if let Ok(ctrl_c) = crate::execution::action::KeyChord::parse("Ctrl+C") {
+        return ResolutionResult::Resolved(ResolvedCommand {
+            actions: vec![ActionKind::PressKey {
+                chord: ctrl_c,
+                expected_app_id: context.active_app.clone(),
+            }],
+            supersedes_active: false,
+            summary: "copy active selection".to_string(),
+            clarified_browser: None,
+            clarified_destination: None,
+        });
+    }
+    ResolutionResult::NotFound
 }
 
 fn resolve_correction(
@@ -1373,5 +1447,53 @@ mod tests {
                 clarified_destination: None,
             })
         );
+    }
+
+    #[test]
+    fn summarize_last_and_copy_points_resolve_from_extracted_content_snapshot() {
+        use crate::conversation::ExtractedContentSnapshot;
+        let reg = test_registry();
+        let mut ctx = TaskContext::default();
+        ctx.last_extracted_content = Some(ExtractedContentSnapshot {
+            source_label: "page 'The Rust Programming Language'".to_string(),
+            summary: "Ownership prevents data races at compile time".to_string(),
+            important_points: vec![
+                "Ownership prevents data races at compile time".to_string(),
+                "Borrow checker verifies lifetimes safely".to_string(),
+            ],
+            sanitized_body: "Ownership prevents data races at compile time.".to_string(),
+            has_injection_signals: false,
+        });
+
+        assert_eq!(
+            resolve_reference(&ReferenceKind::SummarizeLast, &ctx, &reg, "chrome"),
+            ResolutionResult::Resolved(ResolvedCommand {
+                actions: vec![ActionKind::ReportContextSummary {
+                    source_label: "page 'The Rust Programming Language'".to_string(),
+                    summary: "Ownership prevents data races at compile time".to_string(),
+                }],
+                supersedes_active: false,
+                summary: "summarize last extracted content (page 'The Rust Programming Language')"
+                    .to_string(),
+                clarified_browser: None,
+                clarified_destination: None,
+            })
+        );
+
+        assert_eq!(
+            resolve_reference(&ReferenceKind::CopyPoints, &ctx, &reg, "chrome"),
+            ResolutionResult::Resolved(ResolvedCommand {
+                actions: vec![ActionKind::WriteClipboard {
+                    text: "Ownership prevents data races at compile time\r\nBorrow checker verifies lifetimes safely".to_string(),
+                }],
+                supersedes_active: false,
+                summary: "copy 2 key point(s) from page 'The Rust Programming Language'".to_string(),
+                clarified_browser: None,
+                clarified_destination: None,
+            })
+        );
+
+        ctx.reset();
+        assert!(ctx.last_extracted_content.is_none());
     }
 }

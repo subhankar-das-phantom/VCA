@@ -356,6 +356,18 @@ pub trait UiAutomationBackend: Send + Sync {
         let _ = (hwnd, max_chars, options, token);
         Ok(Vec::new())
     }
+
+    /// Extracts currently selected text inside a visible non-password UIA text control.
+    fn inspect_selected_text(
+        &self,
+        hwnd: isize,
+        max_chars: usize,
+        options: &UiaSearchOptions,
+        token: Option<&TaskToken>,
+    ) -> Result<Option<String>, AutomationError> {
+        let _ = (hwnd, max_chars, options, token);
+        Ok(None)
+    }
 }
 
 /// Thin platform interface implemented directly by `WindowsPlatform` on Windows
@@ -433,5 +445,11 @@ pub trait PlatformAutomation: Send + Sync {
     fn read_clipboard_text(&self, max_chars: usize) -> Result<Option<String>, AutomationError> {
         let _ = max_chars;
         Ok(None)
+    }
+
+    /// Writes plain Unicode text onto the OS clipboard (`CF_UNICODETEXT`).
+    fn write_clipboard_text(&self, text: &str) -> Result<(), AutomationError> {
+        let _ = text;
+        Ok(())
     }
 }

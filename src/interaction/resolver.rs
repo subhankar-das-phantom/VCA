@@ -202,7 +202,7 @@ fn is_eligible_for_op(
     candidate.supports_operation(op)
 }
 
-fn matches_descriptor_tokens(desc: &TargetDescriptor, hint: &str) -> bool {
+pub(crate) fn matches_descriptor_tokens(desc: &TargetDescriptor, hint: &str) -> bool {
     let hint_norm = hint.trim().to_ascii_lowercase();
     if hint_norm.is_empty() {
         return false;
@@ -248,7 +248,7 @@ fn kind_keyword(kind: TargetKind) -> &'static str {
     }
 }
 
-fn strip_kind_suffix_words(raw: &str) -> String {
+pub(crate) fn strip_kind_suffix_words(raw: &str) -> String {
     let lower = raw.trim().to_ascii_lowercase();
     let stripped = lower
         .strip_prefix("the ")

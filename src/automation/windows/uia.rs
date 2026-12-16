@@ -75,6 +75,14 @@ enum UiaRequest {
         deadline: Instant,
         reply: SyncSender<Result<Vec<String>, AutomationError>>,
     },
+    InspectSelection {
+        hwnd: isize,
+        max_chars: usize,
+        options: UiaSearchOptions,
+        token: Option<TaskToken>,
+        deadline: Instant,
+        reply: SyncSender<Result<Option<String>, AutomationError>>,
+    },
 }
 
 struct ComStaGuard {
@@ -373,6 +381,27 @@ impl UiAutomationBackend for WindowsUiaWorker {
             }
         })
     }
+
+    fn inspect_selected_text(
+        &self,
+        hwnd: isize,
+        max_chars: usize,
+        options: &UiaSearchOptions,
+        token: Option<&TaskToken>,
+    ) -> Result<Option<String>, AutomationError> {
+        let opts = *options;
+        let tok = token.cloned();
+        self.enqueue_and_wait(opts.timeout_ms, token, move |reply, deadline| {
+            UiaRequest::InspectSelection {
+                hwnd,
+                max_chars,
+                options: opts,
+                token: tok,
+                deadline,
+                reply,
+            }
+        })
+    }
 }
 
 fn run_sta_worker(rx: Receiver<UiaRequest>, init_tx: SyncSender<Result<(), AutomationError>>) {
@@ -484,6 +513,24 @@ fn run_sta_worker(rx: Receiver<UiaRequest>, init_tx: SyncSender<Result<(), Autom
             } => {
                 let res =
                     handle_inspect_text(&uia, hwnd, max_chars, &options, token.as_ref(), deadline);
+                let _ = reply.send(res);
+            }
+            UiaRequest::InspectSelection {
+                hwnd,
+                max_chars,
+                options,
+                token,
+                deadline,
+                reply,
+            } => {
+                let res = handle_inspect_selection(
+                    &uia,
+                    hwnd,
+                    max_chars,
+                    &options,
+                    token.as_ref(),
+                    deadline,
+                );
                 let _ = reply.send(res);
             }
         }
@@ -1180,21 +1227,26 @@ fn handle_inspect_text(
 
             let remaining = char_budget.saturating_sub(total_chars);
             if remaining > 0 {
+                let mut extracted_text = false;
                 if let Ok(text_pat) = elem.get_pattern::<UITextPattern>()
                     && let Ok(range) = text_pat.get_document_range()
                     && let Ok(text_val) = range.get_text(remaining.min(4096) as i32)
-                    && push_dedup_text_snippet(
+                    && !text_val.trim().is_empty()
+                {
+                    extracted_text = true;
+                    if push_dedup_text_snippet(
                         &mut snippets,
                         &mut seen,
                         &mut total_chars,
                         char_budget,
                         &text_val,
-                    )
-                {
-                    break;
+                    ) {
+                        break;
+                    }
                 }
 
-                if let Ok(val_pat) = elem.get_pattern::<UIValuePattern>()
+                if !extracted_text
+                    && let Ok(val_pat) = elem.get_pattern::<UIValuePattern>()
                     && let Ok(val) = val_pat.get_value()
                     && push_dedup_text_snippet(
                         &mut snippets,
@@ -1268,6 +1320,144 @@ fn push_dedup_text_snippet(
         snippets.push(clipped);
     }
     *total_chars >= max_chars
+}
+
+fn read_selection_from_elem(
+    elem: &UIElement,
+    max_chars: usize,
+) -> Result<Option<String>, AutomationError> {
+    if elem.is_password().unwrap_or(false) {
+        return Err(AutomationError::ControlNotEditable {
+            control: "[password field]".to_string(),
+            reason: "selected text cannot be extracted from password fields".to_string(),
+        });
+    }
+    let Ok(text_pat) = elem.get_pattern::<UITextPattern>() else {
+        return Ok(None);
+    };
+    let Ok(ranges) = text_pat.get_selection() else {
+        return Ok(None);
+    };
+    let cap = max_chars.clamp(64, 32_768);
+    let mut parts = Vec::new();
+    let mut total = 0usize;
+    for range in ranges {
+        if total >= cap {
+            break;
+        }
+        let rem = cap.saturating_sub(total).min(4096) as i32;
+        if let Ok(seg) = range.get_text(rem) {
+            let clean = seg.trim_end_matches('\0').trim();
+            if !clean.is_empty() {
+                let clipped: String = clean.chars().take(cap.saturating_sub(total)).collect();
+                total += clipped.chars().count();
+                parts.push(clipped);
+            }
+        }
+    }
+    if parts.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(parts.join("\n")))
+    }
+}
+
+fn handle_inspect_selection(
+    uia: &UIAutomation,
+    hwnd: isize,
+    max_chars: usize,
+    options: &UiaSearchOptions,
+    token: Option<&TaskToken>,
+    deadline: Instant,
+) -> Result<Option<String>, AutomationError> {
+    const OP: &str = "inspect_selected_text";
+    check_budget(token, deadline, options.timeout_ms, OP)?;
+    let (raw_hwnd, win_pid) = validate_window_hwnd(hwnd)?;
+
+    let root = uia
+        .element_from_handle(Handle::from(raw_hwnd))
+        .map_err(|e| AutomationError::NativeFailure {
+            op: "element_from_handle",
+            detail: e.to_string(),
+        })?;
+    let walker = uia
+        .get_control_view_walker()
+        .map_err(|e| AutomationError::NativeFailure {
+            op: "get_control_view_walker",
+            detail: e.to_string(),
+        })?;
+
+    if let Ok(focused) = uia.get_focused_element()
+        && element_belongs_to_window(&walker, &focused, hwnd, win_pid)
+        && let Some(sel) = read_selection_from_elem(&focused, max_chars)?
+    {
+        return Ok(Some(sel));
+    }
+
+    let max_depth = options.max_depth.clamp(1, 10);
+    let max_nodes = options.max_nodes.clamp(1, 250);
+    let mut queue = VecDeque::with_capacity(48);
+    queue.push_back((root, 0usize, DialogContext::default()));
+    let mut visited = 0usize;
+    let mut checked_enabled_popup = false;
+
+    while let Some((elem, depth, dialog_ctx)) = queue.pop_front() {
+        check_budget(token, deadline, options.timeout_ms, OP)?;
+        visited += 1;
+        if visited > max_nodes {
+            break;
+        }
+        let is_root = depth == 0;
+        if !is_root && elem.is_offscreen().unwrap_or(false) {
+            continue;
+        }
+        if elem.is_password().unwrap_or(false) {
+            continue;
+        }
+        if let Some(sel) = read_selection_from_elem(&elem, max_chars)? {
+            return Ok(Some(sel));
+        }
+
+        let raw_control_type = elem.get_control_type().ok();
+        let name = elem.get_name().unwrap_or_default();
+        let class_name = elem.get_classname().unwrap_or_default();
+        let uia_is_dialog = elem.is_dialog().unwrap_or(false);
+        let (_, children_dialog_ctx) = next_dialog_context(
+            &dialog_ctx,
+            raw_control_type,
+            &name,
+            &class_name,
+            uia_is_dialog,
+            is_root,
+        );
+        if depth >= max_depth
+            || matches!(
+                raw_control_type,
+                Some(ControlType::ScrollBar | ControlType::Separator)
+            )
+        {
+            continue;
+        }
+        enqueue_children_with_popup_fallback(
+            uia,
+            &walker,
+            &elem,
+            raw_hwnd,
+            win_pid,
+            depth,
+            max_nodes,
+            visited,
+            &mut queue,
+            &children_dialog_ctx,
+            &mut checked_enabled_popup,
+            token,
+            deadline,
+            options.timeout_ms,
+            OP,
+        )?;
+    }
+
+    Ok(None)
 }
 
 fn handle_revalidate_interactive(

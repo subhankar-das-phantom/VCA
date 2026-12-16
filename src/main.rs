@@ -393,6 +393,7 @@ async fn main() -> Result<()> {
                 registry,
                 browser,
             );
+            let _ = session.load_user_preferences(None);
             attach_optional_reasoning(&mut session, &config);
             let res = session.handle_utterance(&utterance).await;
             if cli.json {
@@ -447,6 +448,7 @@ async fn main() -> Result<()> {
                 registry,
                 browser,
             );
+            let _ = session.load_user_preferences(None);
             attach_optional_reasoning(&mut session, &config);
             println!("VCA Phase 6 Interactive Shell (type 'quit' to exit)");
             let stdin = io::stdin();
@@ -588,6 +590,7 @@ async fn main() -> Result<()> {
                 registry,
                 browser,
             );
+            let _ = session.load_user_preferences(None);
             attach_optional_reasoning(&mut session, &config);
             let token = session.cancellation.begin_task(None);
             let outcome = worker.process_audio(samples, spec, token).await?;
@@ -1024,6 +1027,67 @@ async fn run_benchmark<P: PlatformAutomation>(
     if let Some(stats) = compute_stats_ms(&enum_samples) {
         println!(
             "Win32 EnumWindows snapshot (p50={:.3} ms, p95={:.3} ms, max={:.3} ms, n={})",
+            stats.p50_ms, stats.p95_ms, stats.max_ms, stats.count
+        );
+    }
+
+    // Cycle 2 deterministic workflow benchmark: UI control inspection, window snap, selection,
+    // extracted content follow-ups & UserPreferences single-hop alias resolution.
+    let mut cycle2_samples = Vec::with_capacity(bench_iterations);
+    let mut alias_prefs = vca::config::UserPreferences::default();
+    let _ = alias_prefs.set_alias("standup notes", "Open Notepad and maximize it");
+    let mut bench_ctx = vca::conversation::TaskContext::default();
+    bench_ctx.last_extracted_content = Some(vca::conversation::ExtractedContentSnapshot {
+        source_label: "page 'Rust Book'".to_string(),
+        summary: "Ownership prevents data races at compile time".to_string(),
+        important_points: vec!["Ownership prevents data races at compile time".to_string()],
+        sanitized_body: "Ownership prevents data races at compile time.".to_string(),
+        has_injection_signals: false,
+    });
+    for _ in 0..bench_iterations {
+        let tc2 = std::time::Instant::now();
+        let expanded = alias_prefs
+            .expand_alias_once("standup notes")
+            .unwrap_or("standup notes");
+        let _p1 = vca::intent::DeterministicParser::parse(
+            expanded,
+            false,
+            &bench_ctx,
+            &session.registry,
+            &session.config.general.default_browser,
+        );
+        let _p2 = vca::intent::DeterministicParser::parse(
+            "Tell me what buttons are available in this window",
+            false,
+            &bench_ctx,
+            &session.registry,
+            &session.config.general.default_browser,
+        );
+        let _p3 = vca::intent::DeterministicParser::parse(
+            "Open Notepad and snap it to the right",
+            false,
+            &bench_ctx,
+            &session.registry,
+            &session.config.general.default_browser,
+        );
+        let p_copy = vca::intent::DeterministicParser::parse(
+            "Copy the important points",
+            false,
+            &bench_ctx,
+            &session.registry,
+            &session.config.general.default_browser,
+        );
+        let _r_copy = vca::resolver::ReferenceResolver::resolve_intent(
+            &p_copy,
+            &bench_ctx,
+            &session.registry,
+            &session.config.general.default_browser,
+        );
+        cycle2_samples.push(tc2.elapsed().as_secs_f64() * 1000.0 / 4.0);
+    }
+    if let Some(stats) = compute_stats_ms(&cycle2_samples[1..]) {
+        println!(
+            "Cycle 2 workflow + alias routing warm (p50={:.4} ms, p95={:.4} ms, max={:.4} ms, n={})",
             stats.p50_ms, stats.p95_ms, stats.max_ms, stats.count
         );
     }

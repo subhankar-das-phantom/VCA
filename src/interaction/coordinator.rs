@@ -4,11 +4,14 @@ use crate::browser::{BrowserController, BrowserKind};
 use crate::config::SafetyConfig;
 use crate::interaction::browser_cdp::BrowserCdpBackend;
 use crate::interaction::contracts::{
-    InteractionAuthorization, InteractionBackend, InteractionError, InteractionRequest,
-    InteractionResult, TargetDescriptor,
+    BackendKind, InteractionAuthorization, InteractionBackend, InteractionContext,
+    InteractionError, InteractionOperation, InteractionRequest, InteractionResult,
+    TargetDescriptor, TargetHint, TargetKind,
 };
 use crate::interaction::native_uia::NativeUiaBackend;
-use crate::interaction::resolver::TargetResolver;
+use crate::interaction::resolver::{
+    TargetResolver, matches_descriptor_tokens, strip_kind_suffix_words,
+};
 use crate::safety::{SafetyPolicy, SafetyVerdict};
 use std::sync::Arc;
 
@@ -120,6 +123,64 @@ impl<P: PlatformAutomation> InteractionCoordinator<P> {
                 &evaluated_request.context,
             )
             .await
+    }
+
+    /// Read-only inspection of visible UI controls across UIA desktop windows and live CDP browser tabs.
+    pub async fn inspect_targets(
+        &self,
+        ctx: &InteractionContext,
+        filter_kind: Option<TargetKind>,
+        query: Option<&str>,
+    ) -> Result<(BackendKind, Vec<TargetDescriptor>), InteractionError> {
+        if ctx.token.is_stale() {
+            return Err(InteractionError::Cancelled(
+                "stale task token before inspect_targets".to_string(),
+            ));
+        }
+
+        let probe_req = InteractionRequest {
+            operation: InteractionOperation::Focus,
+            target_hint: TargetHint::default(),
+            context: ctx.clone(),
+        };
+        let backend = self.select_backend(&probe_req).await;
+        let kind = backend.backend_kind();
+
+        let candidates = if kind == BackendKind::NativeUia
+            && let Some(hwnd) = ctx.expected_window_hwnd
+        {
+            let windows = self
+                .platform
+                .enumerate_windows()
+                .map_err(InteractionError::Automation)?;
+            if let Some(win) = windows.into_iter().find(|w| w.hwnd == hwnd && w.is_visible) {
+                NativeUiaBackend::new(Arc::clone(&self.platform))
+                    .discover_targets_readonly_window(&win, ctx)?
+            } else {
+                backend.discover_targets(ctx).await?
+            }
+        } else {
+            backend.discover_targets(ctx).await?
+        };
+
+        let query_trimmed = query.map(str::trim).filter(|q| !q.is_empty());
+        let query_clean = query_trimmed.map(strip_kind_suffix_words);
+        let filtered = candidates
+            .into_iter()
+            .filter(|c| c.is_visible)
+            .filter(|c| filter_kind.is_none_or(|k| c.kind == k))
+            .filter(|c| match query_trimmed {
+                None => true,
+                Some(q) => {
+                    matches_descriptor_tokens(c, q)
+                        || query_clean
+                            .as_deref()
+                            .is_some_and(|cq| !cq.is_empty() && matches_descriptor_tokens(c, cq))
+                }
+            })
+            .collect();
+
+        Ok((kind, filtered))
     }
 
     async fn select_backend<'a>(

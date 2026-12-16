@@ -270,6 +270,41 @@ impl<P: PlatformAutomation> NativeUiaBackend<P> {
             interactive_to_descriptor(&refreshed, &win, app_id),
         ))
     }
+
+    /// Read-only interactive UIA discovery scoped to an explicitly selected window without requiring focus transfer.
+    pub fn discover_targets_readonly_window(
+        &self,
+        win: &WindowInfo,
+        ctx: &InteractionContext,
+    ) -> Result<Vec<TargetDescriptor>, InteractionError> {
+        check_token(ctx, "before read-only UIA inspection")?;
+        if !win.is_visible {
+            return Err(InteractionError::TargetClosed(format!(
+                "window '{}' (hwnd {}) is hidden",
+                win.title, win.hwnd
+            )));
+        }
+        if win.is_elevated && !crate::automation::windows::window::is_current_process_elevated() {
+            return Err(InteractionError::Automation(
+                AutomationError::ElevatedTargetBlocked {
+                    title: format_window_label(win),
+                },
+            ));
+        }
+
+        let uia = self.require_uia()?;
+        let options = search_options_for_window(win, ctx.timeout_ms);
+        let controls = uia
+            .discover_interactive_controls(win.hwnd, &options, Some(&ctx.token))
+            .map_err(map_automation_error)?;
+
+        self.cache_controls(win.hwnd, &controls);
+        let app_id = derive_app_id(win, ctx.expected_app_id.as_deref());
+        Ok(controls
+            .iter()
+            .map(|c| interactive_to_descriptor(c, win, app_id.clone()))
+            .collect())
+    }
 }
 
 impl<P: PlatformAutomation> InteractionBackend for NativeUiaBackend<P> {

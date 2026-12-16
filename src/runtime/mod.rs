@@ -779,6 +779,7 @@ where
         registry.clone(),
         Arc::clone(&browser),
     );
+    let _ = session.load_user_preferences(None);
     if let Some(provider) = reasoning_override {
         session.set_reasoning_provider(Some(provider));
     } else if effective_config.reasoning.enabled {

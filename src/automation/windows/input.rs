@@ -1,12 +1,15 @@
 use crate::automation::platform::{AutomationError, WindowInfo, WindowQuery};
-use crate::automation::windows::from_wide_slice;
 use crate::automation::windows::window::{foreground_window, is_current_process_elevated};
+use crate::automation::windows::{from_wide_slice, to_wide_null};
 use crate::execution::action::{KeyChord, KeyCode, Modifier};
-use windows::Win32::Foundation::HGLOBAL;
+use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+    CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+    SetClipboardData,
 };
-use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+use windows::Win32::System::Memory::{
+    GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
+};
 use windows::Win32::System::Ole::CF_UNICODETEXT;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, SendInput,
@@ -385,10 +388,80 @@ pub(crate) fn decode_clipboard_utf16_bytes(raw_bytes: &[u8], max_chars: usize) -
     text.chars().take(cap).collect()
 }
 
+/// Writes plain UTF-16 text (`CF_UNICODETEXT`) to the Windows clipboard under RAII cleanup.
+pub fn write_clipboard_text(text: &str) -> Result<(), AutomationError> {
+    let sanitized = encode_clipboard_utf16_bytes(text);
+    let mut opened = false;
+    for attempt in 0..3 {
+        if unsafe { OpenClipboard(None) }.is_ok() {
+            opened = true;
+            break;
+        }
+        if attempt < 2 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+    if !opened {
+        return Err(AutomationError::NativeFailure {
+            op: "OpenClipboard(write)",
+            detail: "clipboard is currently locked by another application".to_string(),
+        });
+    }
+    let _clip_guard = ClipboardGuard;
+
+    unsafe { EmptyClipboard() }.map_err(|err| AutomationError::NativeFailure {
+        op: "EmptyClipboard",
+        detail: err.to_string(),
+    })?;
+
+    let hmem = unsafe { GlobalAlloc(GMEM_MOVEABLE, sanitized.len()) }.map_err(|err| {
+        AutomationError::NativeFailure {
+            op: "GlobalAlloc",
+            detail: err.to_string(),
+        }
+    })?;
+
+    {
+        let ptr = unsafe { GlobalLock(hmem) };
+        if ptr.is_null() {
+            let _ = unsafe { GlobalFree(Some(hmem)) };
+            return Err(AutomationError::NativeFailure {
+                op: "GlobalLock(write)",
+                detail: "failed to lock allocated clipboard buffer".to_string(),
+            });
+        }
+        let _lock_guard = GlobalLockGuard(hmem);
+        unsafe {
+            std::ptr::copy_nonoverlapping(sanitized.as_ptr(), ptr.cast::<u8>(), sanitized.len())
+        };
+    }
+
+    if let Err(err) = unsafe { SetClipboardData(u32::from(CF_UNICODETEXT.0), Some(HANDLE(hmem.0))) }
+    {
+        let _ = unsafe { GlobalFree(Some(hmem)) };
+        return Err(AutomationError::NativeFailure {
+            op: "SetClipboardData(CF_UNICODETEXT)",
+            detail: err.to_string(),
+        });
+    }
+    Ok(())
+}
+
+pub(crate) fn encode_clipboard_utf16_bytes(text: &str) -> Vec<u8> {
+    let clipped: String = text.chars().take(16_384).collect();
+    let wide = to_wide_null(&clipped);
+    let mut out = Vec::with_capacity(wide.len() * 2);
+    for unit in wide {
+        out.extend_from_slice(&unit.to_le_bytes());
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        decode_clipboard_utf16_bytes, sanitize_dictation_text, validate_foreground_window,
+        decode_clipboard_utf16_bytes, encode_clipboard_utf16_bytes, sanitize_dictation_text,
+        validate_foreground_window,
     };
     use crate::automation::platform::{AutomationError, WindowInfo, WindowQuery};
 
@@ -519,5 +592,14 @@ mod tests {
         assert_eq!(decode_clipboard_utf16_bytes(&bytes, 200), "hello café");
         // Ignores trailing odd byte safely.
         assert_eq!(decode_clipboard_utf16_bytes(&[b'A', 0, 0x7f], 200), "A");
+    }
+
+    #[test]
+    fn encode_and_decode_clipboard_utf16_roundtrips_cleanly() {
+        let encoded = encode_clipboard_utf16_bytes("• Point 1\r\n• Point 2 — ok");
+        assert_eq!(
+            decode_clipboard_utf16_bytes(&encoded, 200),
+            "• Point 1\r\n• Point 2 — ok"
+        );
     }
 }

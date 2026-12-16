@@ -1,4 +1,5 @@
 use crate::diagnostics::StageTimestamps;
+use crate::interaction::contracts::TargetKind;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::path::PathBuf;
@@ -291,6 +292,25 @@ pub enum ActionKind {
     },
     ReadClipboard {
         max_chars: usize,
+    },
+    WriteClipboard {
+        text: String,
+    },
+    ReportContextSummary {
+        source_label: String,
+        summary: String,
+    },
+    VerifyFileSaved {
+        path: PathBuf,
+        timeout_ms: u64,
+    },
+    ReadSelectedText {
+        max_chars: usize,
+    },
+    InspectControls {
+        filter_kind: Option<TargetKind>,
+        query: Option<String>,
+        app_id: Option<String>,
     },
     SubmitPrompt {
         expected_app_id: Option<String>,

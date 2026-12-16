@@ -110,6 +110,10 @@ impl PlatformAutomation for WindowsPlatform {
     fn read_clipboard_text(&self, max_chars: usize) -> Result<Option<String>, AutomationError> {
         input::read_clipboard_text(max_chars)
     }
+
+    fn write_clipboard_text(&self, text: &str) -> Result<(), AutomationError> {
+        input::write_clipboard_text(text)
+    }
 }
 
 /// Encodes a Rust string slice into a null-terminated UTF-16 buffer for Win32 FFI.
