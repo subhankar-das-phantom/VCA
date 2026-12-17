@@ -1496,19 +1496,23 @@ async fn wake_native_messaging_tab_focus(
     token: &TaskToken,
     timeout: Duration,
 ) {
-    if transport_kind != Some(BrowserTransportKind::NativeMessagingExtension) {
+    if transport.is_simulated() {
         return;
     }
     let quick = timeout.min(Duration::from_millis(800));
-    let _ = transport
-        .send_command(
-            session_id,
-            "Target.activateTarget",
-            serde_json::json!({}),
-            Some(token),
-            quick,
-        )
-        .await;
+    if transport_kind == Some(BrowserTransportKind::NativeMessagingExtension) {
+        let _ = transport
+            .send_command(
+                session_id,
+                "Target.activateTarget",
+                serde_json::json!({}),
+                Some(token),
+                quick,
+            )
+            .await;
+    } else if transport_kind != Some(BrowserTransportKind::ExternalLoopbackCdp) {
+        return;
+    }
     let _ = transport
         .send_command(
             session_id,

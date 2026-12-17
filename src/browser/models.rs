@@ -334,6 +334,10 @@ pub trait CdpTransport: Send + Sync {
 
     fn ws_endpoint(&self) -> Option<String>;
 
+    fn is_simulated(&self) -> bool {
+        false
+    }
+
     fn send_command<'a>(
         &'a self,
         session_id: Option<&'a str>,
@@ -569,6 +573,10 @@ impl CdpTransport for MockCdpTransport {
 
     fn ws_endpoint(&self) -> Option<String> {
         self.ws_url.read().unwrap().clone()
+    }
+
+    fn is_simulated(&self) -> bool {
+        true
     }
 
     fn send_command<'a>(
