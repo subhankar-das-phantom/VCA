@@ -76,16 +76,18 @@ pub fn quarantine_ocr_result(result: &OcrResult) -> QuarantinedText {
     UntrustedDataGuard::wrap_untrusted_text(UntrustedSource::OcrScreenText, &result.text)
 }
 
+/// Minimum explicit confidence required when a local OCR line reports a confidence score.
+const MIN_OCR_LINE_CONFIDENCE: f32 = 0.35;
+
 /// Finds non-empty OCR line or word matches for visual UI targeting inside verified bounds.
-/// Tries exact query tokens first; if none match and the query ends or starts with UI kind
-/// descriptors (e.g. "Save button", "Settings icon"), retries with those kind words stripped.
+/// Tries exact query tokens first; rejects generic vague queries and low-confidence OCR lines.
 pub fn find_ocr_target_candidates(
     result: &OcrResult,
     query: &str,
     window_bounds: Option<&ScreenRect>,
 ) -> Vec<(String, ScreenRect)> {
     let raw = query.trim().to_ascii_lowercase();
-    if raw.is_empty() {
+    if raw.is_empty() || is_vague_generic_target_query(&raw) {
         return Vec::new();
     }
     let exact = match_ocr_query_tokens(result, &raw, window_bounds);
@@ -94,10 +96,52 @@ pub fn find_ocr_target_candidates(
     }
 
     let stripped = strip_ocr_kind_words(&raw);
-    if !stripped.is_empty() && stripped != raw {
+    if !stripped.is_empty() && stripped != raw && !is_vague_generic_target_query(&stripped) {
         return match_ocr_query_tokens(result, &stripped, window_bounds);
     }
     Vec::new()
+}
+
+fn is_vague_generic_target_query(lower: &str) -> bool {
+    matches!(
+        lower.trim(),
+        "it" | "this"
+            | "that"
+            | "there"
+            | "here"
+            | "button"
+            | "btn"
+            | "the button"
+            | "a button"
+            | "link"
+            | "the link"
+            | "tab"
+            | "the tab"
+            | "icon"
+            | "the icon"
+            | "item"
+            | "control"
+            | "element"
+            | "field"
+            | "box"
+            | "input"
+    )
+}
+
+fn trim_word_punctuation(raw: &str) -> String {
+    raw.trim_matches(|c: char| !c.is_alphanumeric())
+        .to_ascii_lowercase()
+}
+
+fn ocr_token_matches(word_lower: &str, query_token: &str) -> bool {
+    if word_lower.is_empty() || query_token.is_empty() {
+        return false;
+    }
+    if word_lower == query_token {
+        return true;
+    }
+    // Never click vague short substring hits like "go" inside "google" or "ok" inside "look".
+    query_token.len() >= 4 && word_lower.starts_with(query_token)
 }
 
 fn strip_ocr_kind_words(query_lower: &str) -> String {
@@ -163,6 +207,12 @@ fn match_ocr_query_tokens(
     let mut seen_keys: HashSet<(String, i32, i32)> = HashSet::new();
 
     for line in &result.lines {
+        if line
+            .confidence
+            .is_some_and(|conf| conf < MIN_OCR_LINE_CONFIDENCE)
+        {
+            continue;
+        }
         let line_text = line.text.trim();
         if line_text.is_empty() {
             continue;
@@ -177,20 +227,25 @@ fn match_ocr_query_tokens(
             continue;
         }
 
-        // Prefer tight matching word / contiguous phrase spans when a full OCR line holds multiple controls.
+        // Prefer tight exact-word matches first, then bounded >=4-char prefixes; never match arbitrary substrings.
         if query_tokens.len() == 1 {
-            let word_matches: Vec<&OcrWordSpan> = line
+            let exact_word_matches: Vec<&OcrWordSpan> = line
                 .words
                 .iter()
-                .filter(|w| {
-                    let wt = w.text.trim().to_ascii_lowercase();
-                    !wt.is_empty() && (wt == q_clean || wt.contains(q_clean))
-                })
+                .filter(|w| trim_word_punctuation(&w.text) == q_clean)
                 .collect();
-            if !word_matches.is_empty() {
-                for w in word_matches {
+            let chosen_words = if !exact_word_matches.is_empty() {
+                exact_word_matches
+            } else {
+                line.words
+                    .iter()
+                    .filter(|w| ocr_token_matches(&trim_word_punctuation(&w.text), q_clean))
+                    .collect()
+            };
+            if !chosen_words.is_empty() {
+                for w in chosen_words {
                     if let Some(bounded) = clamp_candidate_rect(w.rect, window_bounds) {
-                        let key = (w.text.trim().to_ascii_lowercase(), bounded.x, bounded.y);
+                        let key = (trim_word_punctuation(&w.text), bounded.x, bounded.y);
                         if seen_keys.insert(key) {
                             matches.push((w.text.trim().to_string(), bounded));
                         }
@@ -203,7 +258,7 @@ fn match_ocr_query_tokens(
         if query_tokens.iter().all(|tok| {
             line_lower
                 .split(|c: char| !c.is_alphanumeric())
-                .any(|w| w == *tok || w.contains(tok))
+                .any(|w| ocr_token_matches(w, tok))
         }) && let Some(bounded) = clamp_candidate_rect(line.rect, window_bounds)
             && seen_keys.insert((line_lower, bounded.x, bounded.y))
         {
@@ -468,6 +523,69 @@ mod tests {
         let outside_bounds = ScreenRect::new(800, 800, 100, 100);
         assert!(
             find_ocr_target_candidates(&result, "Save button", Some(&outside_bounds)).is_empty()
+        );
+    }
+
+    #[test]
+    fn ocr_target_discovery_rejects_vague_substrings_generic_words_and_low_confidence_lines() {
+        let result = OcrResult {
+            text: "Google Lookbook Save\nCancel".to_string(),
+            lines: vec![
+                OcrLineResult {
+                    text: "Google Lookbook Save".to_string(),
+                    rect: ScreenRect::new(100, 100, 320, 28),
+                    words: vec![
+                        OcrWordSpan {
+                            text: "Google".to_string(),
+                            rect: ScreenRect::new(104, 102, 60, 20),
+                            line_index: 0,
+                        },
+                        OcrWordSpan {
+                            text: "Lookbook".to_string(),
+                            rect: ScreenRect::new(172, 102, 74, 20),
+                            line_index: 0,
+                        },
+                        OcrWordSpan {
+                            text: "Save".to_string(),
+                            rect: ScreenRect::new(254, 102, 44, 20),
+                            line_index: 0,
+                        },
+                    ],
+                    confidence: Some(0.92),
+                },
+                OcrLineResult {
+                    text: "GhostButton".to_string(),
+                    rect: ScreenRect::new(100, 140, 120, 24),
+                    words: vec![OcrWordSpan {
+                        text: "GhostButton".to_string(),
+                        rect: ScreenRect::new(100, 140, 120, 24),
+                        line_index: 1,
+                    }],
+                    confidence: Some(0.15),
+                },
+            ],
+            source_rect: ScreenRect::new(100, 80, 500, 400),
+            captured_at_epoch_ms: 1,
+            window_hwnd: Some(99),
+            window_title: "App".to_string(),
+            process_name: "app.exe".to_string(),
+            language_tag: "en-US".to_string(),
+            elapsed_ms: 8.0,
+        };
+        let bounds = ScreenRect::new(100, 80, 500, 400);
+
+        // Short vague substrings must never click unrelated words ("go" -> "Google", "ok" -> "Lookbook").
+        assert!(find_ocr_target_candidates(&result, "go", Some(&bounds)).is_empty());
+        assert!(find_ocr_target_candidates(&result, "ok", Some(&bounds)).is_empty());
+        // Generic pronouns / bare UI kind words must be rejected cleanly.
+        assert!(find_ocr_target_candidates(&result, "the button", Some(&bounds)).is_empty());
+        assert!(find_ocr_target_candidates(&result, "it", Some(&bounds)).is_empty());
+        // Low-confidence OCR hallucinations must be excluded.
+        assert!(find_ocr_target_candidates(&result, "GhostButton", Some(&bounds)).is_empty());
+        // Confident exact match still succeeds.
+        assert_eq!(
+            find_ocr_target_candidates(&result, "Save button", Some(&bounds)).len(),
+            1
         );
     }
 }

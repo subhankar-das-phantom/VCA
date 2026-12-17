@@ -878,6 +878,12 @@ impl BrowserController {
                     clear_active_tab(guard);
                     return Ok(None);
                 }
+                Err(BrowserError::UnexpectedNavigation { .. })
+                | Err(BrowserError::CrossOriginBlocked { .. }) => {
+                    // Tab navigated since the previous action (e.g., clicking a link or form submit).
+                    // Refresh target attachment on the live connected transport instead of reporting disconnected.
+                    clear_active_tab(guard);
+                }
                 Err(_) => {
                     clear_active_tab(guard);
                     if !self.allow_managed_launch {
@@ -2707,5 +2713,69 @@ mod tests {
 
         let (_res, quarantined) = controller.read_page(500, &token).await.unwrap();
         assert!(quarantined.as_escaped_body().contains("Recovered cleanly"));
+    }
+
+    #[tokio::test]
+    async fn go_back_succeeds_after_tab_url_changes_on_connected_transport() {
+        let transport = Arc::new(MockCdpTransport::new());
+        let reg = ApplicationRegistry::default();
+        transport.set_handler(|_sid, method, _params| match method {
+            "Target.getTargets" => Ok(json!({
+                "targetInfos": [{
+                    "targetId": "tab-nav",
+                    "type": "page",
+                    "title": "Second Page",
+                    "url": "http://127.0.0.1:8080/second",
+                    "attached": true
+                }]
+            })),
+            "Target.attachToTarget" => Ok(json!({ "sessionId": "sid-nav" })),
+            "Page.enable" | "Page.navigateToHistoryEntry" | "Page.bringToFront" => Ok(json!({})),
+            "Page.getNavigationHistory" => Ok(json!({
+                "currentIndex": 1,
+                "entries": [
+                    { "id": 1, "url": "http://127.0.0.1:8080/", "title": "Root Page" },
+                    { "id": 2, "url": "http://127.0.0.1:8080/second", "title": "Second Page" }
+                ]
+            })),
+            "Runtime.getProperties" => Ok(json!({ "result": [] })),
+            "Page.getFrameTree" => Ok(json!({
+                "frameTree": {
+                    "frame": { "id": "main", "url": "http://127.0.0.1:8080/", "loaderId": "l1" }
+                }
+            })),
+            "Target.getTargetInfo" => Ok(json!({
+                "targetInfo": {
+                    "targetId": "tab-nav",
+                    "type": "page",
+                    "title": "Root Page",
+                    "url": "http://127.0.0.1:8080/"
+                }
+            })),
+            _ => Ok(json!({})),
+        });
+
+        // Initial target held URL `/`, while Chrome tab already navigated to `/second`.
+        let controller = BrowserController::for_transport(
+            BrowserKind::Chrome,
+            Arc::clone(&transport) as Arc<dyn CdpTransport>,
+            BrowserTargetIdentity {
+                target_id: "tab-nav".to_string(),
+                session_id: Some("sid-nav".to_string()),
+                origin: "http://127.0.0.1:8080".to_string(),
+                url: "http://127.0.0.1:8080/".to_string(),
+                title: "Root Page".to_string(),
+            },
+            Some("sid-nav".to_string()),
+            Duration::from_secs(2),
+        );
+
+        let cancel = CancellationController::new();
+        let token = cancel.begin_task(None);
+        let back_res = controller
+            .go_back(Some(BrowserKind::Chrome), &reg, &token)
+            .await
+            .expect("go_back must refresh live target instead of reporting disconnected after link navigation");
+        assert!(back_res.detail.contains("http://127.0.0.1:8080/"));
     }
 }

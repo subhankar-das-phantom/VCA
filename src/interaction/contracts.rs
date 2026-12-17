@@ -326,6 +326,31 @@ pub struct InteractionRequest {
     pub context: InteractionContext,
 }
 
+/// Outcome status classifying whether a unified interaction succeeded, failed, or was blocked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum InteractionStatus {
+    Succeeded,
+    Blocked,
+    ConfirmationRequired,
+    Cancelled,
+    TimedOut,
+    Failed,
+}
+
+/// Structured interaction outcome explaining *why* a UIA, OCR, or CDP interaction succeeded,
+/// failed, or was blocked.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StructuredInteractionOutcome {
+    pub status: InteractionStatus,
+    pub backend: Option<BackendKind>,
+    pub operation_label: String,
+    pub target_summary: Option<String>,
+    pub reason_code: String,
+    pub detail: String,
+    pub verified: bool,
+    pub elapsed_ms: f64,
+}
+
 /// Outcome returned after executing an interaction against a revalidated target.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct InteractionResult {
@@ -334,6 +359,25 @@ pub struct InteractionResult {
     pub detail: String,
     pub verified: bool,
     pub elapsed_ms: f64,
+}
+
+impl InteractionResult {
+    /// Converts a successful interaction into a `StructuredInteractionOutcome`.
+    pub fn to_structured_outcome(
+        &self,
+        backend: Option<BackendKind>,
+    ) -> StructuredInteractionOutcome {
+        StructuredInteractionOutcome {
+            status: InteractionStatus::Succeeded,
+            backend: backend.or_else(|| self.target.as_ref().and_then(|t| t.identity.backend)),
+            operation_label: self.operation_label.clone(),
+            target_summary: self.target.as_ref().map(|t| t.redacted_label()),
+            reason_code: "verified_success".to_string(),
+            detail: self.detail.clone(),
+            verified: self.verified,
+            elapsed_ms: self.elapsed_ms,
+        }
+    }
 }
 
 /// Deterministic output of shared target resolution.
@@ -391,6 +435,78 @@ pub enum InteractionError {
 
     #[error("backend interaction error: {0}")]
     Backend(String),
+}
+
+/// Classifies an `InteractionError` into a `StructuredInteractionOutcome` with explicit status and reason code.
+pub fn classify_interaction_error(
+    err: &InteractionError,
+    backend: Option<BackendKind>,
+    operation_label: impl Into<String>,
+) -> StructuredInteractionOutcome {
+    let (status, reason_code, target_summary) = match err {
+        InteractionError::NotFound(_) => (InteractionStatus::Failed, "target_not_found", None),
+        InteractionError::AmbiguousTarget { query, .. } => (
+            InteractionStatus::Failed,
+            "ambiguous_target",
+            Some(query.clone()),
+        ),
+        InteractionError::StaleTarget { target, .. } => (
+            InteractionStatus::Failed,
+            "stale_target",
+            Some(target.clone()),
+        ),
+        InteractionError::WindowChanged { expected, .. } => (
+            InteractionStatus::Failed,
+            "window_or_focus_changed",
+            Some(expected.clone()),
+        ),
+        InteractionError::TargetClosed(t) => {
+            (InteractionStatus::Failed, "target_closed", Some(t.clone()))
+        }
+        InteractionError::DisabledOrHidden { target, .. } => (
+            InteractionStatus::Blocked,
+            "disabled_or_hidden",
+            Some(target.clone()),
+        ),
+        InteractionError::UnsupportedPattern { target, .. } => (
+            InteractionStatus::Failed,
+            "unsupported_pattern",
+            Some(target.clone()),
+        ),
+        InteractionError::Cancelled(_) => (InteractionStatus::Cancelled, "cancelled", None),
+        InteractionError::Timeout { op, .. } => {
+            (InteractionStatus::TimedOut, "timeout", Some(op.clone()))
+        }
+        InteractionError::UnsafeOrUnauthorized(detail) => {
+            if detail.starts_with("CONFIRM:") {
+                (
+                    InteractionStatus::ConfirmationRequired,
+                    "confirmation_required",
+                    None,
+                )
+            } else {
+                (InteractionStatus::Blocked, "policy_blocked", None)
+            }
+        }
+        InteractionError::Automation(AutomationError::ElevatedTargetBlocked { title }) => (
+            InteractionStatus::Blocked,
+            "elevated_uipi_blocked",
+            Some(title.clone()),
+        ),
+        InteractionError::Automation(_) => (InteractionStatus::Failed, "automation_error", None),
+        InteractionError::Browser(_) => (InteractionStatus::Failed, "browser_error", None),
+        InteractionError::Backend(_) => (InteractionStatus::Failed, "backend_error", None),
+    };
+    StructuredInteractionOutcome {
+        status,
+        backend,
+        operation_label: operation_label.into(),
+        target_summary,
+        reason_code: reason_code.to_string(),
+        detail: err.to_string(),
+        verified: false,
+        elapsed_ms: 0.0,
+    }
 }
 
 /// Shared trait implemented independently by Windows UIA (`NativeUiaBackend`) and Chrome CDP (`BrowserCdpBackend`).
