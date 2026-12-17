@@ -211,3 +211,32 @@ Shared VcaRuntime Coordinator (`src/runtime/mod.rs`)  ◄─────── U
 - **Zero-Popup Win32 UI & Listening Overlay (`src/main.rs`, `src/ui/win32_gui.rs`):** Both `vca.exe` and `vca_setup.exe` use `windows_subsystem = "windows"` with `AttachConsole(ATTACH_PARENT_PROCESS)`, double-buffered `BitBlt` dark-mode rendering (`DWMWA_USE_IMMERSIVE_DARK_MODE`), owner-drawn buttons/toggles, and a non-activating topmost floating equalizer pill (`VcaVoiceOverlayPill`) active while listening/recognizing.
 - **Native Packaging (`src/bin/vca_setup.rs`, `installer/`):** Zero-dependency Rust installer & uninstaller (`vca_setup.exe`) deploys `vca.exe`, `config/`, `extension/`, local Speech ONNX assets, Start Menu shortcuts, HKCU Add/Remove Programs, and Chrome Native Messaging host manifest while preserving `%APPDATA%\VCA\config.toml` across upgrades and never silently installing Chrome extensions or forcing LLM downloads.
 
+
+
+---
+
+## 12. Cycle 3 Extensions — Local OCR, Visual Targeting, Capability Planning & Contextual Memory
+
+### 12.1 Unified UIA + Local Windows OCR Perception (`src/perception/`, `src/automation/windows/{capture,ocr}.rs`)
+- **UIA-First Strategy (`fuse_uia_and_ocr`):** Active-window and element inspection always run Win32 COM STA UI Automation first. Local OCR runs on demand only when UIA yields insufficient readable text (`should_invoke_ocr`) or when native `ClickElement` cannot find an accessible control on a non-browser desktop window.
+- **Single-Window Capture & DComp Fallback (`capture.rs`):** Captures a single visible non-elevated window using `PrintWindow(PW_RENDERFULLCONTENT)` -> `BitBlt(GetWindowDC)`. When WinUI 3 / DirectComposition produces a uniform blank surface (`is_uniform_bgra`), `capture_window_frame` falls back to `GetDC(None)` cropped strictly to `win_rect` **only** when `GetForegroundWindow() == hwnd`. Dimensions are bounded to `3840 px` (`32 MiB` uncompressed BGRA max) and screenshots remain strictly in RAM.
+- **Isolated WinRT OCR Worker (`WindowsOcrWorker`):** Executes `Windows.Media.Ocr.OcrEngine` on a dedicated `RO_INIT_MULTITHREADED` background thread (`vca-ocr-mta`), mapping bounding boxes (`OcrLineResult`, `OcrWordSpan`) into screen coordinates, checking `TaskToken` cancellation before and during WinRT `IAsyncOperation` polling, and wrapping output under `UntrustedSource::OcrScreenText`.
+
+### 12.2 Visual OCR Click Targeting Pipeline (`try_visual_ocr_click_fallback`)
+```text
+ActionKind::ClickElement (NativeUia returned NotFound)
+  -> Verify non-elevated, non-minimized foreground desktop window (never web browsers)
+  -> Refuse if UIA focused control has is_password == true
+  -> Capture single window + live bounds (bounds_before, captured_at_epoch_ms)
+  -> Windows.Media.Ocr -> find_ocr_target_candidates (strips UI kind words: "Save button" -> "Save")
+     -> 0 hits: preserve original NotFound | >=2 hits: AmbiguousTarget -> WaitingForUser
+  -> Construct TargetDescriptor -> SafetyPolicy::evaluate_interaction (Blocked / Confirm / Allowed)
+  -> Stale check (age <= 3000 ms) + re-verify foreground HWND/PID & unchanged live window_bounds
+  -> SendInput left-click via virtual-desktop normalization (MOUSEEVENTF_VIRTUALDESK)
+  -> Post-action foreground / UI state verification
+```
+
+### 12.3 Capability-Driven Multi-Step Planning & Context Separation
+- **`ProposedActionKind` (34 Variants):** Adds `read_active_window`, `inspect_controls`, `read_selected_text`, `manage_window`, and `prepare_summary_in_app` to `ACTION_PROPOSAL_JSON_SCHEMA` (`additionalProperties: false`).
+- **Readiness & Grounding (`ensure_readiness_before_input_actions`, `PrepareSummaryInApp`):** Deduplicates redundant `OpenApplication` calls, inserts `WaitForWindow` + `FocusApplication` before interactive inputs/summaries across both deterministic and LLM plans, attaches sequential workflow step dependencies, and grounds summaries exclusively on sanitized `last_extracted_content` without fabrication.
+- **Structured Browser Extraction & Context Separation:** `Accessibility.getFullAXTree` extraction (`src/browser/discovery.rs`) preserves newline boundaries for `heading`/`code`/`pre`/`listitem`/`blockquote` blocks while stripping cookie/bearer/API-key patterns (`is_sensitive_browser_text`). `ExtractedContentSnapshot` stores passive `extracted_commands` for `"Find the installation instructions"` / `"Copy the commands"`. `"Clear context"` / `"Clear conversation"` (`TaskContext::clear_task_and_extracted_context`, `VcaSession::clear_task_context`) remain completely independent from local `UserPreferences` (`vca preferences status` / `vca preferences clear`).

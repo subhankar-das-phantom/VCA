@@ -1,5 +1,5 @@
 # VCA Project — Full Context Handoff (Complete Master History & Current State)
-*Updated: 2026-12-02T16:30:00+05:30 | Preserves the full Phases 0–5 foundation AND documents Phases 6, 6B, 7, 8, Desktop Polish, Parakeet TDT 0.6B v3 INT8, active-tab CDP auto-attach + same-chat ChatGPT/Gemini reuse + isolated Incognito/InPrivate execution, and installed live-verified release status.*
+*Updated: 2026-12-17 | Preserves Phases 0–8 foundation AND documents Autonomous Evolution Cycles 1–3 (Local `Windows.Media.Ocr`, Visual OCR Click Fallback, Live Ollama KV Warm-up, 34-Variant Capability Planner, Structured Browser Extraction, Context Clearing & `vca preferences`).*
 
 ---
 
@@ -311,14 +311,16 @@ zip = { version = "9", default-features = false, features = ["deflate"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.62.2", features = [
+    "Foundation", "Foundation_Collections", "Globalization",
+    "Graphics_Imaging", "Media_Ocr", "Security_Cryptography", "Storage_Streams",
     "Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi",
-    "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Com",
-    "Win32_System_Com_StructuredStorage", "Win32_System_Console",
+    "Win32_Security", "Win32_Storage_FileSystem", "Win32_Storage_Xps",
+    "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Console",
     "Win32_System_DataExchange", "Win32_System_JobObjects",
     "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Ole",
     "Win32_System_ProcessStatus", "Win32_System_Registry", "Win32_System_Threading",
-    "Win32_UI_Controls", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse",
-    "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging",
+    "Win32_System_WinRT", "Win32_UI_Controls", "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging",
 ] }
 uiautomation = "0.25.3"
 ```
@@ -329,14 +331,14 @@ uiautomation = "0.25.3"
 
 ### Execution Engine `ActionKind` Variants (`src/execution/action.rs`)
 - **Application & Window:** `OpenApplication`, `CloseApplication`, `FocusApplication`, `FocusControl`, `InspectControls`, `ManageWindow`, `ReadActiveWindow`, `ReadSelectedText`, `WaitForWindow`
-- **Clipboard / Files / Folders / Summaries:** `ReadClipboard`, `WriteClipboard`, `ReportContextSummary`, `VerifyFileSaved`, `OpenFolder`, `OpenFile`
+- **Clipboard / Files / Folders / Summaries:** `ReadClipboard`, `WriteClipboard`, `ReportContextSummary`, `PrepareSummaryInApp`, `VerifyFileSaved`, `OpenFolder`, `OpenFile`
 - **Browser / Web:** `SearchWeb`, `NavigateBrowser`, `BrowserNewTab`, `BrowserSwitchTab`, `BrowserCloseTab`, `BrowserNavigateBack`, `BrowserNavigateForward`, `BrowserReload`, `BrowserFocusElement`, `ReadPage`, `WaitForElement`
-- **Desktop / UI Interaction:** `ClickElement`, `ToggleControl`, `SelectOption`, `ExpandCollapseControl`, `TypeText`, `PressKey`, `Scroll`, `SubmitPrompt`
-- **Session & Dictation:** `EnterDictation`, `ExitDictation`, `CancelTask`
+- **Desktop / UI Interaction:** `ClickElement` (UIA + visual OCR fallback), `ToggleControl`, `SelectOption`, `ExpandCollapseControl`, `TypeText`, `PressKey`, `Scroll`, `SubmitPrompt`
+- **Session & Dictation:** `EnterDictation`, `ExitDictation`, `CancelTask` (plus `ParsedIntent::ClearContext { include_history }` session action)
 - **Guarded High-Risk / Blocked Primitives (never proposed by LLM):** `DeletePath`, `OverwriteFile`, `RunShellCommand`, `ModifySecuritySetting`, `ExternalPurchaseOrSend`
 
-### `ProposedActionKind` (29 Variants Available to Local Reasoning, `src/reasoning/action_proposal.rs`)
-`open_application`, `close_application`, `focus_application`, `focus_control`, `open_folder`, `type_text`, `search_web`, `navigate_browser`, `click_element`, `press_key`, `scroll`, `wait_for_window`, `wait_for_element`, `select_option` (alias `select_control`), `expand_collapse_control`, `toggle_control`, `browser_new_tab`, `browser_switch_tab`, `browser_close_tab`, `browser_navigate_back`, `browser_navigate_forward`, `browser_reload`, `browser_focus_element`, `read_page`, `submit_prompt`, `cancel_task`, `continue_workflow`, `enter_dictation`, `exit_dictation`.
+### `ProposedActionKind` (34 Variants Available to Local Reasoning, `src/reasoning/action_proposal.rs`)
+`open_application`, `close_application`, `focus_application`, `focus_control`, `open_folder`, `type_text`, `search_web`, `navigate_browser`, `click_element`, `press_key`, `scroll`, `wait_for_window`, `wait_for_element`, `select_option` (alias `select_control`), `expand_collapse_control`, `toggle_control`, `browser_new_tab`, `browser_switch_tab`, `browser_close_tab`, `browser_navigate_back`, `browser_navigate_forward`, `browser_reload`, `browser_focus_element`, `read_page`, `read_active_window`, `inspect_controls`, `read_selected_text`, `manage_window`, `prepare_summary_in_app`, `submit_prompt`, `cancel_task`, `continue_workflow`, `enter_dictation`, `exit_dictation`.
 
 ### Mandatory Execution Flow
 ```text
@@ -381,7 +383,7 @@ Key reasoning defaults & fields (`src/config/schema.rs`):
 ## 10. Key Reference & Documentation Links
 
 - [`README.md`](file:///d:/SIDE%20PROJECTS/VCA/README.md) — Overview & Quick Start
-- [`docs/ENGINEERING_JOURNAL.md`](file:///d:/SIDE%20PROJECTS/VCA/docs/ENGINEERING_JOURNAL.md) — Capability Matrix, Prioritized Backlog, and Autonomous Evolution Iterations 1–3 log
+- [`docs/ENGINEERING_JOURNAL.md`](file:///d:/SIDE%20PROJECTS/VCA/docs/ENGINEERING_JOURNAL.md) — Capability Matrix, Prioritized Backlog, and Autonomous Evolution Cycles 1–3 (`449` unit/integration tests + `6/6` live Windows checks + live OCR & Ollama benchmarks)
 - [`docs/ARCHITECTURE.md`](file:///d:/SIDE%20PROJECTS/VCA/docs/ARCHITECTURE.md) — Full 10-stage pipeline, UIA/CDP, Reasoning, Bridge & UI architecture
 - [`docs/PHASE_6B_VALIDATION.md`](file:///d:/SIDE%20PROJECTS/VCA/docs/PHASE_6B_VALIDATION.md) — Ollama lifecycle, 52-case comparison benchmark & audio probe results
 - [`docs/PHASE_7_UI.md`](file:///d:/SIDE%20PROJECTS/VCA/docs/PHASE_7_UI.md) — Fluent Dark Win32 UI, Tray, `VcaVoiceOverlayPill`, Model Inventory & 9-step shutdown

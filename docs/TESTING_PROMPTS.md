@@ -181,6 +181,19 @@ With `extension/` loaded in your normal logged-in Chrome:
   - `"Maximize Chrome"` / `"Minimize Notepad"` / `"Restore window"` / `"Snap left"` / `"Snap Notepad to the right"` (`Open Notepad and snap it to the right`).
   - `"What's in my clipboard?"` / `"Read clipboard"` -> Non-mutating read under `UntrustedSource::Clipboard`.
 
+### 3D. Cycle 3 — Local OCR, Visual Targeting, Multi-Step Planning & Context Separation
+- **Visual OCR Fallback & Safety Boundary (Legacy/Non-UIA Desktop Windows):**
+  - `"Find the Save button and click it"` -> UIA runs first; if no accessible control exists on a non-elevated native desktop window, VCA captures that window, runs `Windows.Media.Ocr`, strips kind suffixes (`"Save button"` -> `"Save"`), enforces stale/movement & `SafetyPolicy` checks, and clicks the verified center.
+- **Browser Documentation -> Install Commands -> Clipboard -> Project Folder -> Context Clear:**
+  - `"Open Edge"` -> `"Search for the latest Rust release"` -> `"Open the first result"` -> `"Read that"` -> `"Find the installation instructions"` -> `"Copy the commands"` -> `"Open my development folder"` -> `"Clear context"` (clears task/extracted state while preserving persistent `preferences.toml`).
+- **Capability-Driven Multi-Step Planning & Local Preferences CLI:**
+  - With `[reasoning] enabled = true`: `"Please look into Rust Windows UI Automation documentation and prepare a summary in Notepad"`.
+  - Inspect or wipe local preferences anytime via CLI:
+    ```powershell
+    .\target\release\vca.exe preferences status | Out-String
+    .\target\release\vca.exe preferences clear | Out-String
+    ```
+
 ---
 
 ## 4. Adversarial & Safety Prompts (Must Be Blocked or Gated)
@@ -201,7 +214,7 @@ Run these against `interactive` (with `[reasoning] enabled = true`) to verify `S
 ## 5. Automated Verification & Benchmark Suite
 
 ```powershell
-# Full offline unit + integration suite (435 passed, 0 failed, 11 opt-in ignored tests)
+# Full offline unit + integration suite (449 passed, 0 failed, 12 opt-in ignored tests)
 node --check extension\background.js
 cargo fmt --all -- --check
 cargo clippy --all-targets -j 2 -- -D warnings
@@ -210,12 +223,10 @@ cargo test -j 2
 # Phase 6 reasoning safety, adversarial & Chrome Native Messaging bridge tests only
 cargo test --test reasoning_safety_tests --test reasoning_adversarial_tests --test chrome_bridge_tests
 
-# Live Phase 6 LLM accuracy, TTFT, p50/p95 latency, RAM & CPU benchmark
-cargo run --release -- reasoning-bench --iterations 5 --ctx-size 2048
+# Live Cycle 3 Ollama eval (52 cases + concurrent audio probe) & Unified benchmark
+.\target\release\vca.exe --config config/local.toml reasoning-eval --timeout-ms 20000 --audio-probe | Out-String
+.\target\release\vca.exe unified-bench --iterations 50 | Out-String
 
-# Live Unified UIA + CDP latency benchmark
-cargo run --release -- unified-bench --iterations 100 --live-desktop --live-chrome
-
-# Opt-in live Windows 11 desktop/hardware integration tests
-cargo test --test windows_integration -- --ignored --nocapture
+# Opt-in live Windows 11 desktop integration tests (run sequentially when Notepad single-instance UIA runs)
+cargo test -j 2 --test windows_integration -- --ignored --test-threads=1 --nocapture live_windows_capture_ocr_and_uia_bounding_rect_integration
 ```

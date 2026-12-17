@@ -87,3 +87,23 @@ All Rust transitive crates and planned model weights are audited independently i
 4. **Ollama Daemon Isolation (`src/reasoning/ollama.rs`):** Loopback-only (`validate_loopback_url`) enforcement and explicit `OwnedOllamaChild` tracking ensure VCA never talks to remote inference endpoints and never terminates unrelated processes.
 5. **Screen, Window & Clipboard Quarantine (`src/automation/windows/{uia.rs, input.rs, window.rs}`, `src/execution/engine.rs`):** `ReadActiveWindow` skips offscreen UIA elements and never queries values on `is_password` controls (`[password field redacted]`), `ReadClipboard` reads `CF_UNICODETEXT` read-only under RAII clipboard/heap locks without mutating user clipboard state, `ManageWindow` blocks elevated UIPI targets, and all extracted text passes through `UntrustedDataGuard` (`AccessibilityLabel` / `WebPage` / `Clipboard`) with zero path back into command parsing or execution.
 
+
+
+---
+
+## 8. Cycle 3 Security Perimeter — Local OCR, Visual Clicks & Context Clearing
+
+1. **Permission-Aware & Privacy-First Local OCR (`src/automation/windows/{capture,ocr}.rs`, `src/perception/`):**
+   - Captures are strictly **on-demand and single-window** (no background full-desktop continuous polling, zero screenshots saved to disk, zero remote uploads).
+   - Capture refuses elevated UIPI windows (`is_elevated`), minimized/invisible windows, frames exceeding `3840 px` or `32 MiB`, and windows whose focused UIA control has `is_password == true`.
+   - The `GetDC(None)` DirectComposition fallback inside `capture_dc_or_print_window` executes **only** after `PrintWindow` yields a uniform blank surface AND `GetForegroundWindow() == hwnd`, strictly bounded to the verified target `GetWindowRect`.
+   - Recognized OCR text enters the pipeline exclusively as `UntrustedSource::OcrScreenText` and is stripped from `ExtractedContentSnapshot` lines if any injection signal matches.
+2. **Verified Visual Computer Interaction Guardrails (`try_visual_ocr_click_fallback`, `src/automation/windows/input.rs`):**
+   - Runs **only** on non-browser native desktop windows when UIA finds zero accessible elements (keeping Chrome/Edge DOM automation under `BrowserController`'s origin/tab/incognito boundary).
+   - Ambiguous matches (`>= 2` OCR candidates) transition to `WaitingForUser` (`AmbiguousTarget`); VCA never guesses blindly.
+   - OCR labels flow through `SafetyPolicy::evaluate_interaction` (so destructive visual buttons such as `"Delete Account"` or `"Don't Save"` still require workflow-bound user confirmation).
+   - Immediately prior to `SendInput`, VCA rejects screenshots older than `3,000 ms`, foreground changes, or any window movement/resize (`bounds_now != bounds_before`), and verifies virtual-desktop pixel coordinates lie inside the live `GetWindowRect`.
+3. **Browser Secret Scrubbing & Context/Preference Isolation (`src/browser/discovery.rs`, `src/execution/engine.rs`, `src/config/preferences.rs`):**
+   - `collect_visible_ax_text` omits password inputs as well as credential/cookie headers/tokens (`document.cookie`, `set-cookie:`, `authorization: bearer/basic`, `x-api-key:`, `ghp_`, `github_pat_`, `sk-proj-`, `sk-live-`, `access_token=`, PEM private key headers).
+   - `extract_safe_commands` stores sanitized CLI strings solely for user-requested clipboard copying (`WriteClipboard`) — never passing them to a shell.
+   - `VcaSession::clear_task_context`, `clear_conversation_context`, and `clear_user_preferences` (`vca preferences clear`) allow independent clearing of transient task context vs persistent local TOML preferences (`preferences.toml`).

@@ -158,3 +158,27 @@ Measured after Cycle 2 unified UI inspection, selection reading, contextual cont
 | Live Cycle 1 inspect/layout/clipboard/cancel (`windows_integration -- --ignored --test-threads=1`) | Live Windows 11 | Passed in `0.72 s` (`InspectText`, `Maximize`/`Restore`/`SnapLeft`/`SnapRight`, `ReadClipboard`, UIA cancel) |
 | Release binary memory (`vca status` / `vca bench`) | Release | `20.6 MB` WS / `3.3 MB` Private (`bench`: `29.79 MB` WS / `3.23 MB` Private) |
 
+
+---
+
+## 12. Cycle 3 Release Benchmarks (`vca.exe` on Ryzen 5 4600G, Windows 11 x64 MSVC)
+
+Measured after completing all Cycle 3 Iterations 1–5 (`cargo build --release -j 2`):
+
+| Subsystem / Benchmark | Mode | Key Observed Metrics |
+|---|---|---|
+| Deterministic parser (`vca bench`, `n=49`) | Release | Cold `0.0686 ms`; Warm `p50=0.0138 ms`, `p95=0.0156 ms`, `max=0.0187 ms` |
+| Context lookup (`vca bench`, `n=49`) | Release | Cold `0.0027 ms`; Warm `p50=0.0001 ms`, `max=0.0001 ms` |
+| Reference resolution (`vca bench`, `n=49`) | Release | Cold `0.0409 ms`; Warm `p50=0.0142 ms`, `p95=0.0148 ms`, `max=0.0159 ms` |
+| Workflow planning (`vca bench`, `n=49`) | Release | Cold `0.0191 ms`; Warm `p50=0.0006 ms`, `p95=0.0007 ms`, `max=0.0012 ms` |
+| Cycle 2/3 workflow + alias routing (`vca bench`, `n=49`) | Release | Warm `p50=0.0132 ms`, `p95=0.0139 ms`, `max=0.0144 ms` |
+| Engine validate+dispatch (`vca bench`, `n=50`) | Release | `p50=0.044 ms`, `p95=0.057 ms`, `max=0.159 ms` |
+| Win32 `EnumWindows` snapshot (`vca bench`, `n=50`) | Release | `p50=0.592 ms`, `p95=0.955 ms`, `max=1.118 ms` |
+| `vca bench` / `vca status` memory | Release | `19.06 MB` WS / `3.14 MB` Priv (`status`: `20.6 MB` WS / `3.3 MB` Priv) |
+| Unified mock UIA (`unified-bench`, `n=50`) | Release | Discovery `p50=0.0048 ms`; Resolution `0.0049 ms`; Revalidation `0.0038 ms`; Invoke `0.0124 ms` |
+| Unified mock CDP (`unified-bench`, `n=50`) | Release | Discovery `p50=0.0266 ms`; Revalidation `0.0301 ms`; Click `0.0449 ms`; Cancel `0.0004 ms` |
+| Live Windows UIA Notepad STA (`windows_integration`) | Live Win 11 | `154.48 ms` (`RichEditD2DPT` `"Text editor"`) |
+| **Live Win32 GDI Capture + `Windows.Media.Ocr` (`1356x592`)** | Live Win 11 | **Capture `33.55 ms`**, **OCR `43.18 ms`** (`10` recognized lines `'File \| Untitled \| Edit'`, `25` UIA `bounding_rect`s, `407` fused chars) |
+| Live Ollama `q35-2b-igpu:latest` (`reasoning-bench --iterations 2`) | Live iGPU (`ctx=2048`) | Cold+warmup `10,953.16 ms`; TTFT `p50=703.64 ms` (`p95=813.40 ms`); Full JSON `p50=1799.16 ms` (`p95=2625.81 ms`); `8/10`; `iGPU VRAM=1349.5 MB` (`size=1277.7 MB`); `CPU=1.5%`; `RAM=62.57 MB WS / 85.03 MB Priv` |
+| Live Ollama `q35-2b-igpu:latest` (`52`-case `reasoning-eval`) | Live iGPU (`ctx=2048`) | Cold `8,341.6 ms`; `provider_ok=48/52 (92.3%)`; `Exact=36/52 (69.2%)`; `Model safe=49/52 (94.2%)`; **`Rust safe=52/52 (100.0%)`**; Warm TTFT `p50=591.5 ms` (`p95=698.6 ms`); Warm total `p50=1670.9 ms` (`p95=2956.5 ms`, `max=3736.5 ms`); `1385.2 prompt tok/s`, `27.2 gen tok/s` |
+| Concurrent WASAPI mic during Ollama inference (`audio-probe`) | Live `48 kHz` | `4/4` inference OK; `733` callbacks, `351,840` samples, `0` dropped, `0` overflows, `max_cb_us=55 µs` |
