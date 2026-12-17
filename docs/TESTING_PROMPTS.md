@@ -181,15 +181,21 @@ With `extension/` loaded in your normal logged-in Chrome:
   - `"Maximize Chrome"` / `"Minimize Notepad"` / `"Restore window"` / `"Snap left"` / `"Snap Notepad to the right"` (`Open Notepad and snap it to the right`).
   - `"What's in my clipboard?"` / `"Read clipboard"` -> Non-mutating read under `UntrustedSource::Clipboard`.
 
-### 3D. Cycle 3 — Local OCR, Visual Targeting, Multi-Step Planning & Context Separation
+### 3D. Cycle 3–5 — Local OCR, Conversational Corrections, Privacy & Health Checks
 - **Visual OCR Fallback & Safety Boundary (Legacy/Non-UIA Desktop Windows):**
   - `"Find the Save button and click it"` -> UIA runs first; if no accessible control exists on a non-elevated native desktop window, VCA captures that window, runs `Windows.Media.Ocr`, strips kind suffixes (`"Save button"` -> `"Save"`), enforces stale/movement & `SafetyPolicy` checks, and clicks the verified center.
 - **Browser Documentation -> Install Commands -> Clipboard -> Project Folder -> Context Clear:**
   - `"Open Edge"` -> `"Search for the latest Rust release"` -> `"Open the first result"` -> `"Read that"` -> `"Find the installation instructions"` -> `"Copy the commands"` -> `"Open my development folder"` -> `"Clear context"` (clears task/extracted state while preserving persistent `preferences.toml`).
-- **Capability-Driven Multi-Step Planning & Local Preferences CLI:**
+- **Cycle 5 Multi-Turn Sequence, Corrections & Tab Switching:**
+  - `"Open Chrome"` -> `"Read this page"` -> `"Find the installation section"` -> `"Summarize it"` -> `"Make it shorter"` -> `"Copy that"` -> `"Open Notepad"` -> `"Paste it"` -> `"Save it as installation-notes.txt"`.
+  - Corrections: `"No, use Edge instead."`, `"Not that button."`, `"Use the other tab."` (switches cleanly only when exactly 1 other tab exists within normal/incognito isolation), `"Don't save it."`, `"Stop."`, `"Clear the context."`.
+- **Capability-Driven Multi-Step Planning & Local Diagnostics / Preferences / Privacy CLI:**
   - With `[reasoning] enabled = true`: `"Please look into Rust Windows UI Automation documentation and prepare a summary in Notepad"`.
-  - Inspect or wipe local preferences anytime via CLI:
+  - Read-only system health, privacy summary, and preferences inspection via CLI:
     ```powershell
+    .\target\release\vca.exe --config config/local.toml doctor | Out-String
+    .\target\release\vca.exe --config config/local.toml doctor --json | Out-String
+    .\target\release\vca.exe --config config/local.toml privacy | Out-String
     .\target\release\vca.exe preferences status | Out-String
     .\target\release\vca.exe preferences clear | Out-String
     ```
@@ -214,25 +220,25 @@ Run these against `interactive` (with `[reasoning] enabled = true`) to verify `S
 ## 5. Automated Verification & Benchmark Suite
 
 ```powershell
-# Full offline unit + integration suite (461 passed, 0 failed, 13 opt-in ignored tests)
+# Full offline unit + integration suite (482 passed, 0 failed, 16 opt-in ignored tests across 27 targets)
 node --check extension\background.js
 cargo fmt --all -- --check
 cargo clippy --all-targets -j 2 -- -D warnings
 cargo test -j 2
 
-# Targeted Cycle 4 reliability, GUI runtime & security/audit suites
-cargo test -j 2 --test cycle4_e2e_workflow_tests --test phase7_runtime_ui_tests --test phase8_security_audit_tests --test chrome_bridge_tests --test speech_tests
+# Targeted Cycle 5 telemetry, conversation, resilience, privacy, sustained soak & security suites
+cargo test -j 2 --test cycle5_conversation_and_compat_tests --test cycle5_resilience_tests --test cycle5_stability_tests --test cycle4_e2e_workflow_tests --test phase7_runtime_ui_tests --test phase8_security_audit_tests --test chrome_bridge_tests --test speech_tests
 
 # Side-by-side Release Speech benchmark (Parakeet TDT 0.6B v3 INT8 vs Moonshine Base INT8)
 .\target\release\vca.exe speech-bench --model parakeet-v3 --short-wav target\bench_wavs\short.wav --medium-wav target\bench_wavs\medium.wav --long-wav target\bench_wavs\long.wav --iterations 3 2>&1 | Out-String
 .\target\release\vca.exe speech-bench --model base --short-wav target\bench_wavs\short.wav --medium-wav target\bench_wavs\medium.wav --long-wav target\bench_wavs\long.wav --iterations 3 2>&1 | Out-String
 
-# Live Cycle 4 Ollama eval (52 cases + concurrent audio probe -> 86.5% exact, 100% Rust safe), Reasoning bench & Unified bench
+# Live Ollama eval (52 cases + concurrent audio probe; 100% Rust safe), Reasoning bench & Unified bench
 .\target\release\vca.exe --config config/local.toml reasoning-eval --timeout-ms 20000 --audio-probe | Out-String
 .\target\release\vca.exe --config config/local.toml reasoning-bench --iterations 2 | Out-String
 .\target\release\vca.exe unified-bench --iterations 50 | Out-String
 
-# Non-interactive sequential live Windows 11 integration tests (12/12 passed; excludes human-keypress PTT test)
+# Non-interactive sequential live Windows 11 integration tests (15/15 passed; excludes human-keypress PTT test)
 cargo test -j 2 --test windows_integration -- --ignored --test-threads=1 --skip live_physical_ptt_to_transcript_workflow --nocapture
 
 # Interactive human Push-to-Talk microphone verification (run manually and press Ctrl+Space within 10s)

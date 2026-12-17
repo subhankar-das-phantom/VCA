@@ -119,3 +119,12 @@ All Rust transitive crates and planned model weights are audited independently i
    - `find_ocr_target_candidates` refuses low-confidence (`< 0.35`), generic (`"the button"`, `"it"`), and short vague substring clicks before policy evaluation.
    - `VerifyFileSaved` checks non-empty metadata **and** readable file opening (`File::open`) rather than trusting keyboard save shortcuts alone.
    - `repair_unescaped_quotes_in_single_object` strictly repairs syntax-only single `{...}` payloads before re-running full `#[serde(deny_unknown_fields)]`, `ApplicationRegistry`/`validate_navigation_url`, and `UntrustedDataGuard` checks; remote `ollama_endpoint` URLs remain hard-blocked offline (`loopback` only).
+
+---
+
+## 10. Cycle 5 Security, Privacy Transparency & Diagnostic Hygiene (`tests/cycle5_resilience_tests.rs`, `src/main.rs`)
+
+1. **Read-Only Diagnostic Path Redaction (`vca doctor`, `vca doctor --json`, `vca privacy`):** `vca doctor` inspects OS/arch, config/preferences validity, UIPI elevation, audio/speech/Ollama/Chrome readiness without triggering downloads, and `redact_private_path_text` masks case-insensitive `%USERPROFILE%` prefixes to `<USERPROFILE>`. `vca privacy` reports local-only loopback inference, on-demand screen/clipboard capture, saved preferences path, and clear commands with zero secret exposure.
+2. **Real-Time Incognito & Extracted Content Visibility (`PrivacyStatusSummary`):** `BrowserController::{switch_tab, attach_verified_target, read_page}` maintain `active_tab_incognito` accurately across tab transitions; `RuntimeSnapshot::privacy` and the Win32 GUI show `browser_incognito`, active app/browser, and `extracted_chars` (`0` and `has_extracted_content=false` while incognito is active or after `ClearTaskContext`).
+3. **Standalone Save-As Path Safety & Fault-Tolerant Config Recovery (`src/intent/parser.rs`, `src/execution/engine.rs`, `src/config/preferences.rs`):** Standalone `"Save it as <file>"` is accepted only when Notepad is the active application and explicitly blocks directory traversal (`..`) and executable/script extensions (`.ps1`, `.bat`, `.cmd`, `.exe`, etc.) prior to dispatch; corrupt `preferences.toml` backs up cleanly while malformed `config.toml` fails closed without guessing defaults.
+4. **Scoped Non-Managed Cross-Browser Isolation:** `should_use_cdp_for_browser_step` restricts non-managed cross-browser native fallback strictly to live `NativeMessagingExtension` sessions while preserving hard refusal when a Chrome-pinned `ExternalLoopbackCdp` controller receives Edge commands.

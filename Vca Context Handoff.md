@@ -1,5 +1,5 @@
 # VCA Project — Full Context Handoff (Complete Master History & Current State)
-*Updated: 2026-12-17 | Preserves Phases 0–8 foundation AND documents Autonomous Evolution Cycles 1–4 (Step Outcome & Idempotency Reliability, `86.5%` Live Ollama Eval, Hardened UIA/OCR Interaction, Live Chrome Link-Nav/Compositor Fix, Multi-Model Speech Bench, Native GUI Clear Task/Chat + Blocked State, and Cross-Turn Incognito Context Isolation).*
+*Updated: 2026-12-17 | Preserves Phases 0–8 foundation AND documents Autonomous Evolution Cycles 1–5 (`e110d1c`: Voice/Cancel Telemetry, Conversational Repairs, Win32 Service Chips + Clarification State, `vca doctor`/`privacy`, Parakeet Installer Fix, Sustained 60-Turn/20-OCR Soaks, `482` Automated Tests + `15/15` Non-Interactive Live Win11 Checks).*
 
 ---
 
@@ -25,6 +25,13 @@
 ```text
 Branch: main
 Recent timeline (newest -> baseline):
+  e110d1c  Cycle 5 Iteration F: add sustained soak tests, fix Parakeet setup dir & harden incognito/CDP guards
+  3ba84cd  Cycle 5 Iteration E: add runtime privacy visibility and preserve 86.5% local reasoning safety
+  b18765b  Cycle 5 Iteration D: implement read-only vca doctor and harden setup Parakeet/upgrade recovery
+  eb7c45a  Cycle 5 Iteration C: distinguish clarification state in Win32 GUI and verify fault resilience
+  c855632  Cycle 5 Iteration B: improve conversational follow-ups, other-tab handling, and desktop compatibility coverage
+  0895cf5  Cycle 5 Iteration A: add end-to-end voice turn and cancellation telemetry
+  1a83411  docs: record Cycle 4 hardening, 86.5% Ollama eval, live Chrome/speech bench & 461 passing tests
   2c33542  Cycle 4 Iteration E: Wake occluded Chrome CDP tabs via Page.bringToFront before interaction
   1793078  Cycle 4 Iteration D: Speech bench multi-model fix, GUI task/chat controls & Blocked state, incognito leak audit
   7582d51  Cycle 4 Iteration C: Harden UIA/OCR interaction, browser link-nav recovery & live Chrome suite
@@ -133,7 +140,11 @@ Recent timeline (newest -> baseline):
 
 ---
 
-## 4. Verified Test Suite (Latest Verified Run)
+## 4. Verified Test Suite (Historical Phase 8 Baseline vs Cycle 5 Current State)
+
+> **Cycle 5 Verified Totals (`e110d1c`, `cargo test -j 2`):** **`482 passed, 0 failed, 16 ignored`** across `27` targets (`303` `src/lib.rs`, `1` `src/main.rs` `doctor_tests`, `3` `src/bin/vca_setup.rs`, `175` across `24` integration suites — including Cycle 4 E2E `4/4`, Cycle 5 conversation/compat `3/3`, Cycle 5 resilience/privacy `4/4`, Cycle 5 sustained soak `2/2`, Phase 7 `11/11`, Speech `11/11`, Chrome Bridge `10/10`, Reasoning safety/adversarial `17/17`, Phase 8 `4/4`, `windows_integration` default `1/1`). Sequential live Windows 11 tests (`windows_integration -- --ignored --test-threads=1 --skip live_physical_ptt_to_transcript_workflow`): **`15 passed, 0 failed`** (`live_physical_ptt_to_transcript_workflow` remains pending interactive `Ctrl+Space` keypress). Release `vca.exe` & `vca_setup.exe` verified cleanly (`doctor`, `privacy`, `chrome-bridge-test --live`, `bench`, `unified-bench`, `speech-bench`, `reasoning-bench` `9/10`, `reasoning-eval` `100.0%` Rust pipeline safety). See [`docs/ENGINEERING_JOURNAL.md`](file:///d:/SIDE%20PROJECTS/VCA/docs/ENGINEERING_JOURNAL.md) for full Cycle 1–5 metrics.
+
+Historical Phase 8 per-target breakdown preserved below:
 
 | Check / Test Target | Result | Notes |
 |---|---|---|
@@ -281,9 +292,9 @@ src/
     └── win32_gui.rs                 Fluent Dark Win32 GUI, BitBlt, tray, overlay pill, model cards, dialogs
 ```
 
-### Tests (`21` files), Extension, & Installer
+### Tests (`24` files), Extension, & Installer
 
-- `tests/`: `browser_adversarial_tests.rs`, `cancellation_tests.rs`, `chrome_bridge_tests.rs`, `context_tests.rs`, `cycle4_e2e_workflow_tests.rs`, `intent_tests.rs`, `latency_tests.rs`, `phase3_integration_tests.rs`, `phase4_integration_tests.rs`, `phase5_integration_tests.rs`, `phase7_runtime_ui_tests.rs`, `phase8_security_audit_tests.rs`, `reasoning_adversarial_tests.rs`, `reasoning_safety_tests.rs`, `safety_adversarial_tests.rs`, `safety_tests.rs`, `speech_tests.rs`, `stage6b8_e2e_workflow_tests.rs`, `unified_integration_tests.rs`, `unified_safety_tests.rs`, `windows_integration.rs` (plus `tests/common/mod.rs`).
+- `tests/`: `browser_adversarial_tests.rs`, `cancellation_tests.rs`, `chrome_bridge_tests.rs`, `context_tests.rs`, `cycle4_e2e_workflow_tests.rs`, `cycle5_conversation_and_compat_tests.rs`, `cycle5_resilience_tests.rs`, `cycle5_stability_tests.rs`, `intent_tests.rs`, `latency_tests.rs`, `phase3_integration_tests.rs`, `phase4_integration_tests.rs`, `phase5_integration_tests.rs`, `phase7_runtime_ui_tests.rs`, `phase8_security_audit_tests.rs`, `reasoning_adversarial_tests.rs`, `reasoning_safety_tests.rs`, `safety_adversarial_tests.rs`, `safety_tests.rs`, `speech_tests.rs`, `stage6b8_e2e_workflow_tests.rs`, `unified_integration_tests.rs`, `unified_safety_tests.rs`, `windows_integration.rs` (plus `tests/common/mod.rs`).
 - `extension/`: `manifest.json`, `background.js`, `popup.html`, `popup.js`, `README.md`.
 - `installer/`: `build_installer_bundle.ps1`, `vca.iss`.
 
@@ -390,7 +401,7 @@ Key reasoning defaults & fields (`src/config/schema.rs`):
 ## 10. Key Reference & Documentation Links
 
 - [`README.md`](file:///d:/SIDE%20PROJECTS/VCA/README.md) — Overview & Quick Start
-- [`docs/ENGINEERING_JOURNAL.md`](file:///d:/SIDE%20PROJECTS/VCA/docs/ENGINEERING_JOURNAL.md) — Capability Matrix, Prioritized Backlog, and Autonomous Evolution Cycles 1–4 (`461` unit/integration tests + `12/12` non-interactive live Windows checks + live Chrome bridge, OCR, speech parity & `86.5%` Ollama eval)
+- [`docs/ENGINEERING_JOURNAL.md`](file:///d:/SIDE%20PROJECTS/VCA/docs/ENGINEERING_JOURNAL.md) — Capability Matrix, Prioritized Backlog, and Autonomous Evolution Cycles 1–5 (`482` unit/integration tests + `15/15` non-interactive live Windows 11 checks + WAV Parakeet E2E, `vca doctor`/`privacy`, installer sandbox, 60-turn/20-OCR soak & `100%` Rust pipeline safety)
 - [`docs/ARCHITECTURE.md`](file:///d:/SIDE%20PROJECTS/VCA/docs/ARCHITECTURE.md) — Full 10-stage pipeline, UIA/CDP, Reasoning, Bridge & UI architecture
 - [`docs/PHASE_6B_VALIDATION.md`](file:///d:/SIDE%20PROJECTS/VCA/docs/PHASE_6B_VALIDATION.md) — Ollama lifecycle, 52-case comparison benchmark & audio probe results
 - [`docs/PHASE_7_UI.md`](file:///d:/SIDE%20PROJECTS/VCA/docs/PHASE_7_UI.md) — Fluent Dark Win32 UI, Tray, `VcaVoiceOverlayPill`, Model Inventory & 9-step shutdown
