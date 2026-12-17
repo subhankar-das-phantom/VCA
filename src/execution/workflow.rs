@@ -637,6 +637,7 @@ impl WorkflowCoordinator {
         let mut confirmation_prompt = None;
         let mut timed_out = false;
         let mut pinned_target = initial_pinned;
+        let mut active_incognito: Option<(String, String)> = None;
 
         if !cancelled {
             let allow_external_cdp_attach =
@@ -650,10 +651,16 @@ impl WorkflowCoordinator {
                 if matches!(plan.steps[step_idx].state, WorkflowStepState::Completed)
                     || plan.steps[step_idx].side_effect_committed
                 {
-                    if matches!(plan.steps[step_idx].state, WorkflowStepState::Completed)
-                        && plan.steps[step_idx].outcome_class.is_none()
-                    {
-                        plan.steps[step_idx].outcome_class = Some(ActionOutcomeClass::Completed);
+                    if matches!(plan.steps[step_idx].state, WorkflowStepState::Completed) {
+                        if plan.steps[step_idx].outcome_class.is_none() {
+                            plan.steps[step_idx].outcome_class =
+                                Some(ActionOutcomeClass::Completed);
+                        }
+                        if let Some(pair) = ExecutionEngine::<P>::incognito_flag_for_open(
+                            &plan.steps[step_idx].action,
+                        ) {
+                            active_incognito = Some(pair);
+                        }
                     }
                     continue;
                 }
@@ -752,6 +759,9 @@ impl WorkflowCoordinator {
                 };
 
                 let action = plan.steps[step_idx].action.clone();
+                let step_incognito =
+                    ExecutionEngine::<P>::step_incognito_flag(&action, active_incognito.as_ref());
+                let launched_incognito = ExecutionEngine::<P>::incognito_flag_for_open(&action);
                 let eff_wf_id = env.workflow_id.unwrap_or(plan.id);
                 let wf_auth = env.authorization.as_ref();
                 let configured_retries =
@@ -772,7 +782,7 @@ impl WorkflowCoordinator {
                         Some(limit) => {
                             match tokio::time::timeout(
                                 limit,
-                                engine.execute_single_with_cdp_policy(
+                                engine.execute_single_with_cdp_policy_and_incognito(
                                     task_id,
                                     action.clone(),
                                     registry,
@@ -782,6 +792,7 @@ impl WorkflowCoordinator {
                                     Some(eff_wf_id),
                                     wf_auth,
                                     allow_external_cdp_attach,
+                                    step_incognito.as_deref(),
                                 ),
                             )
                             .await
@@ -818,7 +829,7 @@ impl WorkflowCoordinator {
                         }
                         None => {
                             engine
-                                .execute_single_with_cdp_policy(
+                                .execute_single_with_cdp_policy_and_incognito(
                                     task_id,
                                     action.clone(),
                                     registry,
@@ -828,6 +839,7 @@ impl WorkflowCoordinator {
                                     Some(eff_wf_id),
                                     wf_auth,
                                     allow_external_cdp_attach,
+                                    step_incognito.as_deref(),
                                 )
                                 .await
                         }
@@ -858,6 +870,9 @@ impl WorkflowCoordinator {
                 step.outcome_class = Some(outcome_class);
                 match &outcome.record.lifecycle {
                     ExecutionLifecycle::Completed => {
+                        if let Some(pair) = launched_incognito {
+                            active_incognito = Some(pair);
+                        }
                         step.state = WorkflowStepState::Completed;
                         if step.action.may_duplicate_side_effect_on_retry() {
                             step.side_effect_committed = true;

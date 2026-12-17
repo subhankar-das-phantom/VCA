@@ -82,6 +82,8 @@ const ID_BTN_CONFIRM_BANNER_APPROVE: isize = 115;
 const ID_BTN_CONFIRM_BANNER_CANCEL: isize = 116;
 const ID_EDIT_ACTIVITY: isize = 117;
 const ID_BTN_REFRESH_MODELS: isize = 118;
+const ID_BTN_CLEAR_TASK: isize = 119;
+const ID_BTN_CLEAR_CHAT: isize = 120;
 const ID_MODEL_USE_BASE: isize = 600;
 const ID_MODEL_OFFLOAD_BASE: isize = 620;
 
@@ -195,6 +197,7 @@ fn phase_colors(phase: RuntimePhase) -> (COLORREF, COLORREF, COLORREF) {
         | RuntimePhase::WaitingForApplication
         | RuntimePhase::Executing => (rgb(56, 189, 248), rgb(12, 45, 72), rgb(14, 165, 233)),
         RuntimePhase::ConfirmationRequired => (rgb(251, 191, 36), rgb(69, 26, 3), rgb(217, 119, 6)),
+        RuntimePhase::Blocked => (rgb(251, 146, 60), rgb(67, 20, 7), rgb(249, 115, 22)),
         RuntimePhase::Completed => (rgb(52, 211, 153), rgb(6, 78, 59), rgb(16, 185, 129)),
         RuntimePhase::Cancelled => (rgb(252, 211, 77), rgb(59, 47, 11), rgb(202, 138, 4)),
         RuntimePhase::Failed => (rgb(248, 113, 113), rgb(69, 10, 10), rgb(239, 68, 68)),
@@ -592,6 +595,8 @@ struct MainControls {
     model_rows: [ModelRowControls; MAX_VISIBLE_MODEL_ROWS],
     btn_confirm_approve: HWND,
     btn_confirm_cancel: HWND,
+    btn_clear_task: HWND,
+    btn_clear_chat: HWND,
     edit_activity: HWND,
 }
 
@@ -880,6 +885,26 @@ impl MainAppState {
                 ID_BTN_CONFIRM_BANNER_CANCEL,
                 f_sec,
             ),
+            btn_clear_task: create_child(
+                self.hinstance,
+                hwnd,
+                w!("BUTTON"),
+                "Clear Task",
+                owner_btn,
+                0,
+                ID_BTN_CLEAR_TASK,
+                f_micro,
+            ),
+            btn_clear_chat: create_child(
+                self.hinstance,
+                hwnd,
+                w!("BUTTON"),
+                "Clear Chat",
+                owner_btn,
+                0,
+                ID_BTN_CLEAR_CHAT,
+                f_micro,
+            ),
             edit_activity: create_child(
                 self.hinstance,
                 hwnd,
@@ -1036,6 +1061,20 @@ impl MainAppState {
 
         // Recent Activity card fills bottom space cleanly
         let act_h = (height - activity_card_top - pad).max(96);
+        mv(
+            self.controls.btn_clear_task,
+            width - pad - 14 - 78 - 6 - 78,
+            activity_card_top + 6,
+            78,
+            22,
+        );
+        mv(
+            self.controls.btn_clear_chat,
+            width - pad - 14 - 78,
+            activity_card_top + 6,
+            78,
+            22,
+        );
         mv(
             self.controls.edit_activity,
             pad + 16,
@@ -1699,6 +1738,8 @@ unsafe extern "system" fn main_wnd_proc(
                 || id == ID_BTN_HIDE
                 || id == ID_BTN_RUN_CMD
                 || id == ID_BTN_REFRESH_MODELS
+                || id == ID_BTN_CLEAR_TASK
+                || id == ID_BTN_CLEAR_CHAT
             {
                 CLR_SURFACE
             } else if id == ID_BTN_CONFIRM_BANNER_APPROVE || id == ID_BTN_CONFIRM_BANNER_CANCEL {
@@ -1828,6 +1869,12 @@ unsafe extern "system" fn main_wnd_proc(
                 }
                 ID_BTN_REFRESH_MODELS => {
                     let _ = st.runtime.try_send(RuntimeCommand::RefreshDiagnostics);
+                }
+                ID_BTN_CLEAR_TASK => {
+                    let _ = st.runtime.try_send(RuntimeCommand::ClearTaskContext);
+                }
+                ID_BTN_CLEAR_CHAT => {
+                    let _ = st.runtime.try_send(RuntimeCommand::ClearConversation);
                 }
                 ID_BTN_CONFIRM_BANNER_APPROVE => {
                     if let Some(conf) = &st.last_snapshot.pending_confirmation {
@@ -2221,24 +2268,65 @@ fn paint_main_window(hwnd: HWND, st: &MainAppState) {
             DT_CENTER | DT_VCENTER | DT_SINGLELINE,
         );
 
-        // Compact single-line execution/error readout beneath input well
+        // Compact single-line workflow/execution/error readout beneath input well
         SelectObject(hdc, HGDIOBJ(st.gdi.font_micro.0));
-        let (summary_clr, summary_line) = if let Some(err) = &st.last_snapshot.last_error {
+        let wf_hint = (!st.last_snapshot.current_workflow.is_empty()
+            && st.last_snapshot.current_workflow != "None")
+            .then_some(st.last_snapshot.current_workflow.as_str());
+        let (summary_clr, summary_line) = if st.last_snapshot.phase
+            == RuntimePhase::ConfirmationRequired
+            && let Some(conf) = &st.last_snapshot.pending_confirmation
+        {
+            (
+                CLR_WARN_TEXT,
+                format!(
+                    "Awaiting approval: {} — {}",
+                    conf.proposed_action, conf.reason
+                ),
+            )
+        } else if st.last_snapshot.phase == RuntimePhase::Blocked {
+            (
+                rgb(251, 146, 60),
+                format!(
+                    "Blocked: {}",
+                    st.last_snapshot
+                        .last_error
+                        .as_deref()
+                        .unwrap_or(&st.last_snapshot.current_step)
+                ),
+            )
+        } else if let Some(err) = &st.last_snapshot.last_error {
             (CLR_ERR_TEXT, format!("Error: {err}"))
         } else if let Some(loading_lbl) = &st.last_snapshot.loading_model_label
             && st.last_snapshot.live_transcript.is_empty()
         {
             (CLR_DOT_WARN, loading_lbl.clone())
+        } else if hero_active {
+            let wf_txt = wf_hint.unwrap_or(st.last_snapshot.interpreted_command.as_str());
+            (
+                CLR_CYAN,
+                format!(
+                    "Active [{}]: {}   |   {}",
+                    st.last_snapshot.phase.label(),
+                    st.last_snapshot.current_step,
+                    wf_txt
+                ),
+            )
         } else if !st.last_snapshot.live_transcript.is_empty()
             || !st.last_snapshot.interpreted_command.is_empty()
+            || wf_hint.is_some()
         {
+            let body_clr = match st.last_snapshot.phase {
+                RuntimePhase::Cancelled => CLR_WARN_TEXT,
+                RuntimePhase::Completed => rgb(52, 211, 153),
+                _ => CLR_TEXT_BODY,
+            };
+            let right_part = wf_hint.unwrap_or(st.last_snapshot.interpreted_command.as_str());
             (
-                CLR_TEXT_BODY,
+                body_clr,
                 format!(
                     "Heard: \"{}\"   ->   {}   [{}]",
-                    st.last_snapshot.live_transcript,
-                    st.last_snapshot.interpreted_command,
-                    st.last_snapshot.current_step
+                    st.last_snapshot.live_transcript, right_part, st.last_snapshot.current_step
                 ),
             )
         } else {
@@ -2423,17 +2511,20 @@ fn paint_main_window(hwnd: HWND, st: &MainAppState) {
         draw_dot(hdc, act_rc.left + 18, act_rc.top + 18, 4, CLR_ACCENT_BORDER);
         SelectObject(hdc, HGDIOBJ(st.gdi.font_micro.0));
         SetTextColor(hdc, CLR_MUTED);
-        let mut albl_w = wide("RECENT ACTIVITY");
+        let mut albl_w = wide(&format!(
+            "RECENT ACTIVITY   •   Workflow: {}",
+            st.last_snapshot.current_workflow
+        ));
         DrawTextW(
             hdc,
             &mut albl_w,
             &mut RECT {
                 left: act_rc.left + 28,
                 top: act_rc.top + 9,
-                right: act_rc.right - 16,
+                right: act_rc.right - 182,
                 bottom: act_rc.top + 27,
             },
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
         );
 
         SelectObject(hdc, old_font);

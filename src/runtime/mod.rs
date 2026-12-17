@@ -42,6 +42,7 @@ pub enum RuntimePhase {
     WaitingForApplication,
     Executing,
     ConfirmationRequired,
+    Blocked,
     Completed,
     Cancelled,
     Failed,
@@ -57,6 +58,7 @@ impl RuntimePhase {
             Self::WaitingForApplication => "Waiting for Application",
             Self::Executing => "Executing",
             Self::ConfirmationRequired => "Confirmation Required",
+            Self::Blocked => "Blocked",
             Self::Completed => "Completed",
             Self::Cancelled => "Cancelled",
             Self::Failed => "Failed",
@@ -262,6 +264,8 @@ pub enum RuntimeCommand {
         approved: bool,
     },
     CancelActive(String),
+    ClearTaskContext,
+    ClearConversation,
     FinishDictation,
     RefreshDiagnostics,
     ActivateModel {
@@ -1041,6 +1045,98 @@ where
                     );
                 }
 
+                RuntimeCommand::ClearTaskContext => {
+                    let _ = cancellation.cancel_active("user cleared task context");
+                    if pending_exec.is_some() && coord.is_none() {
+                        cancelled_until_epoch = exec_epoch;
+                        superseded_mode = Some(SupersededExecMode::Cancel(
+                            "user cleared task context".into(),
+                        ));
+                        deferred_cmds.retain(|c| {
+                            !is_deferred_voice_or_exec_cmd(c)
+                                && !matches!(c, RuntimeCommand::ClearTaskContext)
+                        });
+                        deferred_cmds.push_back(RuntimeCommand::ClearTaskContext);
+                    } else if let Some(ref mut c) = coord {
+                        if let Some((_, handle)) = pending_stt.take() {
+                            handle.abort();
+                        }
+                        deferred_cmds.retain(|c| !is_deferred_voice_or_exec_cmd(c));
+                        c.session.clear_task_context();
+                        if let Some(cb) = &dictation_hook {
+                            cb(false);
+                        }
+                        let mut s = snap_ref.lock().unwrap_or_else(|p| p.into_inner());
+                        s.listening = false;
+                        s.dictating = false;
+                        s.live_transcript.clear();
+                        s.interpreted_command.clear();
+                        s.pending_confirmation = None;
+                        s.last_error = None;
+                        s.current_workflow = "None".to_string();
+                        s.current_step =
+                            "Task context cleared (saved preferences intact)".to_string();
+                        s.push_activity(
+                            RuntimePhase::Idle,
+                            "Cleared task & extracted context (saved preferences preserved)",
+                        );
+                        emit_event(
+                            &events_tx,
+                            &wake_ref,
+                            RuntimeEvent::StateUpdated(RuntimePhase::Idle),
+                        );
+                    }
+                }
+
+                RuntimeCommand::ClearConversation => {
+                    let _ = cancellation.cancel_active("user cleared conversation");
+                    if pending_exec.is_some() && coord.is_none() {
+                        cancelled_until_epoch = exec_epoch;
+                        superseded_mode = Some(SupersededExecMode::Cancel(
+                            "user cleared conversation".into(),
+                        ));
+                        deferred_cmds.retain(|c| {
+                            !is_deferred_voice_or_exec_cmd(c)
+                                && !matches!(
+                                    c,
+                                    RuntimeCommand::ClearTaskContext
+                                        | RuntimeCommand::ClearConversation
+                                )
+                        });
+                        deferred_cmds.push_back(RuntimeCommand::ClearConversation);
+                    } else if let Some(ref mut c) = coord {
+                        if let Some((_, handle)) = pending_stt.take() {
+                            handle.abort();
+                        }
+                        deferred_cmds.retain(|c| !is_deferred_voice_or_exec_cmd(c));
+                        c.session.clear_conversation_context();
+                        if let Some(cb) = &dictation_hook {
+                            cb(false);
+                        }
+                        let mut s = snap_ref.lock().unwrap_or_else(|p| p.into_inner());
+                        s.listening = false;
+                        s.dictating = false;
+                        s.live_transcript.clear();
+                        s.interpreted_command.clear();
+                        s.pending_confirmation = None;
+                        s.last_error = None;
+                        s.recent_activity.clear();
+                        s.recent_errors.clear();
+                        s.current_workflow = "None".to_string();
+                        s.current_step =
+                            "Conversation cleared (saved preferences intact)".to_string();
+                        s.push_activity(
+                            RuntimePhase::Idle,
+                            "Cleared conversation & task history (saved preferences preserved)",
+                        );
+                        emit_event(
+                            &events_tx,
+                            &wake_ref,
+                            RuntimeEvent::StateUpdated(RuntimePhase::Idle),
+                        );
+                    }
+                }
+
                 RuntimeCommand::RefreshDiagnostics => {
                     let (cfg_snapshot, prov_snapshot, worker_loaded) = {
                         let cfg = latest_config
@@ -1686,6 +1782,8 @@ fn sync_session_metadata<P: PlatformAutomation>(s: &mut RuntimeSnapshot, session
             "{} [{:?} {}/{}]",
             last.utterance, last.state, last.completed_steps, last.total_steps
         );
+    } else {
+        s.current_workflow = "None".to_string();
     }
 }
 
@@ -1805,7 +1903,7 @@ fn apply_utterance_result<P: PlatformAutomation>(
     }
 
     match result {
-        Ok(report) if report.cancelled => {
+        Ok(report) if report.cancelled || report.outcomes.iter().any(|o| o.is_cancelled()) => {
             s.current_step = "Cancelled".to_string();
             s.push_activity(
                 RuntimePhase::Cancelled,
@@ -1818,12 +1916,27 @@ fn apply_utterance_result<P: PlatformAutomation>(
                 RuntimeEvent::StateUpdated(RuntimePhase::Cancelled),
             );
         }
-        Ok(report) if report.blocked_reason.is_some() => {
-            let reason = report.blocked_reason.unwrap_or_default();
-            s.current_step = "Blocked by SafetyPolicy".to_string();
+        Ok(report) if report.blocked_reason.is_some() || report.is_blocked() => {
+            let reason = report
+                .blocked_reason
+                .clone()
+                .or_else(|| {
+                    report
+                        .outcomes
+                        .iter()
+                        .find(|o| o.is_blocked())
+                        .map(|o| o.message.clone())
+                })
+                .unwrap_or_else(|| "Action blocked by safety policy".to_string());
+            s.current_step = format!("Blocked: {reason}");
             s.push_error("safety", &reason);
-            s.push_activity(RuntimePhase::Failed, format!("Blocked: {reason}"));
+            s.push_activity(RuntimePhase::Blocked, format!("Blocked: {reason}"));
             drop(s);
+            emit_event(
+                events_tx,
+                wake_ref,
+                RuntimeEvent::StateUpdated(RuntimePhase::Blocked),
+            );
             emit_event(
                 events_tx,
                 wake_ref,
@@ -1833,14 +1946,41 @@ fn apply_utterance_result<P: PlatformAutomation>(
                 },
             );
         }
-        Ok(report) => {
-            let failed_msg = report
+        Ok(report) if report.is_timed_out() => {
+            let err = report
                 .outcomes
                 .iter()
-                .find_map(|o| match &o.record.lifecycle {
-                    ExecutionLifecycle::Failed { error } => Some(error.clone()),
-                    _ => None,
-                });
+                .find(|o| o.is_timed_out())
+                .map(|o| o.message.clone())
+                .unwrap_or_else(|| "Execution timed out".to_string());
+            s.current_step = format!("Timed out: {err}");
+            s.push_error("execution", &err);
+            let heard = s.live_transcript.clone();
+            s.push_activity(
+                RuntimePhase::Failed,
+                format!("Heard \"{heard}\" -> Timed out: {err}"),
+            );
+            drop(s);
+            emit_event(
+                events_tx,
+                wake_ref,
+                RuntimeEvent::ErrorReported {
+                    source: "execution".into(),
+                    message: err,
+                },
+            );
+        }
+        Ok(report) => {
+            let failed_msg = report.outcomes.iter().find_map(|o| {
+                if o.is_completed() || o.is_skipped() {
+                    None
+                } else {
+                    match &o.record.lifecycle {
+                        ExecutionLifecycle::Failed { error } => Some(error.clone()),
+                        _ => Some(o.message.clone()),
+                    }
+                }
+            });
             if let Some(err) = failed_msg {
                 s.current_step = "Execution failed".to_string();
                 s.push_error("execution", &err);

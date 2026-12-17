@@ -3,7 +3,9 @@ pub mod model_manager;
 pub mod vad;
 pub mod worker;
 
-pub use engine::{MoonshineOnnxEngine, TranscriptionEngine, TranscriptionOutcome};
+pub use engine::{
+    MoonshineOnnxEngine, ParakeetOnnxEngine, TranscriptionEngine, TranscriptionOutcome,
+};
 pub use model_manager::{
     ModelPaths, ModelStatus, download_default_models, inspect_models, resolve_ort_dll_path,
 };

@@ -91,7 +91,7 @@ enum Commands {
         #[arg(long)]
         execute: bool,
     },
-    /// Benchmark resampling, ring buffer, Silero VAD v4, and Moonshine Tiny INT8 latency/memory.
+    /// Benchmark resampling, ring buffer, Silero VAD v4, and configured local ONNX STT (Parakeet / Moonshine) latency/memory.
     SpeechBench {
         #[arg(long)]
         short_wav: Option<PathBuf>,
@@ -101,6 +101,8 @@ enum Commands {
         long_wav: Option<PathBuf>,
         #[arg(long, default_value_t = 5)]
         iterations: usize,
+        #[arg(long)]
+        model: Option<String>,
     },
     /// Benchmark Phase 5 CDP connection, navigation, AX/DOM element discovery, typing, clicking & memory.
     CdpBench {
@@ -654,6 +656,7 @@ async fn main() -> Result<()> {
             medium_wav,
             long_wav,
             iterations,
+            model,
         } => {
             run_speech_benchmark(
                 &config,
@@ -661,6 +664,7 @@ async fn main() -> Result<()> {
                 medium_wav.as_deref(),
                 long_wav.as_deref(),
                 iterations,
+                model.as_deref(),
             )
             .await?;
         }
@@ -1268,6 +1272,7 @@ async fn run_speech_benchmark(
     medium_wav: Option<&std::path::Path>,
     long_wav: Option<&std::path::Path>,
     iterations: usize,
+    model_override: Option<&str>,
 ) -> Result<()> {
     use vca::audio::resampler::{AudioFormatSpec, MonoResampler};
     use vca::audio::ring_buffer::BoundedAudioRing;
@@ -1315,9 +1320,19 @@ async fn run_speech_benchmark(
         );
     }
 
-    let status = inspect_models(&config.speech);
+    let mut speech_cfg = config.speech.clone();
+    if let Some(m) = model_override {
+        let trimmed = m.trim();
+        if !trimmed.is_empty() {
+            speech_cfg.moonshine_variant = trimmed.to_string();
+        }
+    }
+    let status = inspect_models(&speech_cfg);
     if !status.all_ready() {
-        println!("Speech models not installed yet (run `vca models download` to benchmark ONNX).");
+        println!(
+            "Speech model '{}' not installed yet (run `vca models download` to benchmark ONNX).",
+            speech_cfg.model_display_name()
+        );
         return Ok(());
     }
 
@@ -1326,18 +1341,28 @@ async fn run_speech_benchmark(
     let t_vad_load = std::time::Instant::now();
     let mut vad = SileroVadBackend::load_with_threads(
         &status.paths.vad_path,
-        config.speech.vad_threshold,
-        config.speech.ort_intra_threads,
+        speech_cfg.vad_threshold,
+        speech_cfg.ort_intra_threads,
     )?;
     let vad_load_ms = t_vad_load.elapsed().as_secs_f64() * 1000.0;
 
     let t_stt_load = std::time::Instant::now();
-    let mut engine =
-        vca::speech::MoonshineOnnxEngine::load(&status.paths.moonshine_dir, &config.speech)?;
+    let mut engine: Box<dyn TranscriptionEngine> = if speech_cfg.is_parakeet() {
+        Box::new(vca::speech::ParakeetOnnxEngine::load(
+            &status.paths.moonshine_dir,
+            &speech_cfg,
+        )?)
+    } else {
+        Box::new(vca::speech::MoonshineOnnxEngine::load(
+            &status.paths.moonshine_dir,
+            &speech_cfg,
+        )?)
+    };
     let stt_load_ms = t_stt_load.elapsed().as_secs_f64() * 1000.0;
     println!(
-        "Model cold load: SileroVad={vad_load_ms:.2} ms, MoonshineTinyInt8={stt_load_ms:.2} ms (ort_intra_threads={})",
-        config.speech.ort_intra_threads
+        "Model cold load: SileroVad={vad_load_ms:.2} ms, {}={stt_load_ms:.2} ms (ort_intra_threads={})",
+        speech_cfg.model_display_name(),
+        speech_cfg.ort_intra_threads
     );
 
     // Measure cold first inference vs warm warmup

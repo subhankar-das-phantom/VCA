@@ -856,12 +856,13 @@ impl BrowserController {
             }
         } else if let Some(target) = guard.active_target.as_ref() {
             match targets
-                .verify_target_live(target, Some(token), self.op_timeout)
+                .verify_target_live_with_meta(target, Some(token), self.op_timeout)
                 .await
             {
-                Ok(live) => {
+                Ok(found) => {
+                    let live = found.identity;
                     guard.active_target = Some(live.clone());
-                    guard.active_tab_incognito = false;
+                    guard.active_tab_incognito = found.incognito;
                     return Ok(Some(BrowserTab {
                         tab_id: live.target_id,
                         session_id: live.session_id.or_else(|| guard.cdp_session_id.clone()),
@@ -869,7 +870,7 @@ impl BrowserController {
                         url: live.url,
                         origin: live.origin,
                         active: true,
-                        incognito: false,
+                        incognito: found.incognito,
                     }));
                 }
                 Err(err @ BrowserError::Cancelled(_)) => return Err(err),

@@ -242,13 +242,14 @@ impl BrowserTargetManager {
         verify_target_identity(expected, actual)
     }
 
-    /// Queries live targets via `Target.getTargets` and verifies `expected` is still open and valid.
-    pub async fn verify_target_live(
+    /// Queries live targets via `Target.getTargets`, verifies `expected` is still open and valid,
+    /// and returns the full matching `BrowserTarget` metadata (including `incognito`).
+    pub async fn verify_target_live_with_meta(
         &self,
         expected: &BrowserTargetIdentity,
         token: Option<&TaskToken>,
         timeout: Duration,
-    ) -> Result<BrowserTargetIdentity, BrowserError> {
+    ) -> Result<BrowserTarget, BrowserError> {
         let targets = self.list_targets(token, timeout).await?;
         let Some(found) = targets
             .into_iter()
@@ -258,7 +259,20 @@ impl BrowserTargetManager {
         };
 
         verify_target_identity(expected, &found.identity)?;
-        Ok(found.identity)
+        Ok(found)
+    }
+
+    /// Queries live targets via `Target.getTargets` and verifies `expected` is still open and valid.
+    pub async fn verify_target_live(
+        &self,
+        expected: &BrowserTargetIdentity,
+        token: Option<&TaskToken>,
+        timeout: Duration,
+    ) -> Result<BrowserTargetIdentity, BrowserError> {
+        Ok(self
+            .verify_target_live_with_meta(expected, token, timeout)
+            .await?
+            .identity)
     }
 }
 

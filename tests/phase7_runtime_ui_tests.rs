@@ -1075,3 +1075,161 @@ async fn phase7_loading_states_and_stale_caption_clear_on_new_listen() {
     let _ = tokio::time::timeout(Duration::from_secs(3), running.join_handle).await;
     srv.abort();
 }
+
+#[tokio::test]
+async fn phase7_clear_task_and_clear_conversation_preserve_preferences_and_reset_status() {
+    use vca::config::{
+        UserPreferences, load_or_recover_preferences_from, save_preferences_atomically,
+    };
+
+    let tmp_dir = tempfile::tempdir().unwrap();
+    let prefs_path = tmp_dir.path().join("preferences.local.toml");
+    let mut prefs = UserPreferences::default();
+    prefs
+        .command_aliases
+        .insert("notes".to_string(), "notepad".to_string());
+    prefs.preferred_browser = Some("chrome".to_string());
+    save_preferences_atomically(&prefs_path, &prefs).unwrap();
+
+    let cfg = default_test_config();
+    let audio = MockAudio::ready();
+    let stt = Arc::new(Mutex::new(Ok("open notepad".to_string())));
+    let (_platform, running) = spawn_test_runtime(cfg, audio, stt);
+
+    running
+        .handle
+        .send(RuntimeCommand::SubmitUtterance("open notepad".to_string()))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let snap_after_run = running.handle.snapshot();
+    assert_eq!(snap_after_run.phase, RuntimePhase::Completed);
+    assert_ne!(snap_after_run.current_workflow, "None");
+    let activity_before_clear = snap_after_run.recent_activity.len();
+    assert!(activity_before_clear >= 1);
+
+    // ClearTaskContext keeps prior activity log & saved preferences while resetting task state.
+    running
+        .handle
+        .send(RuntimeCommand::ClearTaskContext)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let snap_after_task_clear = running.handle.snapshot();
+    assert_eq!(snap_after_task_clear.phase, RuntimePhase::Idle);
+    assert_eq!(snap_after_task_clear.current_workflow, "None");
+    assert!(snap_after_task_clear.live_transcript.is_empty());
+    assert!(snap_after_task_clear.recent_activity.len() > activity_before_clear);
+
+    // ClearConversation resets timeline to the single confirmation entry while preserving saved preferences.
+    running
+        .handle
+        .send(RuntimeCommand::SubmitUtterance("open edge".to_string()))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    running
+        .handle
+        .send(RuntimeCommand::ClearConversation)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let snap_after_chat_clear = running.handle.snapshot();
+    assert_eq!(snap_after_chat_clear.phase, RuntimePhase::Idle);
+    assert_eq!(snap_after_chat_clear.current_workflow, "None");
+    assert_eq!(snap_after_chat_clear.recent_activity.len(), 1);
+    assert!(snap_after_chat_clear.last_error.is_none());
+
+    let loaded = load_or_recover_preferences_from(&prefs_path);
+    assert_eq!(
+        loaded
+            .preferences
+            .command_aliases
+            .get("notes")
+            .map(String::as_str),
+        Some("notepad")
+    );
+    assert_eq!(
+        loaded.preferences.preferred_browser.as_deref(),
+        Some("chrome")
+    );
+
+    running.handle.request_shutdown().await;
+    let _ = tokio::time::timeout(Duration::from_secs(3), running.join_handle).await;
+}
+
+#[tokio::test]
+async fn phase7_runtime_distinguishes_blocked_failed_cancelled_confirm_and_running_states() {
+    let mut cfg = default_test_config();
+    cfg.safety.require_confirm_for_close = true;
+    let audio = MockAudio::ready();
+    let stt = Arc::new(Mutex::new(Ok("open notepad".to_string())));
+    let (_platform, running) = spawn_test_runtime(cfg, audio, stt);
+
+    // 1. Policy-blocked action reports RuntimePhase::Blocked distinctly from Failed.
+    running
+        .handle
+        .send(RuntimeCommand::SubmitUtterance(
+            "delete project folder".to_string(),
+        ))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let blocked_snap = running.handle.snapshot();
+    assert_eq!(blocked_snap.phase, RuntimePhase::Blocked);
+    assert_eq!(blocked_snap.phase.label(), "Blocked");
+
+    // 2. Unregistered / failing action reports RuntimePhase::Failed.
+    running
+        .handle
+        .send(RuntimeCommand::SubmitUtterance(
+            "open nonexistent_tool_xyz".to_string(),
+        ))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let failed_snap = running.handle.snapshot();
+    assert_eq!(failed_snap.phase, RuntimePhase::Failed);
+
+    // 3. Open Notepad -> ConfirmationRequired on close -> deny -> Cancelled.
+    running
+        .handle
+        .send(RuntimeCommand::SubmitUtterance("open notepad".to_string()))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    running
+        .handle
+        .send(RuntimeCommand::SubmitUtterance("close notepad".to_string()))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let conf_snap = running.handle.snapshot();
+    assert_eq!(conf_snap.phase, RuntimePhase::ConfirmationRequired);
+    let conf = conf_snap.pending_confirmation.clone().unwrap();
+    running
+        .handle
+        .send(RuntimeCommand::RespondConfirmation {
+            workflow_id: conf.workflow_id,
+            generation: conf.generation,
+            approved: false,
+        })
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(running.handle.snapshot().phase, RuntimePhase::Cancelled);
+
+    // 4. While Listening, snapshot phase must be Listening and never Completed prematurely.
+    running
+        .handle
+        .send(RuntimeCommand::StartListening)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let mid_snap = running.handle.snapshot();
+    assert_eq!(mid_snap.phase, RuntimePhase::Listening);
+    assert_ne!(mid_snap.phase, RuntimePhase::Completed);
+
+    running.handle.request_shutdown().await;
+    let _ = tokio::time::timeout(Duration::from_secs(3), running.join_handle).await;
+}

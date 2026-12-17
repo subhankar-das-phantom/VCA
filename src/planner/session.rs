@@ -926,7 +926,9 @@ impl<P: PlatformAutomation> VcaSession<P> {
         } else if report.outcomes.iter().all(|o| o.is_completed()) {
             self.pending_target_clarification = None;
             self.pending_confirmation = None;
-            if let Some(snapshot) = self.engine.take_last_extracted_content() {
+            if self.engine.take_last_read_was_incognito() {
+                self.context.last_extracted_content = None;
+            } else if let Some(snapshot) = self.engine.take_last_extracted_content() {
                 self.context.last_extracted_content = Some(snapshot);
             }
             self.state_machine.transition(ConversationState::Idle);

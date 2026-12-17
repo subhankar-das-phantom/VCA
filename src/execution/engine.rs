@@ -92,6 +92,7 @@ pub struct ExecutionEngine<P: PlatformAutomation> {
     browser: Option<Arc<BrowserController>>,
     next_action_id: AtomicU64,
     last_extracted_content: std::sync::Mutex<Option<ExtractedContentSnapshot>>,
+    last_read_was_incognito: std::sync::atomic::AtomicBool,
 }
 
 impl<P: PlatformAutomation> ExecutionEngine<P> {
@@ -103,6 +104,7 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
             browser: None,
             next_action_id: AtomicU64::new(1),
             last_extracted_content: std::sync::Mutex::new(None),
+            last_read_was_incognito: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -119,6 +121,7 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
             browser: Some(browser),
             next_action_id: AtomicU64::new(1),
             last_extracted_content: std::sync::Mutex::new(None),
+            last_read_was_incognito: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -131,16 +134,59 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
             .and_then(|mut slot| slot.take())
     }
 
+    /// Returns `true` (and resets the flag) if the latest read occurred inside an incognito/private browser tab.
+    pub fn take_last_read_was_incognito(&self) -> bool {
+        self.last_read_was_incognito
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn clear_extracted_content(&self) {
+        self.last_read_was_incognito
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Ok(mut slot) = self.last_extracted_content.lock() {
+            *slot = None;
+        }
+    }
+
     fn store_extracted_content(
         &self,
         source_label: &str,
         quarantined: &crate::safety::QuarantinedText,
     ) {
+        self.last_read_was_incognito
+            .store(false, std::sync::atomic::Ordering::SeqCst);
         let snap = build_extracted_snapshot(source_label, quarantined);
         if !snap.sanitized_body.trim().is_empty()
             && let Ok(mut slot) = self.last_extracted_content.lock()
         {
             *slot = Some(snap);
+        }
+    }
+
+    pub(crate) fn incognito_flag_for_open(kind: &ActionKind) -> Option<(String, String)> {
+        match kind {
+            ActionKind::OpenApplication { app_id, args } => args
+                .iter()
+                .find(|a| {
+                    a.eq_ignore_ascii_case("--incognito") || a.eq_ignore_ascii_case("-inprivate")
+                })
+                .map(|flag| (app_id.clone(), flag.clone())),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn step_incognito_flag(
+        kind: &ActionKind,
+        active_incognito: Option<&(String, String)>,
+    ) -> Option<String> {
+        match kind {
+            ActionKind::OpenApplication { .. } => None,
+            ActionKind::SearchWeb { browser_id, .. }
+            | ActionKind::NavigateBrowser { browser_id, .. }
+            | ActionKind::BrowserNewTab { browser_id, .. } => active_incognito
+                .filter(|(b, _)| b.eq_ignore_ascii_case(browser_id))
+                .map(|(_, f)| f.clone()),
+            _ => active_incognito.map(|(_, f)| f.clone()),
         }
     }
 
@@ -176,26 +222,8 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                 break;
             }
 
-            let step_incognito_flag = match &kind {
-                ActionKind::OpenApplication { .. } => None,
-                ActionKind::SearchWeb { browser_id, .. }
-                | ActionKind::NavigateBrowser { browser_id, .. }
-                | ActionKind::BrowserNewTab { browser_id, .. } => active_incognito
-                    .as_ref()
-                    .filter(|(b, _)| b.eq_ignore_ascii_case(browser_id))
-                    .map(|(_, f)| f.clone()),
-                _ => active_incognito.as_ref().map(|(_, f)| f.clone()),
-            };
-            let launched_incognito = match &kind {
-                ActionKind::OpenApplication { app_id, args } => args
-                    .iter()
-                    .find(|a| {
-                        a.eq_ignore_ascii_case("--incognito")
-                            || a.eq_ignore_ascii_case("-inprivate")
-                    })
-                    .map(|flag| (app_id.clone(), flag.clone())),
-                _ => None,
-            };
+            let step_incognito_flag = Self::step_incognito_flag(&kind, active_incognito.as_ref());
+            let launched_incognito = Self::incognito_flag_for_open(&kind);
 
             let outcome = self
                 .execute_single_with_options(
@@ -327,7 +355,7 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
         workflow_auth: Option<&WorkflowExecutionAuth>,
         allow_external_cdp_attach: bool,
     ) -> ActionOutcome {
-        self.execute_single_with_options(
+        self.execute_single_with_cdp_policy_and_incognito(
             task_id,
             kind,
             registry,
@@ -338,6 +366,35 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
             workflow_auth,
             allow_external_cdp_attach,
             None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn execute_single_with_cdp_policy_and_incognito(
+        &self,
+        task_id: TaskId,
+        kind: ActionKind,
+        registry: &ApplicationRegistry,
+        cancellation: &CancellationController,
+        token: &TaskToken,
+        pinned_target: Option<&mut Option<PinnedWindowTarget>>,
+        workflow_id: Option<WorkflowId>,
+        workflow_auth: Option<&WorkflowExecutionAuth>,
+        allow_external_cdp_attach: bool,
+        incognito_flag: Option<&str>,
+    ) -> ActionOutcome {
+        self.execute_single_with_options(
+            task_id,
+            kind,
+            registry,
+            cancellation,
+            token,
+            pinned_target,
+            workflow_id,
+            workflow_auth,
+            allow_external_cdp_attach,
+            incognito_flag,
         )
         .await
     }
@@ -1866,7 +1923,18 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                     .filter(|t| !t.title.trim().is_empty())
                     .map(|t| format!("page '{}'", t.title.trim()))
                     .unwrap_or_else(|| "active page".to_string());
-                self.store_extracted_content(&page_label, &quarantined);
+                let controller_incognito = match self.browser {
+                    Some(ref b) => b.is_active_tab_incognito().await,
+                    None => false,
+                };
+                if incognito_flag.is_some()
+                    || res.tab.as_ref().is_some_and(|t| t.incognito)
+                    || controller_incognito
+                {
+                    self.clear_extracted_content();
+                } else {
+                    self.store_extracted_content(&page_label, &quarantined);
+                }
                 Ok(summarize_quarantined_content(
                     &page_label,
                     &quarantined,
@@ -1893,7 +1961,15 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                         .filter(|t| !t.title.trim().is_empty())
                         .map(|t| format!("browser tab '{}'", t.title.trim()))
                         .unwrap_or_else(|| format!("window '{}'", win.title.trim()));
-                    self.store_extracted_content(&tab_label, &quarantined);
+                    let title_l = win.title.to_ascii_lowercase();
+                    if incognito_flag.is_some()
+                        || title_l.contains("incognito")
+                        || title_l.contains("inprivate")
+                    {
+                        self.clear_extracted_content();
+                    } else {
+                        self.store_extracted_content(&tab_label, &quarantined);
+                    }
                     return Ok(summarize_quarantined_content(
                         &tab_label,
                         &quarantined,
