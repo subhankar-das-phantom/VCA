@@ -196,6 +196,9 @@ fn phase_colors(phase: RuntimePhase) -> (COLORREF, COLORREF, COLORREF) {
         | RuntimePhase::Interpreting
         | RuntimePhase::WaitingForApplication
         | RuntimePhase::Executing => (rgb(56, 189, 248), rgb(12, 45, 72), rgb(14, 165, 233)),
+        RuntimePhase::WaitingForClarification => {
+            (rgb(253, 224, 71), rgb(59, 47, 11), rgb(234, 179, 8))
+        }
         RuntimePhase::ConfirmationRequired => (rgb(251, 191, 36), rgb(69, 26, 3), rgb(217, 119, 6)),
         RuntimePhase::Blocked => (rgb(251, 146, 60), rgb(67, 20, 7), rgb(249, 115, 22)),
         RuntimePhase::Completed => (rgb(52, 211, 153), rgb(6, 78, 59), rgb(16, 185, 129)),
@@ -1558,6 +1561,7 @@ fn paint_voice_overlay_pill(hwnd: HWND, st: &MainAppState) {
         let status_label = match st.last_snapshot.phase {
             RuntimePhase::Listening => "Listening... speak now",
             RuntimePhase::Recognizing => "Recognizing speech...",
+            RuntimePhase::WaitingForClarification => "Waiting for clarification...",
             RuntimePhase::Interpreting
             | RuntimePhase::WaitingForApplication
             | RuntimePhase::Executing => {
@@ -2067,30 +2071,56 @@ fn paint_main_window(hwnd: HWND, st: &MainAppState) {
         let d = &st.last_snapshot.diagnostics;
         let chips: [(&str, COLORREF); 4] = [
             (
-                if d.mic_ready { "Mic Ready" } else { "Mic Off" },
-                if d.mic_ready {
+                if st.last_snapshot.listening {
+                    "Mic Listening"
+                } else if d.mic_ready {
+                    "Mic Ready"
+                } else {
+                    "Mic Unavail"
+                },
+                if st.last_snapshot.listening {
+                    CLR_DOT_WARN
+                } else if d.mic_ready {
                     CLR_DOT_OK
                 } else {
                     CLR_ERR_BORDER
                 },
             ),
             (
-                if d.stt_ready {
+                if st.last_snapshot.phase == RuntimePhase::Recognizing {
+                    "STT Busy"
+                } else if d
+                    .models
+                    .iter()
+                    .any(|m| m.kind == crate::runtime::ManagedModelKind::Speech && m.is_loading)
+                {
+                    "Speech Loading"
+                } else if d.stt_ready {
                     "Voice ONNX Ready"
                 } else {
-                    "Speech Missing"
+                    "Speech Unavail"
                 },
-                if d.stt_ready {
+                if st.last_snapshot.phase == RuntimePhase::Recognizing
+                    || d.models
+                        .iter()
+                        .any(|m| m.kind == crate::runtime::ManagedModelKind::Speech && m.is_loading)
+                {
+                    CLR_DOT_WARN
+                } else if d.stt_ready {
                     CLR_DOT_OK
                 } else {
-                    CLR_DOT_WARN
+                    CLR_ERR_BORDER
                 },
             ),
             (
                 if st.last_snapshot.loading_model_label.is_some()
-                    || d.models.iter().any(|m| m.is_loading)
+                    || d.models
+                        .iter()
+                        .any(|m| m.kind != crate::runtime::ManagedModelKind::Speech && m.is_loading)
                 {
-                    "Loading Model..."
+                    "Ollama Loading"
+                } else if !d.reasoning_enabled {
+                    "Reasoning Off"
                 } else if d.reasoning_ready {
                     if d.reasoning_backend == "ollama" {
                         "Ollama Ready"
@@ -2098,15 +2128,18 @@ fn paint_main_window(hwnd: HWND, st: &MainAppState) {
                         "GGUF Ready"
                     }
                 } else if d.ollama_daemon_running {
-                    "Ollama Running"
+                    "Ollama Busy"
                 } else {
-                    "Deterministic Mode"
+                    "Ollama Offline"
                 },
                 if st.last_snapshot.loading_model_label.is_some()
-                    || d.models.iter().any(|m| m.is_loading)
+                    || d.models
+                        .iter()
+                        .any(|m| m.kind != crate::runtime::ManagedModelKind::Speech && m.is_loading)
+                    || (!d.reasoning_ready && d.ollama_daemon_running)
                 {
                     CLR_DOT_WARN
-                } else if d.reasoning_ready || d.ollama_daemon_running {
+                } else if d.reasoning_ready {
                     CLR_DOT_OK
                 } else {
                     CLR_DOT_OFF
@@ -2114,9 +2147,9 @@ fn paint_main_window(hwnd: HWND, st: &MainAppState) {
             ),
             (
                 if d.chrome_bridge_connected {
-                    "Chrome Live"
+                    "Chrome Connected"
                 } else {
-                    "Chrome Idle"
+                    "Chrome Disconn."
                 },
                 if d.chrome_bridge_connected {
                     CLR_DOT_OK
@@ -2283,6 +2316,11 @@ fn paint_main_window(hwnd: HWND, st: &MainAppState) {
                     "Awaiting approval: {} — {}",
                     conf.proposed_action, conf.reason
                 ),
+            )
+        } else if st.last_snapshot.phase == RuntimePhase::WaitingForClarification {
+            (
+                CLR_WARN_TEXT,
+                format!("Needs clarification: {}", st.last_snapshot.current_step),
             )
         } else if st.last_snapshot.phase == RuntimePhase::Blocked {
             (

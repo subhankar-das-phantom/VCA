@@ -42,6 +42,7 @@ pub enum RuntimePhase {
     Interpreting,
     WaitingForApplication,
     Executing,
+    WaitingForClarification,
     ConfirmationRequired,
     Blocked,
     Completed,
@@ -58,6 +59,7 @@ impl RuntimePhase {
             Self::Interpreting => "Interpreting",
             Self::WaitingForApplication => "Waiting for Application",
             Self::Executing => "Executing",
+            Self::WaitingForClarification => "Needs Clarification",
             Self::ConfirmationRequired => "Confirmation Required",
             Self::Blocked => "Blocked",
             Self::Completed => "Completed",
@@ -2039,7 +2041,25 @@ fn apply_utterance_result<P: PlatformAutomation>(
                     }
                 }
             });
-            if let Some(err) = failed_msg {
+            if matches!(
+                session.state_machine.state(),
+                ConversationState::WaitingForUser
+            ) {
+                let prompt_detail = failed_msg
+                    .unwrap_or_else(|| "Clarification needed to choose target".to_string());
+                s.last_error = None;
+                s.current_step = prompt_detail.clone();
+                s.push_activity(
+                    RuntimePhase::WaitingForClarification,
+                    format!("Clarification needed: {prompt_detail}"),
+                );
+                drop(s);
+                emit_event(
+                    events_tx,
+                    wake_ref,
+                    RuntimeEvent::StateUpdated(RuntimePhase::WaitingForClarification),
+                );
+            } else if let Some(err) = failed_msg {
                 s.current_step = "Execution failed".to_string();
                 s.push_error("execution", &err);
                 let heard = s.live_transcript.clone();
@@ -2055,18 +2075,6 @@ fn apply_utterance_result<P: PlatformAutomation>(
                         source: "execution".into(),
                         message: err,
                     },
-                );
-            } else if matches!(
-                session.state_machine.state(),
-                ConversationState::WaitingForUser
-            ) {
-                s.current_step = "Awaiting clarification".to_string();
-                s.push_activity(RuntimePhase::ConfirmationRequired, "Awaiting clarification");
-                drop(s);
-                emit_event(
-                    events_tx,
-                    wake_ref,
-                    RuntimeEvent::StateUpdated(RuntimePhase::ConfirmationRequired),
                 );
             } else {
                 let summary = report
@@ -2089,6 +2097,24 @@ fn apply_utterance_result<P: PlatformAutomation>(
             }
         }
         Err(err) => {
+            if matches!(
+                session.state_machine.state(),
+                ConversationState::WaitingForUser
+            ) {
+                s.last_error = None;
+                s.current_step = err.clone();
+                s.push_activity(
+                    RuntimePhase::WaitingForClarification,
+                    format!("Clarification needed: {err}"),
+                );
+                drop(s);
+                emit_event(
+                    events_tx,
+                    wake_ref,
+                    RuntimeEvent::StateUpdated(RuntimePhase::WaitingForClarification),
+                );
+                return;
+            }
             s.current_step = "Failed".to_string();
             s.push_error("session", &err);
             let heard = s.live_transcript.clone();
@@ -2294,9 +2320,16 @@ fn spawn_speech_model_load(
             Err(e) => {
                 let mut s = snap_ref.lock().unwrap_or_else(|p| p.into_inner());
                 s.loading_model_label = None;
+                s.diagnostics.stt_ready = worker.is_loaded();
+                s.diagnostics.stt_status = if worker.is_loaded() {
+                    format!("Switch failed ({e}); previous speech engine active")
+                } else {
+                    format!("Unavailable ({e})")
+                };
                 for m in &mut s.diagnostics.models {
                     if m.kind == ManagedModelKind::Speech {
                         m.is_loading = false;
+                        m.is_loaded = false;
                     }
                 }
                 s.push_error("speech", e.to_string());
