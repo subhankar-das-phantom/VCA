@@ -6,6 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+const SPEECH_MODEL_DIRS: &[&str] = &["moonshine-base", "moonshine-tiny", "parakeet-tdt-0.6b-v3"];
 
 #[derive(Debug, Parser)]
 #[command(
@@ -97,7 +98,8 @@ fn cleanup_stale_old_files_in_dir(dir: &Path) {
     for entry in entries.flatten() {
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
-        if name_str.contains(".old") && entry.path().is_file() {
+        if (name_str.contains(".old") || name_str.contains(".setup-tmp")) && entry.path().is_file()
+        {
             let _ = fs::remove_file(entry.path());
         }
     }
@@ -105,7 +107,11 @@ fn cleanup_stale_old_files_in_dir(dir: &Path) {
 
 fn cleanup_stale_old_files(install_dir: &Path) {
     cleanup_stale_old_files_in_dir(install_dir);
-    cleanup_stale_old_files_in_dir(&install_dir.join("models"));
+    let models_dir = install_dir.join("models");
+    cleanup_stale_old_files_in_dir(&models_dir);
+    for variant in SPEECH_MODEL_DIRS {
+        cleanup_stale_old_files_in_dir(&models_dir.join(variant));
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -343,8 +349,8 @@ fn install_payload_files(
         }
     }
 
-    // Copy optional local Moonshine ONNX speech weights if present (never bundles large LLMs)
-    for variant in ["moonshine-base", "moonshine-tiny"] {
+    // Copy optional local speech ONNX weights if present (never bundles large LLMs)
+    for variant in SPEECH_MODEL_DIRS {
         copy_speech_dir_if_present(
             &source_root.join("models").join(variant),
             &install_dir.join("models").join(variant),
@@ -355,7 +361,10 @@ fn install_payload_files(
     let user_cfg = user_config_dir.join("config.toml");
     let default_cfg = source_root.join(r"config\default.toml");
     if !user_cfg.exists() && default_cfg.is_file() {
-        let _ = fs::copy(&default_cfg, &user_cfg);
+        let tmp_cfg = user_config_dir.join(format!("config.toml.setup-tmp.{}", std::process::id()));
+        if fs::copy(&default_cfg, &tmp_cfg).is_ok() {
+            let _ = fs::rename(&tmp_cfg, &user_cfg);
+        }
     }
 
     Ok(())
@@ -519,7 +528,7 @@ fn remove_installed_files(
             let _ = fs::remove_file(&target);
         }
     }
-    for variant in ["moonshine-base", "moonshine-tiny"] {
+    for variant in SPEECH_MODEL_DIRS {
         let dir = install_dir.join("models").join(variant);
         if dir.exists() {
             let _ = fs::remove_dir_all(&dir);
@@ -808,6 +817,77 @@ mod tests {
 
         drop(locked_handle);
         cleanup_stale_old_files(&dst);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn upgrade_preserves_preferences_local_models_and_recovers_from_interrupted_install() {
+        let base =
+            std::env::temp_dir().join(format!("vca-setup-recovery-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let src = base.join("src");
+        let dst = base.join("install");
+        let cfg = base.join("user_cfg");
+        let logs = base.join("logs");
+
+        fs::create_dir_all(src.join("config")).unwrap();
+        fs::create_dir_all(src.join("models/parakeet-tdt-0.6b-v3")).unwrap();
+        fs::write(src.join("vca.exe"), b"MZ-MOCK-V1").unwrap();
+        fs::write(
+            src.join("config/default.toml"),
+            b"[general]\napp_name = \"VCA\"\n",
+        )
+        .unwrap();
+        fs::write(
+            src.join("models/parakeet-tdt-0.6b-v3/encoder-model.int8.onnx"),
+            b"MOCK-PARAKEET",
+        )
+        .unwrap();
+
+        install_payload_files(&src, &dst, &cfg, &logs).unwrap();
+        assert!(
+            dst.join("models/parakeet-tdt-0.6b-v3/encoder-model.int8.onnx")
+                .is_file()
+        );
+
+        // Simulate user preferences, custom local speech model downloaded later, and interrupted install remnants.
+        let custom_prefs = b"schema_version = 1\npreferred_browser = \"edge\"\n";
+        fs::write(cfg.join("preferences.toml"), custom_prefs).unwrap();
+        fs::write(cfg.join("config.toml"), b"[reasoning]\nenabled = true\n").unwrap();
+        fs::create_dir_all(dst.join("models/custom-user-model")).unwrap();
+        fs::write(
+            dst.join("models/custom-user-model/weights.bin"),
+            b"USER-WEIGHTS",
+        )
+        .unwrap();
+        fs::write(dst.join("vca.exe.old.777"), b"CRASHED-OLD").unwrap();
+        fs::write(
+            dst.join("models/parakeet-tdt-0.6b-v3/x.onnx.setup-tmp"),
+            b"PARTIAL",
+        )
+        .unwrap();
+
+        // Upgrade with a payload that doesn't re-ship Parakeet weights.
+        let _ = fs::remove_dir_all(src.join("models/parakeet-tdt-0.6b-v3"));
+        fs::write(src.join("vca.exe"), b"MZ-MOCK-V2").unwrap();
+        install_payload_files(&src, &dst, &cfg, &logs).unwrap();
+
+        assert_eq!(fs::read(dst.join("vca.exe")).unwrap(), b"MZ-MOCK-V2");
+        assert!(!dst.join("vca.exe.old.777").exists());
+        assert!(
+            !dst.join("models/parakeet-tdt-0.6b-v3/x.onnx.setup-tmp")
+                .exists()
+        );
+        assert_eq!(
+            fs::read(cfg.join("preferences.toml")).unwrap(),
+            custom_prefs
+        );
+        assert!(
+            dst.join("models/parakeet-tdt-0.6b-v3/encoder-model.int8.onnx")
+                .is_file()
+        );
+        assert!(dst.join("models/custom-user-model/weights.bin").is_file());
+
         let _ = fs::remove_dir_all(&base);
     }
 }

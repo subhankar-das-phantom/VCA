@@ -37,7 +37,7 @@ if (Test-Path "models") {
         $src = Join-Path "models" $f
         if (Test-Path $src) { Copy-Item $src "$OutDir\models\$f" }
     }
-    foreach ($variant in @("moonshine-base", "moonshine-tiny")) {
+    foreach ($variant in @("moonshine-base", "moonshine-tiny", "parakeet-tdt-0.6b-v3")) {
         $srcDir = Join-Path "models" $variant
         if (Test-Path $srcDir) {
             Copy-Item -Recurse -Force $srcDir "$OutDir\models\$variant"

@@ -51,8 +51,9 @@ enum Commands {
         smoke_ms: Option<u64>,
     },
     /// Inspect full system diagnostics (audio, STT, reasoning, Chrome bridge, apps, runtime version).
-    #[command(alias = "doctor")]
     Status,
+    /// Run comprehensive read-only system health audit (OS/arch, speech, audio, reasoning, Chrome, config, permissions).
+    Doctor,
     /// Report compile-time platform backend capabilities.
     Capabilities,
     /// Discover and list registered applications and project folders.
@@ -291,6 +292,10 @@ async fn main() -> Result<()> {
                 let _ = (minimized, smoke_ms);
                 anyhow::bail!("Native Win32 GUI is only supported on Windows.");
             }
+        }
+
+        Commands::Doctor => {
+            run_vca_doctor(&config, &registry, cli.config.as_deref(), cli.json).await?;
         }
 
         Commands::Status => {
@@ -3287,4 +3292,348 @@ async fn run_chrome_bridge_test(live: bool, pipe: Option<&str>) -> Result<()> {
     ctrl.shutdown().await;
     println!("Detached cleanly from normal Chrome tab.");
     Ok(())
+}
+
+fn redact_private_path_text(input: &str) -> String {
+    let mut out = input.to_string();
+    for (var, label) in [
+        ("USERPROFILE", "<USERPROFILE>"),
+        ("APPDATA", "<APPDATA>"),
+        ("LOCALAPPDATA", "<LOCALAPPDATA>"),
+    ] {
+        if let Some(val) = std::env::var_os(var) {
+            let s = val.to_string_lossy();
+            if !s.is_empty() {
+                out = replace_case_insensitive(&out, &s, label);
+            }
+        }
+    }
+    out
+}
+
+fn replace_case_insensitive(haystack: &str, needle: &str, replacement: &str) -> String {
+    let h_low = haystack.to_ascii_lowercase();
+    let n_low = needle.to_ascii_lowercase();
+    if n_low.is_empty() {
+        return haystack.to_string();
+    }
+    let mut res = String::with_capacity(haystack.len());
+    let mut pos = 0;
+    while let Some(rel_idx) = h_low[pos..].find(&n_low) {
+        let abs_idx = pos + rel_idx;
+        res.push_str(&haystack[pos..abs_idx]);
+        res.push_str(replacement);
+        pos = abs_idx + needle.len();
+    }
+    res.push_str(&haystack[pos..]);
+    res
+}
+
+fn redact_path_display(path: &std::path::Path) -> String {
+    redact_private_path_text(&path.display().to_string())
+}
+
+#[cfg(target_os = "windows")]
+fn is_process_elevated() -> bool {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Security::{
+        GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
+    };
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    unsafe {
+        let mut token = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+            return false;
+        }
+        let mut elev = TOKEN_ELEVATION::default();
+        let mut len = 0u32;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            Some((&mut elev as *mut TOKEN_ELEVATION).cast()),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut len,
+        )
+        .is_ok();
+        let _ = CloseHandle(token);
+        ok && elev.TokenIsElevated != 0
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn is_process_elevated() -> bool {
+    false
+}
+
+#[cfg(target_os = "windows")]
+fn chrome_nm_registry_present() -> bool {
+    use winreg::RegKey;
+    use winreg::enums::HKEY_CURRENT_USER;
+
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let subkey = format!(
+        r"SOFTWARE\Google\Chrome\NativeMessagingHosts\{}",
+        vca::native_messaging::VCA_NATIVE_HOST_NAME
+    );
+    hkcu.open_subkey(&subkey).is_ok()
+}
+
+#[cfg(not(target_os = "windows"))]
+fn chrome_nm_registry_present() -> bool {
+    false
+}
+
+async fn run_vca_doctor(
+    config: &VcaConfig,
+    registry: &ApplicationRegistry,
+    explicit_config_path: Option<&std::path::Path>,
+    json_output: bool,
+) -> Result<()> {
+    let diag = vca::runtime::collect_first_run_diagnostics(config, registry, None, true).await;
+    let speech_status = vca::speech::inspect_models(&config.speech);
+    let pref_path = vca::config::resolve_user_preferences_path(None);
+    let prefs_loaded = vca::config::load_or_recover_preferences_from(&pref_path);
+    let prefs_valid = prefs_loaded.preferences.validate().is_ok();
+    let cfg_source_label = if let Some(p) = explicit_config_path {
+        redact_path_display(p)
+    } else if std::path::Path::new("config/local.toml").is_file() {
+        "config/local.toml".to_string()
+    } else if let Some(appdata) = std::env::var_os("APPDATA")
+        && std::path::PathBuf::from(appdata)
+            .join("VCA")
+            .join("config.toml")
+            .is_file()
+    {
+        "<APPDATA>\\VCA\\config.toml".to_string()
+    } else if std::path::Path::new("config/default.toml").is_file() {
+        "config/default.toml".to_string()
+    } else {
+        "built-in defaults".to_string()
+    };
+
+    let elevated = is_process_elevated();
+    let nm_registry_ok = chrome_nm_registry_present();
+    let models_dir_exists = config.speech.models_dir.is_dir();
+
+    let mut missing_dependencies: Vec<String> = Vec::new();
+    if config.speech.enabled {
+        if !speech_status.ort_dll_present {
+            missing_dependencies
+                .push("onnxruntime.dll missing (run `vca models download`)".to_string());
+        }
+        if !speech_status.vad_present {
+            missing_dependencies
+                .push("silero_vad_v4.onnx missing (run `vca models download`)".to_string());
+        }
+        if !(speech_status.encoder_present
+            && speech_status.decoder_present
+            && speech_status.tokenizer_present
+            && (speech_status.paths.preprocessor_path.is_none()
+                || speech_status.preprocessor_present))
+        {
+            missing_dependencies.push(format!(
+                "Speech weights missing for '{}' (run `vca models download`)",
+                config.speech.model_display_name()
+            ));
+        }
+    }
+    if !diag.mic_ready {
+        missing_dependencies.push("No audio capture device detected".to_string());
+    }
+    if !diag.chrome_manifest_present || !nm_registry_ok {
+        missing_dependencies.push(
+            "Chrome Native Messaging host not registered (run `vca install-nm-host`)".to_string(),
+        );
+    }
+    if !diag.chrome_bridge_connected {
+        missing_dependencies.push(
+            "Chrome Extension bridge disconnected (open Chrome with VCA extension loaded)"
+                .to_string(),
+        );
+    }
+    if config.reasoning.enabled
+        && !diag.reasoning_ready
+        && !diag.ollama_daemon_running
+        && diag.reasoning_backend == "ollama"
+        && !config.reasoning.auto_start_ollama
+    {
+        missing_dependencies.push("Ollama daemon not running and auto-start disabled".to_string());
+    }
+
+    let safe_reasoning_status = redact_private_path_text(&diag.reasoning_status);
+    let safe_reasoning_model = redact_private_path_text(&diag.reasoning_model);
+    let safe_models: Vec<_> = diag
+        .models
+        .iter()
+        .map(|m| {
+            serde_json::json!({
+                "id": m.id,
+                "display_name": m.display_name,
+                "kind": format!("{:?}", m.kind),
+                "size": m.size_label,
+                "configured": m.is_configured,
+                "loaded": m.is_loaded,
+                "detail": redact_private_path_text(&m.detail),
+            })
+        })
+        .collect();
+
+    let payload = serde_json::json!({
+        "version": diag.version,
+        "os": std::env::consts::OS,
+        "arch": std::env::consts::ARCH,
+        "speech": {
+            "enabled": config.speech.enabled,
+            "ready": diag.stt_ready,
+            "engine": config.speech.model_display_name(),
+            "models_dir": redact_path_display(&config.speech.models_dir),
+            "models_dir_exists": models_dir_exists,
+            "ort_dll_present": speech_status.ort_dll_present,
+            "vad_present": speech_status.vad_present,
+            "status": diag.stt_status,
+        },
+        "audio": {
+            "ready": diag.mic_ready,
+            "device_count": diag.audio_devices.len(),
+            "devices": diag.audio_devices,
+            "status": diag.mic_status,
+        },
+        "reasoning": {
+            "enabled": diag.reasoning_enabled,
+            "backend": diag.reasoning_backend,
+            "model": safe_reasoning_model,
+            "ready": diag.reasoning_ready,
+            "daemon_running": diag.ollama_daemon_running,
+            "status": safe_reasoning_status,
+        },
+        "chrome_bridge": {
+            "connected": diag.chrome_bridge_connected,
+            "manifest_present": diag.chrome_manifest_present,
+            "hkcu_registered": nm_registry_ok,
+            "status": diag.chrome_bridge_status,
+        },
+        "config": {
+            "source": cfg_source_label,
+            "config_valid": true,
+            "preferences_valid": prefs_valid,
+            "preferences_recovered_corrupt": prefs_loaded.recovered_corrupt_backup.is_some(),
+            "aliases_count": prefs_loaded.preferences.command_aliases.len(),
+            "registered_apps": diag.registered_apps_count,
+        },
+        "permissions": {
+            "process_elevated": elevated,
+            "uipi_boundary_active": !elevated,
+            "local_ocr_available": cfg!(target_os = "windows"),
+        },
+        "models": safe_models,
+        "missing_dependencies": missing_dependencies,
+    });
+
+    if json_output {
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+        return Ok(());
+    }
+
+    println!(
+        "=== VCA Doctor (Read-Only System Health Audit v{}) ===",
+        diag.version
+    );
+    println!(
+        "OS / Arch        : {} / {}",
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    );
+    println!(
+        "Config Validity  : Valid (source: {}, prefs_valid={}, corrupt_recovered={}, aliases={})",
+        cfg_source_label,
+        prefs_valid,
+        prefs_loaded.recovered_corrupt_backup.is_some(),
+        prefs_loaded.preferences.command_aliases.len()
+    );
+    println!(
+        "Permissions/UIPI : {} | Local OCR: {}",
+        if elevated {
+            "Elevated (admin)"
+        } else {
+            "Standard User (UIPI protects elevated windows)"
+        },
+        if cfg!(target_os = "windows") {
+            "Windows.Media.Ocr compiled"
+        } else {
+            "Unavailable on non-Windows"
+        }
+    );
+    println!(
+        "Audio Devices    : {} ({:?})",
+        diag.mic_status, diag.audio_devices
+    );
+    println!(
+        "Speech (VAD+STT) : {} | Engine: {} | Dir: {} (ort_dll={}, vad={})",
+        diag.stt_status,
+        config.speech.model_display_name(),
+        redact_path_display(&config.speech.models_dir),
+        speech_status.ort_dll_present,
+        speech_status.vad_present
+    );
+    println!(
+        "Reasoning        : {} (enabled={}, backend={}, model={}, daemon={})",
+        safe_reasoning_status,
+        diag.reasoning_enabled,
+        diag.reasoning_backend,
+        safe_reasoning_model,
+        diag.ollama_daemon_running
+    );
+    println!(
+        "Chrome Bridge    : {} (manifest={}, hkcu_key={})",
+        diag.chrome_bridge_status, diag.chrome_manifest_present, nm_registry_ok
+    );
+    println!("Local Models ({}) : ", diag.models.len());
+    for m in &diag.models {
+        println!(
+            "  - {} [{}] {}",
+            m.display_name,
+            m.size_label,
+            redact_private_path_text(&m.detail)
+        );
+    }
+    if missing_dependencies.is_empty() {
+        println!(
+            "Dependencies     : All configured dependencies satisfied (read-only check, 0 downloads triggered)."
+        );
+    } else {
+        println!("Missing / Action Items ({}):", missing_dependencies.len());
+        for item in &missing_dependencies {
+            println!("  * {item}");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod doctor_tests {
+    use super::*;
+
+    #[test]
+    fn doctor_redacts_userprofile_paths_case_insensitively() {
+        if let Some(home) = std::env::var_os("USERPROFILE") {
+            let home_s = home.to_string_lossy();
+            if !home_s.is_empty() {
+                let sample = format!(
+                    "via '{}\\AppData\\Local\\Programs\\Ollama\\ollama.exe'",
+                    home_s
+                );
+                let red = redact_private_path_text(&sample);
+                assert!(
+                    !red.to_ascii_lowercase()
+                        .contains(&home_s.to_ascii_lowercase())
+                );
+                assert!(red.contains("<USERPROFILE>"));
+            }
+        }
+        assert_eq!(
+            replace_case_insensitive(r"C:\Users\Alice\foo", r"c:\users\alice", "<HOME>"),
+            r"<HOME>\foo"
+        );
+    }
 }
