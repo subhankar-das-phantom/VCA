@@ -601,18 +601,32 @@ async fn priority9_privacy_summary_tracks_extracted_content_incognito_and_clears
     transport.set_handler(move |_sid, method, _params| {
         let incog = incog_ref.load(Ordering::SeqCst);
         match method {
-            "Target.getTargets" => Ok(json!({
-                "targetInfos": [{
+            "Target.getTargets" => {
+                let mut targets = vec![json!({
                     "targetId": "t-p9",
                     "type": "page",
-                    "title": if incog { "Private Page" } else { "Public Docs" },
-                    "url": if incog { "https://private.example" } else { "https://docs.example" },
-                    "attached": true,
-                    "active": true,
-                    "incognito": incog
-                }]
+                    "title": "Public Docs",
+                    "url": "https://docs.example",
+                    "attached": !incog,
+                    "active": !incog,
+                    "incognito": false
+                })];
+                if incog {
+                    targets.push(json!({
+                        "targetId": "t-p9-incog",
+                        "type": "page",
+                        "title": "Private Page",
+                        "url": "https://private.example",
+                        "attached": true,
+                        "active": true,
+                        "incognito": true
+                    }));
+                }
+                Ok(json!({ "targetInfos": targets }))
+            }
+            "Target.attachToTarget" => Ok(json!({
+                "sessionId": if incog { "s-p9-incog" } else { "s-p9" }
             })),
-            "Target.attachToTarget" => Ok(json!({ "sessionId": "s-p9" })),
             "DOM.enable" | "Accessibility.enable" | "Runtime.enable" | "Page.enable" => Ok(json!({})),
             "DOM.getDocument" => Ok(json!({"root": {"nodeId": 1, "childNodeCount": 1}})),
             "Accessibility.getFullAXTree" => Ok(json!({
@@ -661,14 +675,27 @@ async fn priority9_privacy_summary_tracks_extracted_content_incognito_and_clears
         None,
     );
 
+    async fn wait_snap<F: Fn(&vca::runtime::RuntimeSnapshot) -> bool>(
+        handle: &vca::runtime::VcaRuntimeHandle,
+        pred: F,
+    ) -> vca::runtime::RuntimeSnapshot {
+        for _ in 0..80 {
+            let s = handle.snapshot();
+            if pred(&s) {
+                return s;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        handle.snapshot()
+    }
+
     // 1. Standard read exposes transparent extracted summary metadata cleanly, local-only always true.
     running
         .handle
         .send(RuntimeCommand::SubmitUtterance("Read this page.".into()))
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(70)).await;
-    let snap1 = running.handle.snapshot();
+    let snap1 = wait_snap(&running.handle, |s| s.privacy.has_extracted_content).await;
     assert!(snap1.privacy.local_only_inference);
     assert!(snap1.privacy.screen_capture_on_demand_only);
     assert!(snap1.privacy.clipboard_on_demand_only);
@@ -682,20 +709,39 @@ async fn priority9_privacy_summary_tracks_extracted_content_incognito_and_clears
         .send(RuntimeCommand::ClearTaskContext)
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(40)).await;
-    let snap2 = running.handle.snapshot();
+    let snap2 = wait_snap(&running.handle, |s| {
+        !s.privacy.has_extracted_content && s.privacy.extracted_chars == 0
+    })
+    .await;
     assert!(!snap2.privacy.has_extracted_content);
     assert_eq!(snap2.privacy.extracted_chars, 0);
 
-    // 3. Incognito tab read marks incognito=true and retains ZERO extracted text in privacy summary!
+    // 3. Switching to & reading an incognito tab marks incognito=true and retains ZERO extracted text!
     incog_flag.store(true, Ordering::SeqCst);
+    running
+        .handle
+        .send(RuntimeCommand::SubmitUtterance(
+            "Switch tab to Private Page.".into(),
+        ))
+        .await
+        .unwrap();
+    let _ = wait_snap(&running.handle, |s| s.privacy.browser_incognito).await;
     running
         .handle
         .send(RuntimeCommand::SubmitUtterance("Read this page.".into()))
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(70)).await;
-    let snap3 = running.handle.snapshot();
+    let snap3 = wait_snap(&running.handle, |s| {
+        s.recent_activity
+            .iter()
+            .any(|a| a.text.contains("-> Read ") && a.text.contains("Private Page"))
+    })
+    .await;
+    assert!(
+        snap3.privacy.browser_incognito,
+        "expected incognito=true in snap3: phase={:?}, last_error={:?}, activity={:?}",
+        snap3.phase, snap3.last_error, snap3.recent_activity,
+    );
     assert!(!snap3.privacy.has_extracted_content);
     assert_eq!(snap3.privacy.extracted_chars, 0);
 

@@ -917,6 +917,7 @@ impl BrowserController {
             Ok((tab, sid)) => {
                 guard.cdp_session_id = Some(sid.clone());
                 guard.active_target = Some(identity_from_tab(&tab, Some(sid)));
+                guard.active_tab_incognito = tab.incognito;
                 guard.active_element_hint = None;
                 Ok(Some(tab))
             }
@@ -1113,6 +1114,7 @@ impl BrowserController {
             .await?;
         guard.cdp_session_id = Some(new_sid.clone());
         guard.active_target = Some(identity_from_tab(&tab, Some(new_sid)));
+        guard.active_tab_incognito = tab.incognito;
         guard.active_element_hint = None;
         Ok(BrowserOperationResult {
             operation: "new_tab".to_string(),
@@ -1139,6 +1141,7 @@ impl BrowserController {
         let (tab, new_sid) = navigator.switch_tab(query, token).await?;
         guard.cdp_session_id = Some(new_sid.clone());
         guard.active_target = Some(identity_from_tab(&tab, Some(new_sid)));
+        guard.active_tab_incognito = tab.incognito;
         guard.active_element_hint = None;
         Ok(BrowserOperationResult {
             operation: "switch_tab".to_string(),
@@ -1221,7 +1224,9 @@ impl BrowserController {
             let (transport, session_id, target) = snapshot_session(&mut guard)?;
             (transport, session_id, target, guard.active_tab_incognito)
         };
-        let refreshed_incog =
+        let refreshed_incog = if cached_incognito || transport.is_simulated() {
+            None
+        } else {
             match crate::browser::targets::BrowserTargetManager::new(Arc::clone(&transport))
                 .list_targets(Some(token), self.op_timeout.min(Duration::from_millis(800)))
                 .await
@@ -1231,7 +1236,8 @@ impl BrowserController {
                     .find(|t| t.identity.target_id == target.target_id)
                     .map(|t| t.incognito),
                 Err(_) => None,
-            };
+            }
+        };
         let incognito = refreshed_incog.unwrap_or(cached_incognito);
         if let Some(incog) = refreshed_incog {
             let mut guard = self.state.lock().await;

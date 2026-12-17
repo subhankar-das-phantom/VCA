@@ -3409,9 +3409,16 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
             return true;
         }
         if !bc.allows_managed_launch() {
-            // Only forward to an injected non-managed transport when it is NOT already
-            // attached to a different browser (e.g., switching from Chrome extension to Edge).
-            return !bc.is_active_session_for(None).await;
+            // Preserve strict failure when a test/pinned ExternalLoopbackCdp mock transport
+            // is bound to Chrome and an action targets Edge (see phase5 scenario2). Only allow
+            // native fallback when an injected NativeMessagingExtension transport targets another browser.
+            if bc.transport_kind().await
+                == Some(crate::browser::BrowserTransportKind::NativeMessagingExtension)
+                && bc.is_active_session_for(None).await
+            {
+                return false;
+            }
+            return true;
         }
         if !allow_external_cdp_attach {
             return false;

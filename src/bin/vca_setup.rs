@@ -6,7 +6,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
-const SPEECH_MODEL_DIRS: &[&str] = &["moonshine-base", "moonshine-tiny", "parakeet-tdt-0.6b-v3"];
+const SPEECH_MODEL_DIRS: &[&str] = &[
+    "moonshine-base",
+    "moonshine-tiny",
+    "parakeet-tdt-0.6b-v3-int8",
+    "parakeet-tdt-0.6b-v3",
+];
 
 #[derive(Debug, Parser)]
 #[command(
@@ -831,7 +836,7 @@ mod tests {
         let logs = base.join("logs");
 
         fs::create_dir_all(src.join("config")).unwrap();
-        fs::create_dir_all(src.join("models/parakeet-tdt-0.6b-v3")).unwrap();
+        fs::create_dir_all(src.join("models/parakeet-tdt-0.6b-v3-int8")).unwrap();
         fs::write(src.join("vca.exe"), b"MZ-MOCK-V1").unwrap();
         fs::write(
             src.join("config/default.toml"),
@@ -839,14 +844,14 @@ mod tests {
         )
         .unwrap();
         fs::write(
-            src.join("models/parakeet-tdt-0.6b-v3/encoder-model.int8.onnx"),
+            src.join("models/parakeet-tdt-0.6b-v3-int8/encoder-model.int8.onnx"),
             b"MOCK-PARAKEET",
         )
         .unwrap();
 
         install_payload_files(&src, &dst, &cfg, &logs).unwrap();
         assert!(
-            dst.join("models/parakeet-tdt-0.6b-v3/encoder-model.int8.onnx")
+            dst.join("models/parakeet-tdt-0.6b-v3-int8/encoder-model.int8.onnx")
                 .is_file()
         );
 
@@ -862,20 +867,20 @@ mod tests {
         .unwrap();
         fs::write(dst.join("vca.exe.old.777"), b"CRASHED-OLD").unwrap();
         fs::write(
-            dst.join("models/parakeet-tdt-0.6b-v3/x.onnx.setup-tmp"),
+            dst.join("models/parakeet-tdt-0.6b-v3-int8/x.onnx.setup-tmp"),
             b"PARTIAL",
         )
         .unwrap();
 
         // Upgrade with a payload that doesn't re-ship Parakeet weights.
-        let _ = fs::remove_dir_all(src.join("models/parakeet-tdt-0.6b-v3"));
+        let _ = fs::remove_dir_all(src.join("models/parakeet-tdt-0.6b-v3-int8"));
         fs::write(src.join("vca.exe"), b"MZ-MOCK-V2").unwrap();
         install_payload_files(&src, &dst, &cfg, &logs).unwrap();
 
         assert_eq!(fs::read(dst.join("vca.exe")).unwrap(), b"MZ-MOCK-V2");
         assert!(!dst.join("vca.exe.old.777").exists());
         assert!(
-            !dst.join("models/parakeet-tdt-0.6b-v3/x.onnx.setup-tmp")
+            !dst.join("models/parakeet-tdt-0.6b-v3-int8/x.onnx.setup-tmp")
                 .exists()
         );
         assert_eq!(
@@ -883,7 +888,7 @@ mod tests {
             custom_prefs
         );
         assert!(
-            dst.join("models/parakeet-tdt-0.6b-v3/encoder-model.int8.onnx")
+            dst.join("models/parakeet-tdt-0.6b-v3-int8/encoder-model.int8.onnx")
                 .is_file()
         );
         assert!(dst.join("models/custom-user-model/weights.bin").is_file());

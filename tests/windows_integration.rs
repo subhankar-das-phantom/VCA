@@ -1308,6 +1308,7 @@ mod win_tests {
             .launch(Some(&tok))
             .await
             .expect("isolated test Chrome should launch for Cycle 4 CDP verification");
+        let launched_pid = session.pid;
         let client: Arc<dyn CdpTransport> = Arc::new(
             CdpClient::connect(
                 &session.ws_endpoint,
@@ -1317,6 +1318,28 @@ mod win_tests {
             .await
             .unwrap(),
         );
+
+        struct LiveChromeGuard {
+            mgr: Option<BrowserManager>,
+            server: Option<tokio::task::JoinHandle<()>>,
+            profile_dir: std::path::PathBuf,
+        }
+        impl Drop for LiveChromeGuard {
+            fn drop(&mut self) {
+                if let Some(mut m) = self.mgr.take() {
+                    let _ = m.shutdown();
+                }
+                if let Some(s) = self.server.take() {
+                    s.abort();
+                }
+                let _ = std::fs::remove_dir_all(&self.profile_dir);
+            }
+        }
+        let mut chrome_guard = LiveChromeGuard {
+            mgr: Some(mgr),
+            server: Some(server),
+            profile_dir: profile_dir.clone(),
+        };
 
         let target_mgr = BrowserTargetManager::new(Arc::clone(&client));
         let targets = target_mgr
@@ -1373,6 +1396,42 @@ mod win_tests {
             .unwrap();
         assert!(nav_rep.outcomes.iter().all(|o| o.is_completed()));
         assert!(!controller.is_active_tab_incognito().await);
+
+        // Bring our isolated fixture Chrome window into the OS foreground so subsequent
+        // OS-foreground-aware clicks ("Click Continue.", SPA buttons, link navigation)
+        // never route to a background IDE window via visual OCR fallback.
+        for _ in 0..20 {
+            let win_opt = platform
+                .find_window(&vca::automation::platform::WindowQuery {
+                    app_id: "chrome".to_string(),
+                    process_names: vec!["chrome.exe".to_string()],
+                    title_contains: vec!["VCA Cycle 4 Rich Chrome Fixture".to_string()],
+                    pid: launched_pid,
+                })
+                .ok()
+                .flatten()
+                .or_else(|| {
+                    launched_pid.and_then(|pid| {
+                        platform
+                            .enumerate_windows()
+                            .ok()?
+                            .into_iter()
+                            .find(|w| w.pid == pid && w.is_visible && !w.is_minimized)
+                    })
+                });
+            if let Some(win) = win_opt {
+                let _ = platform.focus_window(win.hwnd);
+                if platform
+                    .foreground_window()
+                    .ok()
+                    .flatten()
+                    .is_some_and(|fg| fg.hwnd == win.hwnd)
+                {
+                    break;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        }
 
         // 2. ReadPage: rich HTML text, quarantined prompt injection, password secret NOT exposed
         let read_rep = vca_session
@@ -1558,8 +1617,12 @@ mod win_tests {
         );
 
         controller.shutdown().await;
-        let _ = mgr.shutdown();
-        server.abort();
+        if let Some(mut m) = chrome_guard.mgr.take() {
+            let _ = m.shutdown();
+        }
+        if let Some(s) = chrome_guard.server.take() {
+            s.abort();
+        }
         let _ = std::fs::remove_dir_all(&profile_dir);
     }
 
@@ -1831,5 +1894,81 @@ mod win_tests {
                 println!("[COMPAT:{label}] status=NOT_RUNNING (non-destructive probe skipped)");
             }
         }
+    }
+
+    #[tokio::test]
+    #[ignore = "Runs 20 sequential live Win32 window enumeration + UIA + Windows.Media.Ocr soak cycles and reports memory growth"]
+    async fn live_cycle5_sustained_window_and_ocr_soak() {
+        use std::time::Instant;
+        use vca::automation::platform::UiaSearchOptions;
+        use vca::diagnostics::sample_process_memory;
+        use vca::execution::cancellation::CancellationController;
+        use vca::perception::OcrLimits;
+
+        let platform = NativePlatform::new();
+        let uia = platform.uia_backend().expect("Win32 UIA backend missing");
+        let ocr = platform.ocr_backend().expect("Windows OCR backend missing");
+        let cancel = CancellationController::new();
+        let tok = cancel.begin_task(None);
+
+        let target = platform
+            .enumerate_windows()
+            .unwrap()
+            .into_iter()
+            .find(|w| {
+                w.is_visible
+                    && !w.is_minimized
+                    && !w.is_elevated
+                    && !w.title.trim().is_empty()
+                    && !w.process_name.to_ascii_lowercase().contains("vca")
+            })
+            .expect("need at least one visible non-elevated live window for soak test");
+
+        let mem_before = sample_process_memory();
+        let mut uia_times = Vec::with_capacity(20);
+        let mut ocr_times = Vec::with_capacity(10);
+
+        for i in 0..20 {
+            let t0 = Instant::now();
+            let _wins = platform.enumerate_windows().unwrap();
+            let _ctrls = uia.discover_interactive_controls(
+                target.hwnd,
+                &UiaSearchOptions {
+                    timeout_ms: 800,
+                    max_depth: 10,
+                    max_nodes: 250,
+                },
+                Some(&tok),
+            );
+            uia_times.push(t0.elapsed().as_secs_f64() * 1000.0);
+
+            if i % 2 == 0
+                && let Ok(frame) = platform.capture_window_for_ocr(
+                    &target,
+                    None,
+                    &OcrLimits::default(),
+                    Some(&tok),
+                )
+            {
+                let t1 = Instant::now();
+                let _ = ocr.recognize_frame(&frame, &OcrLimits::default(), Some(&tok));
+                ocr_times.push(t1.elapsed().as_secs_f64() * 1000.0);
+            }
+        }
+
+        let mem_after = sample_process_memory();
+        let uia_stats = compute_stats_ms(&uia_times).unwrap();
+        let ocr_stats = compute_stats_ms(&ocr_times);
+        println!(
+            "[LIVE SOAK] target=\"{}\" | UIA p50={:.1}ms p95={:.1}ms max={:.1}ms | OCR stats={:?} | WS before={:.1}MB after={:.1}MB (delta=+{:.1}MB)",
+            target.title,
+            uia_stats.p50_ms,
+            uia_stats.p95_ms,
+            uia_stats.max_ms,
+            ocr_stats.map(|s| (s.p50_ms, s.max_ms)),
+            mem_before.working_set_mb,
+            mem_after.working_set_mb,
+            (mem_after.working_set_mb - mem_before.working_set_mb).max(0.0)
+        );
     }
 }

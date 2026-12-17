@@ -670,6 +670,8 @@ async fn priority2_corrections_edge_instead_not_that_button_other_tab_dont_save_
     assert!(sw1.outcomes[0].message.contains("only one"));
 
     // 4. "No, use Edge instead." after a search preserves query and switches browser to Edge!
+    // Use a standard native session (non-pinned browser transport) so Chrome->Edge switches natively.
+    let mut sess = VcaSession::new(platform.clone(), VcaConfig::default(), registry.clone());
     sess.handle_utterance("Search Chrome for rust ui automation.")
         .await
         .unwrap();
