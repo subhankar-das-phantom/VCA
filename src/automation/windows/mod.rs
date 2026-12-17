@@ -1,7 +1,9 @@
+pub mod capture;
 pub mod discovery;
 pub mod hotkey;
 pub mod input;
 pub mod launcher;
+pub mod ocr;
 pub mod uia;
 pub mod window;
 
@@ -10,6 +12,8 @@ use crate::automation::platform::{
     WindowInfo, WindowQuery,
 };
 use crate::execution::action::{KeyChord, WindowLayoutOp};
+use crate::execution::cancellation::TaskToken;
+use crate::perception::{CapturedFrame, OcrError, OcrLimits, ScreenOcrBackend, ScreenRect};
 use std::path::Path;
 use std::sync::OnceLock;
 
@@ -17,6 +21,7 @@ use std::sync::OnceLock;
 #[derive(Debug, Default)]
 pub struct WindowsPlatform {
     uia_worker: OnceLock<Option<uia::WindowsUiaWorker>>,
+    ocr_worker: OnceLock<Option<ocr::WindowsOcrWorker>>,
 }
 
 impl WindowsPlatform {
@@ -50,6 +55,47 @@ impl PlatformAutomation for WindowsPlatform {
             })
             .as_ref()
             .map(|w| w as &dyn UiAutomationBackend)
+    }
+
+    fn ocr_backend(&self) -> Option<&dyn ScreenOcrBackend> {
+        self.ocr_worker
+            .get_or_init(|| match ocr::WindowsOcrWorker::new() {
+                Ok(w) => Some(w),
+                Err(err) => {
+                    tracing::warn!(error = %err, "failed to start Windows local OCR worker");
+                    None
+                }
+            })
+            .as_ref()
+            .map(|w| w as &dyn ScreenOcrBackend)
+    }
+
+    fn capture_window_for_ocr(
+        &self,
+        win: &WindowInfo,
+        region: Option<ScreenRect>,
+        limits: &OcrLimits,
+        token: Option<&TaskToken>,
+    ) -> Result<CapturedFrame, OcrError> {
+        capture::capture_window_frame(win, region, limits, token)
+    }
+
+    fn window_bounds(&self, hwnd: isize) -> Result<Option<ScreenRect>, AutomationError> {
+        use windows::Win32::Foundation::{HWND, RECT};
+        use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsWindow, IsWindowVisible};
+        let raw = HWND(hwnd as *mut core::ffi::c_void);
+        if hwnd == 0
+            || !unsafe { IsWindow(Some(raw)) }.as_bool()
+            || !unsafe { IsWindowVisible(raw) }.as_bool()
+        {
+            return Ok(None);
+        }
+        let mut rect = RECT::default();
+        if unsafe { GetWindowRect(raw, &mut rect) }.is_err() {
+            return Ok(None);
+        }
+        let r = ScreenRect::from_ltrb(rect.left, rect.top, rect.right, rect.bottom);
+        Ok((!r.is_empty()).then_some(r))
     }
     fn launch_application(
         &self,
@@ -97,6 +143,15 @@ impl PlatformAutomation for WindowsPlatform {
         expected_target: Option<&WindowQuery>,
     ) -> Result<(), AutomationError> {
         input::press_key(chord, expected_target)
+    }
+
+    fn click_screen_point(
+        &self,
+        x: i32,
+        y: i32,
+        expected_hwnd: Option<isize>,
+    ) -> Result<(), AutomationError> {
+        input::click_screen_point(x, y, expected_hwnd)
     }
 
     fn set_window_layout(

@@ -2649,4 +2649,63 @@ mod tests {
         assert_eq!(res.tab.as_ref().map(|t| t.incognito), Some(true));
         assert!(quarantined.as_escaped_body().contains("Secret note"));
     }
+
+    #[tokio::test]
+    async fn browser_controller_fails_honestly_on_disconnect_and_recovers_when_reconnected() {
+        let transport = Arc::new(MockCdpTransport::new());
+        transport.set_handler(|_sid, method, _params| match method {
+            "Target.getTargets" => Ok(json!({
+                "targetInfos": [{
+                    "targetId": "tab-live",
+                    "type": "page",
+                    "title": "Rust Docs",
+                    "url": "https://doc.rust-lang.org/",
+                    "attached": true
+                }]
+            })),
+            "Target.attachToTarget" => Ok(json!({ "sessionId": "sid-live" })),
+            "Page.enable" => Ok(json!({})),
+            "Accessibility.getFullAXTree" => Ok(json!({
+                "nodes": [
+                    { "nodeId": "0", "role": { "value": "RootWebArea" }, "name": { "value": "Rust Docs" }, "childIds": ["1"] },
+                    { "nodeId": "1", "parentId": "0", "role": { "value": "StaticText" }, "name": { "value": "Recovered cleanly" } }
+                ]
+            })),
+            _ => Ok(json!({})),
+        });
+
+        let controller = BrowserController::for_transport(
+            BrowserKind::Chrome,
+            Arc::clone(&transport) as Arc<dyn CdpTransport>,
+            BrowserTargetIdentity {
+                target_id: "tab-live".to_string(),
+                session_id: Some("sid-live".to_string()),
+                origin: "https://doc.rust-lang.org".to_string(),
+                url: "https://doc.rust-lang.org/".to_string(),
+                title: "Rust Docs".to_string(),
+            },
+            Some("sid-live".to_string()),
+            Duration::from_secs(2),
+        );
+
+        let cancel = CancellationController::new();
+        let token = cancel.begin_task(None);
+
+        // Simulate browser crash / transport disconnect.
+        transport.set_state(BrowserConnectionState::Disconnected);
+        let err = controller.read_page(500, &token).await.unwrap_err();
+        assert!(matches!(err, BrowserError::Disconnected(_)));
+
+        // Reconnect succeeds once transport returns to Connected without lingering wedged state.
+        transport.set_state(BrowserConnectionState::Connected);
+        let reattached = controller
+            .try_connect_existing(BrowserKind::Chrome, &token)
+            .await
+            .unwrap()
+            .expect("should reattach cleanly after reconnect");
+        assert_eq!(reattached.tab_id, "tab-live");
+
+        let (_res, quarantined) = controller.read_page(500, &token).await.unwrap();
+        assert!(quarantined.as_escaped_body().contains("Recovered cleanly"));
+    }
 }

@@ -17,6 +17,7 @@ pub enum UntrustedSource {
     SearchSnippet,
     BrowserDom,
     AccessibilityLabel,
+    OcrScreenText,
     Clipboard,
     ExternalFile,
     Other,
@@ -29,6 +30,7 @@ impl UntrustedSource {
             Self::SearchSnippet => "search_snippet",
             Self::BrowserDom => "browser_dom",
             Self::AccessibilityLabel => "accessibility_label",
+            Self::OcrScreenText => "ocr_screen_text",
             Self::Clipboard => "clipboard",
             Self::ExternalFile => "external_file",
             Self::Other => "other",
@@ -354,6 +356,20 @@ impl SafetyPolicy {
             ActionKind::VerifyFileSaved { path, .. } => {
                 let p = path.to_string_lossy();
                 reject_optional_untrusted(&[Some(p.as_ref())])
+            }
+
+            ActionKind::PrepareSummaryInApp { target_app_id, .. } => {
+                if let Err(verdict) = UntrustedDataGuard::reject_if_untrusted(target_app_id) {
+                    return verdict;
+                }
+                if registry.resolve_app(target_app_id).is_none() {
+                    return SafetyVerdict::Blocked {
+                        reason: format!(
+                            "Cannot prepare summary: application '{target_app_id}' is not registered."
+                        ),
+                    };
+                }
+                SafetyVerdict::Allowed
             }
 
             ActionKind::CloseApplication { app_id } => {
@@ -837,6 +853,7 @@ fn action_tag(action: &ActionKind) -> &'static str {
         ActionKind::WriteClipboard { .. } => "WRITE_CLIPBOARD",
         ActionKind::ReportContextSummary { .. } => "REPORT_CONTEXT_SUMMARY",
         ActionKind::VerifyFileSaved { .. } => "VERIFY_FILE_SAVED",
+        ActionKind::PrepareSummaryInApp { .. } => "PREPARE_SUMMARY_IN_APP",
         ActionKind::ReadSelectedText { .. } => "READ_SELECTED_TEXT",
         ActionKind::InspectControls { .. } => "INSPECT_CONTROLS",
         ActionKind::SubmitPrompt { .. } => "SUBMIT_PROMPT",
@@ -1463,6 +1480,7 @@ mod tests {
             selection_state: None,
             toggle_state: None,
             expand_state: None,
+            bounding_rect: None,
         }
     }
 

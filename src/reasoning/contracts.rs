@@ -134,6 +134,16 @@ pub trait ReasoningProvider: Send + Sync {
         token: &'a TaskToken,
     ) -> ReasoningFuture<'a, Result<(), ReasoningError>>;
 
+    /// Optional context-aware warm-up pre-warming the real system prompt (including `known_apps` and
+    /// `known_folders`) so the first real utterance hits cached KV prefill.
+    fn warm_up_with_summary<'a>(
+        &'a self,
+        _summary: &'a ReasoningContextSummary,
+        token: &'a TaskToken,
+    ) -> ReasoningFuture<'a, Result<(), ReasoningError>> {
+        self.warm_up(token)
+    }
+
     fn propose_actions(
         &self,
         request: ReasoningRequest,

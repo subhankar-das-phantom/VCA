@@ -58,6 +58,11 @@ pub const ACTION_PROPOSAL_JSON_SCHEMA: &str = r#"{
               "browser_reload",
               "browser_focus_element",
               "read_page",
+              "read_active_window",
+              "inspect_controls",
+              "read_selected_text",
+              "manage_window",
+              "prepare_summary_in_app",
               "submit_prompt",
               "cancel_task",
               "continue_workflow",
@@ -125,6 +130,14 @@ pub const ACTION_PROPOSAL_JSON_SCHEMA: &str = r#"{
               },
               "target_app_id": {
                 "type": ["string", "null"]
+              },
+              "layout": {
+                "type": ["string", "null"]
+              },
+              "max_points": {
+                "type": ["integer", "null"],
+                "minimum": 1,
+                "maximum": 8
               }
             }
           }
@@ -255,6 +268,11 @@ mod tests {
             ProposedActionKind::BrowserReload,
             ProposedActionKind::BrowserFocusElement,
             ProposedActionKind::ReadPage,
+            ProposedActionKind::ReadActiveWindow,
+            ProposedActionKind::InspectControls,
+            ProposedActionKind::ReadSelectedText,
+            ProposedActionKind::ManageWindow,
+            ProposedActionKind::PrepareSummaryInApp,
             ProposedActionKind::SubmitPrompt,
             ProposedActionKind::CancelTask,
             ProposedActionKind::ContinueWorkflow,
@@ -274,7 +292,7 @@ mod tests {
             .collect();
 
         assert_eq!(schema_kinds, rust_kinds);
-        assert_eq!(schema_kinds.len(), 29);
+        assert_eq!(schema_kinds.len(), 34);
     }
 
     #[test]
@@ -335,6 +353,6 @@ mod tests {
             .cloned()
             .collect();
         assert_eq!(schema_args_keys, args_keys);
-        assert_eq!(schema_args_keys.len(), 16);
+        assert_eq!(schema_args_keys.len(), 18);
     }
 }

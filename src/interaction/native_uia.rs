@@ -693,6 +693,7 @@ fn interactive_to_descriptor(
         selection_state: ctrl.selection_state,
         toggle_state: ctrl.toggle_state,
         expand_state: ctrl.expand_state,
+        bounding_rect: ctrl.bounding_rect,
     }
 }
 
@@ -720,6 +721,7 @@ fn descriptor_to_interactive_control(
         selection_state: desc.selection_state,
         toggle_state: desc.toggle_state,
         expand_state: desc.expand_state,
+        bounding_rect: desc.bounding_rect,
         hwnd: desc.identity.window_hwnd.unwrap_or(win.hwnd),
         pid: desc.identity.process_id.unwrap_or(win.pid),
         runtime_id: desc.identity.runtime_id.clone(),
@@ -1402,6 +1404,7 @@ mod tests {
             selection_state: None,
             toggle_state: None,
             expand_state: None,
+            bounding_rect: None,
             hwnd: 101,
             pid: 4200,
             runtime_id: rid,

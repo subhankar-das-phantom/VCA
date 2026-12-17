@@ -3,6 +3,7 @@ pub use crate::execution::action::{ExpandDesiredState, ToggleDesiredState};
 use crate::execution::action::{KeyChord, ScrollDirection, TaskId};
 use crate::execution::cancellation::TaskToken;
 use crate::execution::workflow::WorkflowId;
+use crate::perception::ScreenRect;
 use serde::{Deserialize, Serialize};
 use std::future::Future;
 use std::pin::Pin;
@@ -136,6 +137,8 @@ pub struct TargetDescriptor {
     pub selection_state: Option<bool>,
     pub toggle_state: Option<bool>,
     pub expand_state: Option<bool>,
+    #[serde(default)]
+    pub bounding_rect: Option<ScreenRect>,
 }
 
 impl TargetDescriptor {

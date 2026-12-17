@@ -184,6 +184,19 @@ enum Commands {
         #[arg(long)]
         pipe: Option<String>,
     },
+    /// Inspect or clear local persistent user preferences (`preferences.toml`).
+    Preferences {
+        #[command(subcommand)]
+        action: PreferencesCommands,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum PreferencesCommands {
+    /// Show the resolved path and current contents of persistent user preferences.
+    Status,
+    /// Clear persistent preferences (`preferences.toml`) locally.
+    Clear,
 }
 
 #[derive(Debug, Subcommand)]
@@ -830,6 +843,43 @@ async fn main() -> Result<()> {
         Commands::ChromeBridgeTest { live, pipe } => {
             run_chrome_bridge_test(live, pipe.as_deref()).await?;
         }
+
+        Commands::Preferences { action } => {
+            let path = vca::config::resolve_user_preferences_path(None);
+            match action {
+                PreferencesCommands::Status => {
+                    let loaded = vca::config::load_or_recover_preferences_from(&path);
+                    println!("Preferences path   : {}", path.display());
+                    println!(
+                        "Preferred browser  : {:?}",
+                        loaded.preferences.preferred_browser
+                    );
+                    println!(
+                        "Preferred STT model: {:?}",
+                        loaded.preferences.preferred_speech_model
+                    );
+                    println!(
+                        "Local TTS enabled  : {}",
+                        loaded.preferences.local_tts_enabled
+                    );
+                    println!(
+                        "Command aliases    : {}",
+                        loaded.preferences.command_aliases.len()
+                    );
+                    if let Some(backup) = loaded.recovered_corrupt_backup {
+                        println!("Corrupt backup     : {}", backup.display());
+                    }
+                }
+                PreferencesCommands::Clear => {
+                    let removed = vca::config::clear_preferences_at(&path)?;
+                    if removed {
+                        println!("Cleared local preferences at {}", path.display());
+                    } else {
+                        println!("No local preferences file found at {}", path.display());
+                    }
+                }
+            }
+        }
     }
 
     Ok(())
@@ -1041,6 +1091,7 @@ async fn run_benchmark<P: PlatformAutomation>(
         source_label: "page 'Rust Book'".to_string(),
         summary: "Ownership prevents data races at compile time".to_string(),
         important_points: vec!["Ownership prevents data races at compile time".to_string()],
+        extracted_commands: Vec::new(),
         sanitized_body: "Ownership prevents data races at compile time.".to_string(),
         has_injection_signals: false,
     });
@@ -1814,6 +1865,7 @@ async fn run_unified_benchmark<P: PlatformAutomation + 'static>(
                     selection_state: None,
                     toggle_state: None,
                     expand_state: None,
+                    bounding_rect: None,
                     hwnd: win.hwnd,
                     pid: win.pid,
                     runtime_id: vec![42, 4040, 1],
@@ -1840,6 +1892,7 @@ async fn run_unified_benchmark<P: PlatformAutomation + 'static>(
                     selection_state: None,
                     toggle_state: None,
                     expand_state: None,
+                    bounding_rect: None,
                     hwnd: win.hwnd,
                     pid: win.pid,
                     runtime_id: vec![42, 4040, 2],
@@ -1866,6 +1919,7 @@ async fn run_unified_benchmark<P: PlatformAutomation + 'static>(
                     selection_state: None,
                     toggle_state: None,
                     expand_state: None,
+                    bounding_rect: None,
                     hwnd: win.hwnd,
                     pid: win.pid,
                     runtime_id: vec![42, 4040, 3],
@@ -2521,31 +2575,6 @@ async fn run_reasoning_benchmark(
         r_cfg.non_thinking_mode
     );
 
-    let manager = build_reasoning_provider(r_cfg.clone());
-    let cancel = CancellationController::new();
-    let tok = cancel.begin_task(None);
-
-    let t_warm = Instant::now();
-    manager
-        .warm_up(&tok)
-        .await
-        .map_err(|e| anyhow::anyhow!(e))?;
-    let warm_total_ms = t_warm.elapsed().as_secs_f64() * 1000.0;
-
-    let health = manager.health().await;
-    let llama_pid = health.pid;
-    println!(
-        "Cold start + warm-up total: {:.2} ms (pid={:?}, endpoint={:?})",
-        warm_total_ms, llama_pid, health.endpoint
-    );
-    if let Some(pid) = llama_pid {
-        let m = sample_pid_memory(pid);
-        println!(
-            "llama-server memory after warm-up: working_set={:.2} MB, private_bytes={:.2} MB",
-            m.working_set_mb, m.private_bytes_mb
-        );
-    }
-
     // Build representative benchmark context (includes registered folder if none loaded).
     let mut bench_apps_cfg = load_applications_config(None)?;
     if !bench_apps_cfg.folders.contains_key("bharat_billing") {
@@ -2560,6 +2589,52 @@ async fn run_reasoning_benchmark(
     }
     let discovered = discover_os_apps(&bench_apps_cfg.applications);
     let bench_registry = ApplicationRegistry::from_config(&bench_apps_cfg, &discovered);
+
+    let manager = build_reasoning_provider(r_cfg.clone());
+    let cancel = CancellationController::new();
+    let tok = cancel.begin_task(None);
+
+    let warm_summary = ReasoningContext::from_session_context(
+        &TaskContext::default(),
+        &bench_registry,
+        &WorkflowCoordinator::new(),
+        None,
+        None,
+        None,
+    );
+    let t_warm = Instant::now();
+    manager
+        .warm_up_with_summary(&warm_summary, &tok)
+        .await
+        .map_err(|e| anyhow::anyhow!(e))?;
+    let warm_total_ms = t_warm.elapsed().as_secs_f64() * 1000.0;
+
+    let health = manager.health().await;
+    let llama_pid = health.pid;
+    println!(
+        "Cold start + warm-up total: {:.2} ms (pid={:?}, endpoint={:?})",
+        warm_total_ms, llama_pid, health.endpoint
+    );
+    if let Some(pid) = llama_pid {
+        let m = sample_pid_memory(pid);
+        println!(
+            "Reasoning server memory after warm-up: working_set={:.2} MB, private_bytes={:.2} MB",
+            m.working_set_mb, m.private_bytes_mb
+        );
+    }
+    if r_cfg.backend == ReasoningBackend::Ollama
+        && let Ok((true, ollama_models)) =
+            vca::reasoning::inspect_ollama_inventory(&r_cfg.ollama_endpoint).await
+    {
+        for m in ollama_models.into_iter().filter(|m| m.loaded) {
+            println!(
+                "Loaded Ollama model: {} (size={:.1} MB, iGPU/VRAM={:.1} MB)",
+                m.name,
+                m.size_bytes as f64 / (1024.0 * 1024.0),
+                m.vram_bytes as f64 / (1024.0 * 1024.0),
+            );
+        }
+    }
 
     struct BenchCase {
         name: &'static str,

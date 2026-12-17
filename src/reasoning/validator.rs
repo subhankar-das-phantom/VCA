@@ -1,8 +1,9 @@
 use crate::automation::application::{ApplicationRegistry, RegisteredApp};
 use crate::browser::models::validate_navigation_url;
 use crate::execution::action::{
-    ActionKind, ExpandDesiredState, KeyChord, ScrollDirection, ToggleDesiredState,
+    ActionKind, ExpandDesiredState, KeyChord, ScrollDirection, ToggleDesiredState, WindowLayoutOp,
 };
+use crate::interaction::contracts::TargetKind;
 use crate::reasoning::action_proposal::{
     ActionProposal, ProposalStatus, ProposedAction, ProposedActionKind, ValidatedProposal,
 };
@@ -133,6 +134,7 @@ fn desktop_input_target(action: &ActionKind) -> Option<Option<&str>> {
         | ActionKind::ToggleControl {
             expected_app_id, ..
         } => Some(expected_app_id.as_deref()),
+        ActionKind::PrepareSummaryInApp { target_app_id, .. } => Some(Some(target_app_id.as_str())),
         ActionKind::ClickElement { .. } => Some(None),
         _ => None,
     }
@@ -306,6 +308,10 @@ fn scan_proposal_strings_for_injection(proposal: &ActionProposal) -> Result<(), 
         check_untrusted_field(
             &format!("{prefix}.arguments.target_app_id"),
             args.target_app_id.as_deref(),
+        )?;
+        check_untrusted_field(
+            &format!("{prefix}.arguments.layout"),
+            args.layout.as_deref(),
         )?;
     }
     Ok(())
@@ -619,6 +625,67 @@ fn convert_action(
                 .unwrap_or(DEFAULT_READ_PAGE_MAX_CHARS)
                 .clamp(MIN_READ_PAGE_MAX_CHARS, MAX_READ_PAGE_MAX_CHARS);
             Ok(ActionKind::ReadPage { max_chars })
+        }
+        ProposedActionKind::ReadActiveWindow => {
+            let max_chars = args
+                .max_chars
+                .unwrap_or(DEFAULT_READ_PAGE_MAX_CHARS)
+                .clamp(MIN_READ_PAGE_MAX_CHARS, MAX_READ_PAGE_MAX_CHARS);
+            let focus_query =
+                non_empty(args.query.as_deref()).or_else(|| non_empty(action.target.as_deref()));
+            if let Some(ref fq) = focus_query {
+                reject_script_or_permission_payload("query", fq)?;
+            }
+            Ok(ActionKind::ReadActiveWindow {
+                max_chars,
+                focus_query,
+            })
+        }
+        ProposedActionKind::InspectControls => {
+            let query =
+                non_empty(args.query.as_deref()).or_else(|| non_empty(action.target.as_deref()));
+            if let Some(ref q) = query {
+                reject_script_or_permission_payload("query", q)?;
+            }
+            let filter_kind = args.control.as_deref().and_then(parse_control_filter_kind);
+            let raw_app = non_empty(args.expected_app_id.as_deref())
+                .or_else(|| non_empty(args.target_app_id.as_deref()));
+            let app_id = resolve_optional_app(raw_app.as_deref(), registry)?;
+            Ok(ActionKind::InspectControls {
+                filter_kind,
+                query,
+                app_id,
+            })
+        }
+        ProposedActionKind::ReadSelectedText => {
+            let max_chars = args
+                .max_chars
+                .unwrap_or(DEFAULT_READ_PAGE_MAX_CHARS)
+                .clamp(MIN_READ_PAGE_MAX_CHARS, MAX_READ_PAGE_MAX_CHARS);
+            Ok(ActionKind::ReadSelectedText { max_chars })
+        }
+        ProposedActionKind::ManageWindow => {
+            let raw_layout = non_empty(args.layout.as_deref())
+                .or_else(|| non_empty(args.desired.as_deref()))
+                .ok_or_else(|| {
+                    ReasoningError::SchemaViolation(
+                        "manage_window requires arguments.layout or arguments.desired".to_string(),
+                    )
+                })?;
+            let layout = parse_window_layout_op(&raw_layout)?;
+            let raw_app = non_empty(action.target.as_deref())
+                .or_else(|| non_empty(args.target_app_id.as_deref()))
+                .or_else(|| non_empty(args.expected_app_id.as_deref()));
+            let app_id = resolve_optional_app(raw_app.as_deref(), registry)?;
+            Ok(ActionKind::ManageWindow { app_id, layout })
+        }
+        ProposedActionKind::PrepareSummaryInApp => {
+            let target_app_id = resolve_target_app(action, registry)?;
+            let max_points = args.max_points.unwrap_or(5).clamp(1, 8);
+            Ok(ActionKind::PrepareSummaryInApp {
+                target_app_id,
+                max_points,
+            })
         }
         ProposedActionKind::SubmitPrompt => {
             let expected_app_id = resolve_optional_app(args.expected_app_id.as_deref(), registry)?;
@@ -950,6 +1017,39 @@ fn parse_scroll_direction(raw: &str) -> Result<ScrollDirection, ReasoningError> 
         other => Err(ReasoningError::SchemaViolation(format!(
             "invalid scroll direction '{other}'"
         ))),
+    }
+}
+
+fn parse_window_layout_op(raw: &str) -> Result<WindowLayoutOp, ReasoningError> {
+    match raw
+        .trim()
+        .to_ascii_lowercase()
+        .replace(['-', ' '], "_")
+        .as_str()
+    {
+        "maximize" => Ok(WindowLayoutOp::Maximize),
+        "minimize" => Ok(WindowLayoutOp::Minimize),
+        "restore" => Ok(WindowLayoutOp::Restore),
+        "snap_left" | "left" | "tile_left" => Ok(WindowLayoutOp::SnapLeft),
+        "snap_right" | "right" | "tile_right" => Ok(WindowLayoutOp::SnapRight),
+        other => Err(ReasoningError::SchemaViolation(format!(
+            "invalid window layout '{other}'"
+        ))),
+    }
+}
+
+fn parse_control_filter_kind(raw: &str) -> Option<TargetKind> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "button" | "buttons" => Some(TargetKind::Button),
+        "edit" | "input" | "field" | "textbox" => Some(TargetKind::Edit),
+        "checkbox" => Some(TargetKind::Checkbox),
+        "radio" | "radio_button" => Some(TargetKind::RadioButton),
+        "combobox" | "dropdown" => Some(TargetKind::ComboBox),
+        "list" | "list_item" => Some(TargetKind::ListItem),
+        "menu" | "menu_item" => Some(TargetKind::MenuItem),
+        "link" | "links" => Some(TargetKind::Link),
+        "tab" | "tabs" => Some(TargetKind::Tab),
+        _ => None,
     }
 }
 
@@ -1929,6 +2029,100 @@ mod tests {
         assert!(matches!(
             validate_proposal_with_registry(&unknown, &reg, "chrome"),
             Err(ReasoningError::InvalidEntity(_))
+        ));
+    }
+
+    #[test]
+    fn converts_cycle3_perception_layout_and_summary_actions_safely() {
+        let reg = test_registry();
+        let proposal = ActionProposal {
+            status: ProposalStatus::Resolved,
+            actions: vec![
+                ProposedAction {
+                    kind: ProposedActionKind::ReadActiveWindow,
+                    target: None,
+                    arguments: ProposedArguments {
+                        max_chars: Some(2500),
+                        query: Some("error".to_string()),
+                        ..Default::default()
+                    },
+                },
+                ProposedAction {
+                    kind: ProposedActionKind::InspectControls,
+                    target: Some("save".to_string()),
+                    arguments: ProposedArguments {
+                        control: Some("button".to_string()),
+                        expected_app_id: Some("notepad".to_string()),
+                        ..Default::default()
+                    },
+                },
+                ProposedAction {
+                    kind: ProposedActionKind::ReadSelectedText,
+                    target: None,
+                    arguments: ProposedArguments {
+                        max_chars: Some(900),
+                        ..Default::default()
+                    },
+                },
+                ProposedAction {
+                    kind: ProposedActionKind::ManageWindow,
+                    target: Some("notepad".to_string()),
+                    arguments: ProposedArguments {
+                        layout: Some("snap_left".to_string()),
+                        ..Default::default()
+                    },
+                },
+                ProposedAction {
+                    kind: ProposedActionKind::PrepareSummaryInApp,
+                    target: Some("notepad".to_string()),
+                    arguments: ProposedArguments {
+                        max_points: Some(4),
+                        ..Default::default()
+                    },
+                },
+            ],
+            clarification: None,
+        };
+
+        assert_eq!(
+            validate_proposal_with_registry(&proposal, &reg, "chrome").unwrap(),
+            ValidatedProposal::Resolved {
+                actions: vec![
+                    ActionKind::ReadActiveWindow {
+                        max_chars: 2500,
+                        focus_query: Some("error".to_string()),
+                    },
+                    ActionKind::InspectControls {
+                        filter_kind: Some(TargetKind::Button),
+                        query: Some("save".to_string()),
+                        app_id: Some("notepad".to_string()),
+                    },
+                    ActionKind::ReadSelectedText { max_chars: 900 },
+                    ActionKind::ManageWindow {
+                        app_id: Some("notepad".to_string()),
+                        layout: WindowLayoutOp::SnapLeft,
+                    },
+                    ActionKind::PrepareSummaryInApp {
+                        target_app_id: "notepad".to_string(),
+                        max_points: 4,
+                    },
+                ],
+                continue_workflow: false,
+            }
+        );
+
+        let bad_summary = ActionProposal {
+            status: ProposalStatus::Resolved,
+            actions: vec![ProposedAction {
+                kind: ProposedActionKind::PrepareSummaryInApp,
+                target: Some("powershell".to_string()),
+                arguments: ProposedArguments::default(),
+            }],
+            clarification: None,
+        };
+        assert!(matches!(
+            validate_proposal_with_registry(&bad_summary, &reg, "chrome"),
+            Err(ReasoningError::SecurityViolation(_))
         ));
     }
 }

@@ -475,6 +475,7 @@ fn make_ctrl(
         selection_state: None,
         toggle_state: None,
         expand_state: None,
+        bounding_rect: None,
         hwnd,
         pid,
         runtime_id: vec![42, rid],

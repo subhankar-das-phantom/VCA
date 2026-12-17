@@ -8,6 +8,7 @@ pub mod execution;
 pub mod intent;
 pub mod interaction;
 pub mod native_messaging;
+pub mod perception;
 pub mod planner;
 pub mod reasoning;
 pub mod resolver;

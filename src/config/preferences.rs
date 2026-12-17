@@ -242,6 +242,17 @@ pub fn save_preferences_atomically(
     Ok(normalized)
 }
 
+/// Removes a local preferences TOML file when clearing persistent preferences.
+/// Returns `Ok(true)` if removed or `Ok(false)` if already absent.
+pub fn clear_preferences_at(path: &Path) -> Result<bool> {
+    if !path.exists() {
+        return Ok(false);
+    }
+    fs::remove_file(path)
+        .with_context(|| format!("failed to clear preferences at {}", path.display()))?;
+    Ok(true)
+}
+
 fn quarantine_corrupt_preferences_file(path: &Path) -> Option<PathBuf> {
     let epoch = SystemTime::now()
         .duration_since(UNIX_EPOCH)

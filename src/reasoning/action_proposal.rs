@@ -43,6 +43,11 @@ pub enum ProposedActionKind {
     BrowserReload,
     BrowserFocusElement,
     ReadPage,
+    ReadActiveWindow,
+    InspectControls,
+    ReadSelectedText,
+    ManageWindow,
+    PrepareSummaryInApp,
     SubmitPrompt,
     CancelTask,
     ContinueWorkflow,
@@ -86,6 +91,10 @@ pub struct ProposedArguments {
     pub selector: Option<String>,
     #[serde(default)]
     pub target_app_id: Option<String>,
+    #[serde(default)]
+    pub layout: Option<String>,
+    #[serde(default)]
+    pub max_points: Option<usize>,
 }
 
 /// Single structured action proposal emitted by the local model.

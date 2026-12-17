@@ -62,11 +62,12 @@ pub struct InputTargetHint {
 
 /// Sanitized snapshot of text recently extracted via `ReadPage`, `ReadActiveWindow`,
 /// `ReadSelectedText`, or `ReadClipboard` for immediate contextual follow-ups (`Summarize it`, `Copy important points`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ExtractedContentSnapshot {
     pub source_label: String,
     pub summary: String,
     pub important_points: Vec<String>,
+    pub extracted_commands: Vec<String>,
     pub sanitized_body: String,
     pub has_injection_signals: bool,
 }
@@ -164,6 +165,18 @@ impl TaskContext {
         self.turns.clear();
         self.recent_apps.clear();
         self.updated_at = None;
+    }
+
+    /// Clears transient active-task and extracted-content state while preserving
+    /// conversation history, recent app context, and separate persistent user preferences.
+    pub fn clear_task_and_extracted_context(&mut self) {
+        self.active_workflow_id = None;
+        self.active_query = None;
+        self.active_destination = None;
+        self.active_input_target = None;
+        self.interrupted_utterance = None;
+        self.last_extracted_content = None;
+        self.touch();
     }
 
     pub fn touch(&mut self) {

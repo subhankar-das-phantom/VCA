@@ -2135,9 +2135,21 @@ fn collect_visible_ax_text(
         return;
     }
 
+    let is_block_role = matches!(
+        role_lower.as_str(),
+        "heading" | "code" | "pre" | "listitem" | "blockquote"
+    );
+    if is_block_role && chunks.last().is_some_and(|last| last != "\n") {
+        chunks.push("\n".to_string());
+    }
+
     if node.child_ids.is_empty() {
         if role_lower != "rootwebarea" && role_lower != "webarea" {
+            let prev_len = chunks.len();
             push_node_text_chunks(node, chunks);
+            if chunks.len() > prev_len && is_block_role {
+                chunks.push("\n".to_string());
+            }
         }
         return;
     }
@@ -2153,15 +2165,44 @@ fn collect_visible_ax_text(
     if chunks.len() == before_len && role_lower != "rootwebarea" && role_lower != "webarea" {
         push_node_text_chunks(node, chunks);
     }
+    if chunks.len() > before_len && is_block_role && chunks.last().is_some_and(|l| l != "\n") {
+        chunks.push("\n".to_string());
+    }
+}
+
+fn is_sensitive_browser_text(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    [
+        "document.cookie",
+        "set-cookie:",
+        "authorization: bearer",
+        "authorization: basic",
+        "x-api-key:",
+        "access_token=",
+        "refresh_token=",
+        "client_secret=",
+        "-----begin ",
+        "private key-----",
+        "ghp_",
+        "gho_",
+        "github_pat_",
+        "sk-proj-",
+        "sk-live-",
+    ]
+    .iter()
+    .any(|pat| lower.contains(pat))
 }
 
 fn push_node_text_chunks(node: &AxNodeInfo, chunks: &mut Vec<String>) {
     let name = node.name.trim();
-    if !name.is_empty() {
+    if !name.is_empty() && !is_sensitive_browser_text(name) {
         chunks.push(name.to_string());
     }
     let val = node.value.trim();
-    if !val.is_empty() && val != name {
+    if !val.is_empty() && val != name && !is_sensitive_browser_text(val) {
         chunks.push(val.to_string());
     }
 }
@@ -2169,16 +2210,22 @@ fn push_node_text_chunks(node: &AxNodeInfo, chunks: &mut Vec<String>) {
 fn normalize_joined_text(chunks: &[String]) -> String {
     let mut out = String::new();
     for chunk in chunks {
+        if chunk == "\n" {
+            if !out.is_empty() && !out.ends_with('\n') {
+                out.push('\n');
+            }
+            continue;
+        }
         let trimmed = chunk.trim();
         if trimmed.is_empty() {
             continue;
         }
-        if !out.is_empty() {
+        if !out.is_empty() && !out.ends_with('\n') {
             out.push(' ');
         }
         out.push_str(trimmed);
     }
-    out
+    out.trim_end_matches('\n').to_string()
 }
 
 fn truncate_chars(text: &str, max_chars: usize) -> String {
@@ -2963,5 +3010,36 @@ mod tests {
         );
         assert_eq!(editable[0].backend_node_id, 100);
         assert!(editable[0].editable);
+    }
+
+    #[tokio::test]
+    async fn read_page_text_preserves_code_list_lines_and_strips_cookie_token_leaks() {
+        let mock = Arc::new(MockCdpTransport::new());
+        mock.push_response(
+            "Accessibility.getFullAXTree",
+            Ok(json!({
+                "nodes": [
+                    { "nodeId": "0", "role": { "value": "RootWebArea" }, "name": { "value": "Install Docs" }, "childIds": ["1", "2", "3", "4"] },
+                    { "nodeId": "1", "parentId": "0", "role": { "value": "heading" }, "name": { "value": "Installation instructions" } },
+                    { "nodeId": "2", "parentId": "0", "role": { "value": "code" }, "name": { "value": "rustup update stable" } },
+                    { "nodeId": "3", "parentId": "0", "role": { "value": "listitem" }, "name": { "value": "cargo install vca" } },
+                    { "nodeId": "4", "parentId": "0", "role": { "value": "StaticText" }, "name": { "value": "Authorization: Bearer secret-jwt-token-123" } }
+                ]
+            })),
+        );
+
+        let text = read_page_text(
+            mock.as_ref(),
+            Some("sess-1"),
+            2000,
+            None,
+            Duration::from_secs(1),
+        )
+        .await
+        .expect("read_page_text should succeed");
+        assert!(text.contains("Installation instructions"));
+        assert!(text.contains("rustup update stable\n"));
+        assert!(text.contains("cargo install vca"));
+        assert!(!text.contains("secret-jwt-token-123"));
     }
 }

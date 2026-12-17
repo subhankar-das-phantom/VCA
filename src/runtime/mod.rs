@@ -1936,6 +1936,13 @@ fn format_parsed_intent(intent: &ParsedIntent) -> String {
         }
         ParsedIntent::NeedsClarification { message } => format!("Clarify: {message}"),
         ParsedIntent::ContinueLastTask => "ContinueLastTask".to_string(),
+        ParsedIntent::ClearContext { include_history } => {
+            if *include_history {
+                "ClearContext(all)".to_string()
+            } else {
+                "ClearContext(task)".to_string()
+            }
+        }
         ParsedIntent::DictationText(t) => {
             format!("Dictation literal ({} chars)", t.chars().count())
         }

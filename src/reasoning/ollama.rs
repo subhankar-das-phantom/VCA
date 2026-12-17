@@ -2,8 +2,8 @@ use crate::config::ReasoningConfig;
 use crate::execution::cancellation::TaskToken;
 use crate::reasoning::context::ReasoningContext;
 use crate::reasoning::contracts::{
-    ReasoningCandidate, ReasoningError, ReasoningFuture, ReasoningHealth, ReasoningProvider,
-    ReasoningRequest, ReasoningResponse, ReasoningTelemetry,
+    ReasoningCandidate, ReasoningContextSummary, ReasoningError, ReasoningFuture, ReasoningHealth,
+    ReasoningProvider, ReasoningRequest, ReasoningResponse, ReasoningTelemetry,
 };
 use crate::reasoning::llama_server::{
     MAX_RESPONSE_BYTES, check_token, duration_to_u64_ms, read_bounded_error_body,
@@ -490,8 +490,7 @@ impl OllamaManager {
         mgr
     }
 
-    #[cfg(test)]
-    pub(crate) fn owned_child_pid(&self) -> Option<u32> {
+    fn current_owned_child_pid(&self) -> Option<u32> {
         self.spawned_child
             .lock()
             .ok()
@@ -501,6 +500,11 @@ impl OllamaManager {
                 }
                 None => None,
             })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn owned_child_pid(&self) -> Option<u32> {
+        self.current_owned_child_pid()
     }
 
     fn kill_spawned_child(&self) {
@@ -705,6 +709,105 @@ impl OllamaManager {
             ]
         })
     }
+
+    async fn run_warm_up(
+        &self,
+        summary: &ReasoningContextSummary,
+        token: &TaskToken,
+    ) -> Result<(), ReasoningError> {
+        let (endpoint, model) = self.ensure_ready_config()?;
+        check_token(Some(token), "ollama_warm_up")?;
+        if !self.config.warm_up {
+            return Ok(());
+        }
+
+        let client = self.client()?.clone();
+        let timeout = Duration::from_millis(
+            self.config
+                .startup_timeout_ms
+                .max(self.config.request_timeout_ms)
+                .max(1),
+        );
+        let deadline = tokio::time::Instant::now() + timeout;
+
+        let _gate = tokio::select! {
+            _ = token.cancelled() => {
+                return Err(ReasoningError::Cancelled(
+                    "cancelled while waiting for Ollama warm_up slot".to_string(),
+                ));
+            }
+            _ = tokio::time::sleep_until(deadline) => {
+                return Err(ReasoningError::Timeout {
+                    timeout_ms: duration_to_u64_ms(timeout),
+                });
+            }
+            guard = self.inference_gate.lock() => guard,
+        };
+
+        check_token(Some(token), "ollama_warm_up")?;
+        self.ensure_daemon_running(&client, &endpoint, deadline, timeout, Some(token))
+            .await?;
+
+        let warm_sys =
+            ReasoningContext::build_system_prompt(summary, self.config.non_thinking_mode);
+        let payload = self.build_chat_payload(
+            &model,
+            &warm_sys,
+            "Context: {}\nUser utterance: ping",
+            1,
+            false,
+        );
+        let body_bytes = serde_json::to_vec(&payload).map_err(|err| {
+            ReasoningError::InvalidJson(format!("failed to serialize Ollama warm_up body: {err}"))
+        })?;
+        let url = format!("{endpoint}/api/chat");
+
+        let resp = tokio::select! {
+            _ = token.cancelled() => {
+                return Err(ReasoningError::Cancelled(
+                    "cancelled during Ollama warm_up request".to_string(),
+                ));
+            }
+            _ = tokio::time::sleep_until(deadline) => {
+                return Err(ReasoningError::Timeout {
+                    timeout_ms: duration_to_u64_ms(timeout),
+                });
+            }
+            res = client
+                .post(&url)
+                .header(CONTENT_TYPE, "application/json")
+                .body(body_bytes)
+                .send() => {
+                res.map_err(|err| ReasoningError::Transport(format!(
+                    "Ollama warm_up request to '{url}' failed: {err}"
+                )))?
+            }
+        };
+
+        let status = resp.status();
+        if !status.is_success() {
+            let err_body = read_bounded_error_body(resp, deadline, token).await;
+            return Err(classify_ollama_http_error(
+                status, &err_body, &model, "warm_up",
+            ));
+        }
+
+        let _ = tokio::select! {
+            _ = token.cancelled() => {
+                return Err(ReasoningError::Cancelled(
+                    "cancelled reading Ollama warm_up response".to_string(),
+                ));
+            }
+            _ = tokio::time::sleep_until(deadline) => {
+                return Err(ReasoningError::Timeout {
+                    timeout_ms: duration_to_u64_ms(timeout),
+                });
+            }
+            res = resp.bytes() => res.map_err(|err| ReasoningError::Transport(err.to_string()))?,
+        };
+        self.mark_warm_completed();
+        Ok(())
+    }
 }
 
 impl ReasoningProvider for OllamaManager {
@@ -775,7 +878,7 @@ impl ReasoningProvider for OllamaManager {
                         ready: model_present,
                         endpoint: Some(endpoint),
                         model_path,
-                        pid: None,
+                        pid: self.current_owned_child_pid(),
                         last_error: (!model_present).then(|| {
                             format!(
                                 "Ollama is running, but model '{model}' was not found in /api/tags"
@@ -788,17 +891,27 @@ impl ReasoningProvider for OllamaManager {
                     ready: false,
                     endpoint: Some(endpoint),
                     model_path,
-                    pid: None,
+                    pid: self.current_owned_child_pid(),
                     last_error: Some(format!("Ollama /api/tags returned HTTP {}", resp.status())),
                 },
                 Err(err) => {
-                    let msg = format!("Ollama unreachable at '{endpoint}': {err}");
+                    let msg = if self.config.auto_start_ollama
+                        && self.allow_auto_start_for_endpoint(&endpoint)
+                        && let Some(bin) = resolve_ollama_binary()
+                    {
+                        format!(
+                            "Ollama daemon stopped (auto-start ready for '{model}' via '{}')",
+                            bin.display()
+                        )
+                    } else {
+                        format!("Ollama unreachable at '{endpoint}': {err}")
+                    };
                     ReasoningHealth {
                         available: false,
                         ready: false,
                         endpoint: Some(endpoint),
                         model_path,
-                        pid: None,
+                        pid: self.current_owned_child_pid(),
                         last_error: Some(msg),
                     }
                 }
@@ -811,103 +924,17 @@ impl ReasoningProvider for OllamaManager {
         token: &'a TaskToken,
     ) -> ReasoningFuture<'a, Result<(), ReasoningError>> {
         Box::pin(async move {
-            let (endpoint, model) = self.ensure_ready_config()?;
-            check_token(Some(token), "ollama_warm_up")?;
-            if !self.config.warm_up {
-                return Ok(());
-            }
-
-            let client = self.client()?.clone();
-            let timeout = Duration::from_millis(
-                self.config
-                    .startup_timeout_ms
-                    .max(self.config.request_timeout_ms)
-                    .max(1),
-            );
-            let deadline = tokio::time::Instant::now() + timeout;
-
-            let _gate = tokio::select! {
-                _ = token.cancelled() => {
-                    return Err(ReasoningError::Cancelled(
-                        "cancelled while waiting for Ollama warm_up slot".to_string(),
-                    ));
-                }
-                _ = tokio::time::sleep_until(deadline) => {
-                    return Err(ReasoningError::Timeout {
-                        timeout_ms: duration_to_u64_ms(timeout),
-                    });
-                }
-                guard = self.inference_gate.lock() => guard,
-            };
-
-            check_token(Some(token), "ollama_warm_up")?;
-            self.ensure_daemon_running(&client, &endpoint, deadline, timeout, Some(token))
-                .await?;
-
-            let warm_sys = ReasoningContext::build_system_prompt(
-                &crate::reasoning::contracts::ReasoningContextSummary::default(),
-                self.config.non_thinking_mode,
-            );
-            let payload = self.build_chat_payload(
-                &model,
-                &warm_sys,
-                "Context: {}\nUser utterance: ping",
-                1,
-                false,
-            );
-            let body_bytes = serde_json::to_vec(&payload).map_err(|err| {
-                ReasoningError::InvalidJson(format!(
-                    "failed to serialize Ollama warm_up body: {err}"
-                ))
-            })?;
-            let url = format!("{endpoint}/api/chat");
-
-            let resp = tokio::select! {
-                _ = token.cancelled() => {
-                    return Err(ReasoningError::Cancelled(
-                        "cancelled during Ollama warm_up request".to_string(),
-                    ));
-                }
-                _ = tokio::time::sleep_until(deadline) => {
-                    return Err(ReasoningError::Timeout {
-                        timeout_ms: duration_to_u64_ms(timeout),
-                    });
-                }
-                res = client
-                    .post(&url)
-                    .header(CONTENT_TYPE, "application/json")
-                    .body(body_bytes)
-                    .send() => {
-                    res.map_err(|err| ReasoningError::Transport(format!(
-                        "Ollama warm_up request to '{url}' failed: {err}"
-                    )))?
-                }
-            };
-
-            let status = resp.status();
-            if !status.is_success() {
-                let err_body = read_bounded_error_body(resp, deadline, token).await;
-                return Err(classify_ollama_http_error(
-                    status, &err_body, &model, "warm_up",
-                ));
-            }
-
-            let _ = tokio::select! {
-                _ = token.cancelled() => {
-                    return Err(ReasoningError::Cancelled(
-                        "cancelled reading Ollama warm_up response".to_string(),
-                    ));
-                }
-                _ = tokio::time::sleep_until(deadline) => {
-                    return Err(ReasoningError::Timeout {
-                        timeout_ms: duration_to_u64_ms(timeout),
-                    });
-                }
-                res = resp.bytes() => res.map_err(|err| ReasoningError::Transport(err.to_string()))?,
-            };
-            self.mark_warm_completed();
-            Ok(())
+            let summary = crate::reasoning::contracts::ReasoningContextSummary::default();
+            self.run_warm_up(&summary, token).await
         })
+    }
+
+    fn warm_up_with_summary<'a>(
+        &'a self,
+        summary: &'a ReasoningContextSummary,
+        token: &'a TaskToken,
+    ) -> ReasoningFuture<'a, Result<(), ReasoningError>> {
+        Box::pin(async move { self.run_warm_up(summary, token).await })
     }
 
     fn propose_actions(

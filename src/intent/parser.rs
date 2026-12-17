@@ -24,8 +24,14 @@ pub enum ReferenceKind {
     },
     /// E.g., "Summarize it", "Summarize that"
     SummarizeLast,
+    /// E.g., "Read that", "Read it", "Read this"
+    ReadLast,
     /// E.g., "Copy the important points", "Copy the summary", "Copy that"
     CopyPoints,
+    /// E.g., "Copy the commands", "Copy install commands"
+    CopyCommands,
+    /// E.g., "Find the installation instructions", "Find Rust steps on this page"
+    FindInContent { query: String },
 }
 
 /// Structured output from the deterministic command router (Layer 1 & Layer 2).
@@ -44,6 +50,8 @@ pub enum ParsedIntent {
     SwitchDestination { new_destination: AiDestination },
     /// Follow-up reference or correction delegated to `ReferenceResolver`.
     ReferenceRequest { kind: ReferenceKind, raw: String },
+    /// Explicitly clears transient task/extracted context or full conversation history.
+    ClearContext { include_history: bool },
     /// Explicit clarification prompt when reference/command is ambiguous.
     NeedsClarification { message: String },
     /// Replay previous interrupted or active task.
@@ -526,6 +534,21 @@ fn parse_single_clause(
             | "what is selected"
     ) {
         return Some(vec![ActionKind::ReadSelectedText { max_chars: 4000 }]);
+    }
+
+    if let Some(actions) = parse_prepare_summary_in_app_command(&norm, active_browser, registry) {
+        return Some(actions);
+    }
+
+    if matches!(
+        norm.as_str(),
+        "read relevant information"
+            | "read the relevant information"
+            | "extract relevant information"
+            | "read this documentation"
+            | "read the documentation"
+    ) {
+        return Some(vec![ActionKind::ReadPage { max_chars: 4000 }]);
     }
 
     if let Some(actions) = parse_inspect_controls_command(&norm, active_browser, registry) {
@@ -1240,7 +1263,44 @@ fn try_parse_context_or_reference(
         }
     }
 
-    // 6. Content summary / key-point clipboard copy references ("Summarize it", "Copy the important points").
+    // 5b. Explicit context / conversation memory clearing.
+    if matches!(
+        cmd_norm,
+        "clear context"
+            | "clear task context"
+            | "clear the context"
+            | "clear the task context"
+            | "clear current task"
+            | "forget current task"
+            | "forget the current task"
+            | "reset context"
+            | "reset task context"
+    ) {
+        return Some(ParsedIntent::ClearContext {
+            include_history: false,
+        });
+    }
+    if matches!(
+        cmd_norm,
+        "clear conversation"
+            | "clear the conversation"
+            | "clear conversation history"
+            | "reset conversation"
+            | "forget conversation"
+            | "clear all context"
+    ) {
+        return Some(ParsedIntent::ClearContext {
+            include_history: true,
+        });
+    }
+
+    // 6. Content reading, section lookup, summary, and command/key-point clipboard copy.
+    if matches!(cmd_norm, "read that" | "read it" | "read this") {
+        return Some(ParsedIntent::ReferenceRequest {
+            kind: ReferenceKind::ReadLast,
+            raw: raw.to_string(),
+        });
+    }
     if matches!(
         cmd_norm,
         "summarize it"
@@ -1258,6 +1318,23 @@ fn try_parse_context_or_reference(
     }
     if matches!(
         cmd_norm,
+        "copy the commands"
+            | "copy commands"
+            | "copy the command"
+            | "copy command"
+            | "copy those commands"
+            | "copy the install commands"
+            | "copy install commands"
+            | "copy the installation commands"
+            | "copy installation commands"
+    ) {
+        return Some(ParsedIntent::ReferenceRequest {
+            kind: ReferenceKind::CopyCommands,
+            raw: raw.to_string(),
+        });
+    }
+    if matches!(
+        cmd_norm,
         "copy the important points"
             | "copy important points"
             | "copy the key points"
@@ -1269,6 +1346,12 @@ fn try_parse_context_or_reference(
     ) {
         return Some(ParsedIntent::ReferenceRequest {
             kind: ReferenceKind::CopyPoints,
+            raw: raw.to_string(),
+        });
+    }
+    if let Some(query) = extract_find_in_content_query(cmd_norm) {
+        return Some(ParsedIntent::ReferenceRequest {
+            kind: ReferenceKind::FindInContent { query },
             raw: raw.to_string(),
         });
     }
@@ -1315,6 +1398,86 @@ fn try_parse_reuse_query(cmd_norm: &str, registry: &ApplicationRegistry) -> Opti
     } else {
         None
     }
+}
+
+fn extract_find_in_content_query(cmd_norm: &str) -> Option<String> {
+    if matches!(
+        cmd_norm,
+        "find the error on this page" | "find errors on this page" | "find the error on the page"
+    ) {
+        return None;
+    }
+    let rest = strip_any_prefix(
+        cmd_norm,
+        &["search this page for ", "search the page for ", "find "],
+    )?
+    .trim();
+    if rest.is_empty()
+        || split_ai_destination_suffix(rest).is_some()
+        || rest.contains(" on google")
+        || rest.contains("this window")
+        || rest.contains("active window")
+        || rest.contains("the window")
+        || rest.contains("my screen")
+        || rest.contains("the screen")
+        || rest.contains("on screen")
+        || is_browser_ui_element_phrase(rest)
+        || ui_control_kind_from_phrase(rest).is_some()
+    {
+        return None;
+    }
+    let explicit_page_scope = [
+        " on this page",
+        " on the page",
+        " in this page",
+        " in the page",
+        " in this document",
+        " in the document",
+        " in the docs",
+        " in the documentation",
+    ]
+    .iter()
+    .any(|suf| rest.ends_with(suf));
+    let content_topic = [
+        "installation",
+        "install",
+        "instructions",
+        "command",
+        "commands",
+        "steps",
+        "usage",
+        "example",
+        "examples",
+        "release notes",
+        "changelog",
+        "section",
+        "error",
+        "errors",
+        "warning",
+    ]
+    .iter()
+    .any(|kw| rest.contains(kw));
+    if !explicit_page_scope && !content_topic {
+        return None;
+    }
+    let mut cleaned = rest.to_string();
+    for suf in [
+        " on this page",
+        " on the page",
+        " in this page",
+        " in the page",
+        " in this document",
+        " in the document",
+        " in the docs",
+        " in the documentation",
+    ] {
+        if let Some(prefix) = cleaned.strip_suffix(suf) {
+            cleaned = prefix.trim().to_string();
+            break;
+        }
+    }
+    let stripped = strip_leading_the_article(&cleaned);
+    (!stripped.is_empty()).then_some(stripped)
 }
 
 fn split_reuse_destination_suffix<'a>(
@@ -1821,6 +1984,41 @@ fn ui_control_kind_from_phrase(lower: &str) -> Option<crate::interaction::contra
     } else {
         None
     }
+}
+
+fn parse_prepare_summary_in_app_command(
+    norm: &str,
+    active_browser: &str,
+    registry: &ApplicationRegistry,
+) -> Option<Vec<ActionKind>> {
+    let target_raw = norm
+        .strip_prefix("prepare a summary in ")
+        .or_else(|| norm.strip_prefix("prepare summary in "))
+        .or_else(|| norm.strip_prefix("prepare the summary in "))
+        .or_else(|| norm.strip_prefix("write a summary in "))
+        .or_else(|| norm.strip_prefix("write the summary in "))
+        .or_else(|| norm.strip_prefix("summarize it in "))
+        .or_else(|| norm.strip_prefix("summarize this in "))?
+        .trim();
+    let app = resolve_app_target(target_raw, active_browser, registry)?;
+    let app_id = app.id.clone();
+    Some(vec![
+        ActionKind::OpenApplication {
+            app_id: app_id.clone(),
+            args: Vec::new(),
+        },
+        ActionKind::WaitForWindow {
+            app_id: app_id.clone(),
+            timeout_ms: 0,
+        },
+        ActionKind::FocusApplication {
+            app_id: app_id.clone(),
+        },
+        ActionKind::PrepareSummaryInApp {
+            target_app_id: app_id,
+            max_points: 5,
+        },
+    ])
 }
 
 fn parse_inspect_controls_command(
@@ -2510,11 +2708,21 @@ fn split_implicit_launch_action_boundary<'a>(
 
 /// Inserts asynchronous `WaitForWindow` and `FocusApplication` when an interactive input action
 /// immediately follows `OpenApplication` for the same app without explicit readiness/focus steps.
-fn ensure_readiness_before_input_actions(actions: Vec<ActionKind>) -> Vec<ActionKind> {
+pub(crate) fn ensure_readiness_before_input_actions(actions: Vec<ActionKind>) -> Vec<ActionKind> {
     let mut out = Vec::with_capacity(actions.len() + 2);
     let mut launched_unwaited_app: Option<String> = None;
 
     for action in actions {
+        // Deduplicate immediately repeated OpenApplication for the same app when combining clauses
+        // (e.g. "open notepad and prepare a summary in notepad").
+        if let ActionKind::OpenApplication { app_id, .. } = &action
+            && out.iter().any(|prev| {
+                matches!(prev, ActionKind::OpenApplication { app_id: p_id, .. } if p_id == app_id)
+            })
+        {
+            launched_unwaited_app.get_or_insert_with(|| app_id.clone());
+            continue;
+        }
         match &action {
             ActionKind::OpenApplication { app_id, .. } => {
                 launched_unwaited_app = Some(app_id.clone());
@@ -2523,6 +2731,25 @@ fn ensure_readiness_before_input_actions(actions: Vec<ActionKind>) -> Vec<Action
                 if launched_unwaited_app.as_deref() == Some(app_id.as_str()) =>
             {
                 if matches!(action, ActionKind::FocusApplication { .. }) {
+                    launched_unwaited_app = None;
+                }
+            }
+            ActionKind::PrepareSummaryInApp { target_app_id, .. } => {
+                if let Some(ref launched) = launched_unwaited_app
+                    && target_app_id == launched
+                {
+                    let already_waited = out.iter().rev().any(|prev| {
+                        matches!(prev, ActionKind::WaitForWindow { app_id, .. } if app_id == launched)
+                    });
+                    if !already_waited {
+                        out.push(ActionKind::WaitForWindow {
+                            app_id: launched.clone(),
+                            timeout_ms: 0,
+                        });
+                    }
+                    out.push(ActionKind::FocusApplication {
+                        app_id: launched.clone(),
+                    });
                     launched_unwaited_app = None;
                 }
             }

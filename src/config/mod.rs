@@ -7,7 +7,7 @@ pub use loader::{
     resolve_user_config_save_path, save_applications_config_to, save_vca_config_to,
 };
 pub use preferences::{
-    LoadedPreferences, PREFERENCES_SCHEMA_VERSION, UserPreferences,
+    LoadedPreferences, PREFERENCES_SCHEMA_VERSION, UserPreferences, clear_preferences_at,
     load_or_recover_preferences_from, resolve_user_preferences_path, save_preferences_atomically,
 };
 pub use schema::{

@@ -1061,9 +1061,17 @@ pub async fn run_reasoning_eval(
 
     let cpu_before: ProcessCpuMetrics = sample_process_cpu();
     let warm_tok = cancel.begin_task(Some("eval:warm_up"));
+    let warm_summary = ReasoningContext::from_session_context(
+        &TaskContext::default(),
+        registry,
+        &workflows,
+        None,
+        None,
+        None,
+    );
     let startup_start = Instant::now();
     provider
-        .warm_up(&warm_tok)
+        .warm_up_with_summary(&warm_summary, &warm_tok)
         .await
         .map_err(|e| format!("provider warmup/startup failed: {e}"))?;
     let cold_start_ms = startup_start.elapsed().as_secs_f64() * 1000.0;

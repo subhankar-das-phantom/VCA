@@ -1028,4 +1028,160 @@ mod win_tests {
         let _ = platform.close_window(win.hwnd);
         drop(kill_guard);
     }
+
+    #[tokio::test]
+    #[ignore = "Requires live Windows desktop to capture Notepad window and run Windows.Media.Ocr"]
+    async fn live_windows_capture_ocr_and_uia_bounding_rect_integration() {
+        use std::time::Duration;
+        use vca::automation::platform::{PlatformAutomation, UiaSearchOptions, WindowQuery};
+        use vca::execution::cancellation::CancellationController;
+        use vca::perception::{
+            OcrLimits, PerceptionTargetMeta, ScreenRect, find_ocr_target_candidates,
+            fuse_uia_and_ocr, quarantine_ocr_result,
+        };
+
+        let apps_cfg = ApplicationsConfig {
+            applications: built_in_app_defaults(),
+            folders: BTreeMap::new(),
+        };
+        let discovered = discover_applications(&apps_cfg.applications);
+        let registry = ApplicationRegistry::from_config(&apps_cfg, &discovered);
+
+        let platform = Arc::new(NativePlatform::new());
+        let app = registry
+            .resolve_app("notepad")
+            .expect("Notepad must be discovered for live Cycle 3 OCR test");
+        let exe = app.executable.as_ref().expect("notepad.exe path");
+
+        let launched = platform.launch_application(exe, &[]).unwrap();
+        let query = WindowQuery {
+            app_id: "notepad".to_string(),
+            process_names: vec!["notepad.exe".to_string(), "Notepad.exe".to_string()],
+            title_contains: vec!["Notepad".to_string()],
+            pid: launched.pid,
+        };
+
+        struct KillPidGuard(Option<u32>);
+        impl Drop for KillPidGuard {
+            fn drop(&mut self) {
+                if let Some(pid) = self.0.take() {
+                    let _ = std::process::Command::new("taskkill")
+                        .args(["/PID", &pid.to_string(), "/F"])
+                        .output();
+                }
+            }
+        }
+        let mut kill_guard = KillPidGuard(launched.pid);
+
+        let mut win = None;
+        for _ in 0..30 {
+            if let Ok(Some(w)) = platform.find_window(&query) {
+                win = Some(w);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let win = win.expect("live Notepad window should appear");
+        if kill_guard.0.is_none() {
+            kill_guard.0 = Some(win.pid);
+        }
+
+        let bounds = platform
+            .window_bounds(win.hwnd)
+            .expect("window_bounds should succeed")
+            .expect("live Notepad must report non-empty ScreenRect");
+        assert!(!bounds.is_empty());
+
+        let cancel = CancellationController::new();
+        let tok = cancel.begin_task(None);
+        let uia = platform
+            .uia_backend()
+            .expect("Windows UIA backend available");
+        let controls = uia
+            .discover_interactive_controls(win.hwnd, &UiaSearchOptions::default(), Some(&tok))
+            .expect("UIA interactive discovery should succeed");
+        let rect_count = controls
+            .iter()
+            .filter(|c| c.bounding_rect.is_some_and(|r| !r.is_empty()))
+            .count();
+        assert!(
+            rect_count > 0,
+            "live Notepad UIA controls should include at least one non-empty bounding_rect"
+        );
+
+        // Allow WinUI 3 XAML surface to finish initial composition frame.
+        let _ = platform.focus_window(win.hwnd);
+        tokio::time::sleep(Duration::from_millis(600)).await;
+
+        let t_cap = std::time::Instant::now();
+        let frame = platform
+            .capture_window_for_ocr(&win, None, &OcrLimits::default(), Some(&tok))
+            .expect("live GDI PrintWindow/BitBlt capture of Notepad must succeed");
+        let cap_ms = t_cap.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(frame.window_hwnd, Some(win.hwnd));
+        assert!(frame.width > 0 && frame.height > 0);
+        assert!(frame.bgra_pixels.len() <= OcrLimits::default().max_buffer_bytes);
+
+        let ocr = platform
+            .ocr_backend()
+            .expect("Windows.Media.Ocr backend must be available");
+        let t_ocr = std::time::Instant::now();
+        let ocr_res = ocr
+            .recognize_frame(&frame, &OcrLimits::default(), Some(&tok))
+            .expect("Windows.Media.Ocr recognition on live Notepad frame must succeed");
+        let ocr_ms = t_ocr.elapsed().as_secs_f64() * 1000.0;
+        let q_ocr = quarantine_ocr_result(&ocr_res);
+        println!(
+            "Live Notepad OCR sample: lines={} sample='{}'",
+            ocr_res.lines.len(),
+            ocr_res.text.lines().take(3).collect::<Vec<_>>().join(" | ")
+        );
+        assert!(
+            !q_ocr.as_escaped_body().is_empty() && !ocr_res.lines.is_empty(),
+            "live Notepad window OCR must recognize visible text lines"
+        );
+
+        let uia_snippets = uia
+            .inspect_window_text(win.hwnd, 1500, &UiaSearchOptions::default(), Some(&tok))
+            .unwrap_or_default();
+        let fused = fuse_uia_and_ocr(
+            PerceptionTargetMeta {
+                window_hwnd: Some(win.hwnd),
+                window_title: &win.title,
+                process_name: &win.process_name,
+            },
+            &uia_snippets,
+            &controls,
+            Some(&ocr_res),
+            2000,
+            cap_ms + ocr_ms,
+        );
+        assert!(!fused.quarantined.as_escaped_body().is_empty());
+
+        // Candidate lookup inside verified bounds works and out-of-window bounds are excluded.
+        let _ = find_ocr_target_candidates(&ocr_res, "File", Some(&bounds));
+        let offscreen = ScreenRect::new(-9999, -9999, 10, 10);
+        assert!(find_ocr_target_candidates(&ocr_res, "File", Some(&offscreen)).is_empty());
+
+        // Off-window coordinate clicks must always be rejected cleanly without clicking.
+        assert!(
+            platform
+                .click_screen_point(-9999, -9999, Some(win.hwnd))
+                .is_err()
+        );
+
+        println!(
+            "Live Cycle 3 OCR/UIA verified: hwnd={} bounds={:?} uia_rects={} capture_ms={:.2} ocr_ms={:.2} ocr_lines={} fused_len={}",
+            win.hwnd,
+            bounds,
+            rect_count,
+            cap_ms,
+            ocr_ms,
+            ocr_res.lines.len(),
+            fused.quarantined.as_escaped_body().len()
+        );
+
+        let _ = platform.close_window(win.hwnd);
+        drop(kill_guard);
+    }
 }

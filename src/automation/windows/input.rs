@@ -2,7 +2,7 @@ use crate::automation::platform::{AutomationError, WindowInfo, WindowQuery};
 use crate::automation::windows::window::{foreground_window, is_current_process_elevated};
 use crate::automation::windows::{from_wide_slice, to_wide_null};
 use crate::execution::action::{KeyChord, KeyCode, Modifier};
-use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
+use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND, RECT};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
     SetClipboardData,
@@ -12,10 +12,15 @@ use windows::Win32::System::Memory::{
 };
 use windows::Win32::System::Ole::CF_UNICODETEXT;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, SendInput,
-    VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_HOME,
-    VK_LEFT, VK_LWIN, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB,
-    VK_UP,
+    INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE,
+    MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE,
+    MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT, SendInput, VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DELETE,
+    VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_HOME, VK_LEFT, VK_LWIN, VK_MENU, VK_NEXT, VK_PRIOR,
+    VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetSystemMetrics, GetWindowRect, IsWindow, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
 };
 
 fn window_display_label(win: &WindowInfo) -> String {
@@ -192,6 +197,123 @@ pub fn press_key(
     }
 
     dispatch_send_input(&inputs)
+}
+
+/// Converts a physical virtual-screen coordinate `(x, y)` into `MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK`
+/// normalized `[0..=65535]` units, rejecting coordinates outside `[vx..vx+vw, vy..vy+vh)`.
+pub(crate) fn compute_virtual_desktop_mouse_coords(
+    x: i32,
+    y: i32,
+    vx: i32,
+    vy: i32,
+    vw: i32,
+    vh: i32,
+) -> Result<(i32, i32), AutomationError> {
+    if vw <= 1 || vh <= 1 {
+        return Err(AutomationError::NativeFailure {
+            op: "click_screen_point",
+            detail: format!("invalid virtual desktop dimensions {vw}x{vh}"),
+        });
+    }
+    let v_right = i64::from(vx) + i64::from(vw);
+    let v_bottom = i64::from(vy) + i64::from(vh);
+    if i64::from(x) < i64::from(vx)
+        || i64::from(x) >= v_right
+        || i64::from(y) < i64::from(vy)
+        || i64::from(y) >= v_bottom
+    {
+        return Err(AutomationError::NativeFailure {
+            op: "click_screen_point",
+            detail: format!(
+                "target coordinate ({x}, {y}) is outside virtual desktop bounds ({vx},{vy} {vw}x{vh})"
+            ),
+        });
+    }
+    let span_x = i64::from(vw - 1).max(1);
+    let span_y = i64::from(vh - 1).max(1);
+    let norm_x = ((i64::from(x) - i64::from(vx)) * 65_535 + span_x / 2) / span_x;
+    let norm_y = ((i64::from(y) - i64::from(vy)) * 65_535 + span_y / 2) / span_y;
+    Ok((
+        norm_x.clamp(0, 65_535) as i32,
+        norm_y.clamp(0, 65_535) as i32,
+    ))
+}
+
+/// Verifies foreground window identity, elevation (UIPI), and live `GetWindowRect` containment,
+/// then dispatches a left mouse click at physical screen coordinates `(x, y)` via virtual-desktop `SendInput`.
+pub fn click_screen_point(
+    x: i32,
+    y: i32,
+    expected_hwnd: Option<isize>,
+) -> Result<(), AutomationError> {
+    let fg = verify_foreground_and_pid(None)?;
+    if let Some(hwnd) = expected_hwnd
+        && fg.hwnd != hwnd
+    {
+        return Err(AutomationError::WrongForegroundWindow {
+            expected: format!("hwnd {hwnd}"),
+            actual: format!("hwnd {} ({})", fg.hwnd, fg.title),
+        });
+    }
+
+    let raw_hwnd = HWND(fg.hwnd as *mut core::ffi::c_void);
+    if !unsafe { IsWindow(Some(raw_hwnd)) }.as_bool() {
+        return Err(AutomationError::WindowNotFound(format!(
+            "target hwnd {} no longer valid before click",
+            fg.hwnd
+        )));
+    }
+
+    let mut rect = RECT::default();
+    unsafe { GetWindowRect(raw_hwnd, &mut rect) }.map_err(|err| {
+        AutomationError::NativeFailure {
+            op: "GetWindowRect(click_screen_point)",
+            detail: err.to_string(),
+        }
+    })?;
+    if x < rect.left || x >= rect.right || y < rect.top || y >= rect.bottom {
+        return Err(AutomationError::NativeFailure {
+            op: "click_screen_point",
+            detail: format!(
+                "target coordinate ({x}, {y}) is outside live window bounds [{},{}..{},{}]",
+                rect.left, rect.top, rect.right, rect.bottom
+            ),
+        });
+    }
+
+    let vx = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
+    let vy = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
+    let vw = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) };
+    let vh = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) };
+    let (nx, ny) = compute_virtual_desktop_mouse_coords(x, y, vx, vy, vw, vh)?;
+
+    let abs_flags = MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+    let inputs = [
+        mouse_input(nx, ny, MOUSEEVENTF_MOVE | abs_flags),
+        mouse_input(nx, ny, MOUSEEVENTF_LEFTDOWN | abs_flags),
+        mouse_input(nx, ny, MOUSEEVENTF_LEFTUP | abs_flags),
+    ];
+    dispatch_send_input(&inputs)
+}
+
+fn mouse_input(
+    dx: i32,
+    dy: i32,
+    flags: windows::Win32::UI::Input::KeyboardAndMouse::MOUSE_EVENT_FLAGS,
+) -> INPUT {
+    INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx,
+                dy,
+                mouseData: 0,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    }
 }
 
 fn dispatch_send_input(inputs: &[INPUT]) -> Result<(), AutomationError> {
@@ -601,5 +723,26 @@ mod tests {
             decode_clipboard_utf16_bytes(&encoded, 200),
             "• Point 1\r\n• Point 2 — ok"
         );
+    }
+
+    #[test]
+    fn compute_virtual_desktop_mouse_coords_handles_primary_and_negative_secondary_monitor() {
+        use crate::automation::windows::input::compute_virtual_desktop_mouse_coords;
+        // Primary 1920x1080 top-left & center.
+        let (x0, y0) = compute_virtual_desktop_mouse_coords(0, 0, 0, 0, 1920, 1080).unwrap();
+        assert_eq!((x0, y0), (0, 0));
+        let (xc, yc) = compute_virtual_desktop_mouse_coords(960, 540, 0, 0, 1920, 1080).unwrap();
+        assert!((32750..=32820).contains(&xc));
+        assert!((32750..=32820).contains(&yc));
+
+        // Dual monitor: left secondary 1920x1080 at x=-1920, primary 2560x1440 at 150% DPI (vw=4480, vh=1440).
+        let (sx, sy) =
+            compute_virtual_desktop_mouse_coords(-960, 540, -1920, 0, 4480, 1440).unwrap();
+        assert!((14000..=14100).contains(&sx));
+        assert!((24500..=24650).contains(&sy));
+
+        // Coordinates outside virtual screen bounds must be rejected cleanly.
+        assert!(compute_virtual_desktop_mouse_coords(-2000, 100, -1920, 0, 4480, 1440).is_err());
+        assert!(compute_virtual_desktop_mouse_coords(3000, 100, -1920, 0, 4480, 1440).is_err());
     }
 }

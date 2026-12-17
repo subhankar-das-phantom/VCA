@@ -304,6 +304,10 @@ pub enum ActionKind {
         path: PathBuf,
         timeout_ms: u64,
     },
+    PrepareSummaryInApp {
+        target_app_id: String,
+        max_points: usize,
+    },
     ReadSelectedText {
         max_chars: usize,
     },

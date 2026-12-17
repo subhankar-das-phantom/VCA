@@ -1245,6 +1245,7 @@ fn element_to_descriptor(
         selection_state: None,
         toggle_state: None,
         expand_state: None,
+        bounding_rect: None,
     }
 }
 

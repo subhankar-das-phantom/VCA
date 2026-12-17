@@ -2732,6 +2732,16 @@ fn extract_interactive_control_info(
         keyboard_focus: base.editable.is_keyboard_focusable || base.editable.has_keyboard_focus,
     };
 
+    let bounding_rect = elem.get_bounding_rectangle().ok().and_then(|r| {
+        let sr = crate::perception::ScreenRect::from_ltrb(
+            r.get_left(),
+            r.get_top(),
+            r.get_right(),
+            r.get_bottom(),
+        );
+        (!sr.is_empty()).then_some(sr)
+    });
+
     InteractiveControlInfo {
         name: base.editable.name,
         automation_id: base.editable.automation_id,
@@ -2750,6 +2760,7 @@ fn extract_interactive_control_info(
         selection_state,
         toggle_state,
         expand_state,
+        bounding_rect,
         hwnd: base.editable.hwnd,
         pid: base.editable.pid,
         runtime_id: base.editable.runtime_id,

@@ -317,6 +317,11 @@ impl WorkflowCoordinator {
         self.resumable_plan = None;
     }
 
+    pub fn clear_task_state(&mut self) {
+        self.resumable_plan = None;
+        self.last_failed_plan = None;
+    }
+
     /// Marks `workflow_id` as superseded so its stale steps can never be resumed via `Continue`.
     pub fn mark_superseded(&mut self, workflow_id: WorkflowId) {
         self.record_superseded_id(workflow_id);

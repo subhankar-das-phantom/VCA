@@ -2,6 +2,7 @@ use crate::execution::action::{
     ExpandDesiredState, KeyChord, ScrollDirection, ToggleDesiredState, WindowLayoutOp,
 };
 use crate::execution::cancellation::TaskToken;
+use crate::perception::{CapturedFrame, OcrError, OcrLimits, ScreenOcrBackend, ScreenRect};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
@@ -188,6 +189,7 @@ pub struct InteractiveControlInfo {
     pub selection_state: Option<bool>,
     pub toggle_state: Option<bool>,
     pub expand_state: Option<bool>,
+    pub bounding_rect: Option<ScreenRect>,
     pub hwnd: isize,
     pub pid: u32,
     pub runtime_id: Vec<i32>,
@@ -218,6 +220,7 @@ impl InteractiveControlInfo {
             selection_state: None,
             toggle_state: None,
             expand_state: None,
+            bounding_rect: None,
             hwnd: ctrl.hwnd,
             pid: ctrl.pid,
             runtime_id: ctrl.runtime_id.clone(),
@@ -380,6 +383,29 @@ pub trait PlatformAutomation: Send + Sync {
     fn uia_backend(&self) -> Option<&dyn UiAutomationBackend> {
         None
     }
+
+    /// Returns an optional strictly local OCR engine (lazy-initialized on demand).
+    fn ocr_backend(&self) -> Option<&dyn ScreenOcrBackend> {
+        None
+    }
+
+    /// Explicitly captures a single non-elevated visible window (or bounded sub-region) for local OCR.
+    fn capture_window_for_ocr(
+        &self,
+        _win: &WindowInfo,
+        _region: Option<ScreenRect>,
+        _limits: &OcrLimits,
+        _token: Option<&TaskToken>,
+    ) -> Result<CapturedFrame, OcrError> {
+        Err(OcrError::InitFailed(
+            "window screenshot capture not supported on this backend".to_string(),
+        ))
+    }
+
+    /// Queries the live screen bounding rectangle of `hwnd` if visible.
+    fn window_bounds(&self, _hwnd: isize) -> Result<Option<ScreenRect>, AutomationError> {
+        Ok(None)
+    }
     /// Launches an executable with optional arguments and returns immediately.
     fn launch_application(
         &self,
@@ -451,5 +477,20 @@ pub trait PlatformAutomation: Send + Sync {
     fn write_clipboard_text(&self, text: &str) -> Result<(), AutomationError> {
         let _ = text;
         Ok(())
+    }
+
+    /// Clicks a verified physical screen coordinate `(x, y)` inside an active non-elevated window
+    /// after validating foreground identity and containment (fallback only when UIA/CDP cannot act).
+    fn click_screen_point(
+        &self,
+        x: i32,
+        y: i32,
+        expected_hwnd: Option<isize>,
+    ) -> Result<(), AutomationError> {
+        let _ = (x, y, expected_hwnd);
+        Err(AutomationError::NativeFailure {
+            op: "click_screen_point",
+            detail: "screen coordinate mouse click not supported on this backend".to_string(),
+        })
     }
 }

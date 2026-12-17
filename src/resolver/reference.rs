@@ -65,6 +65,7 @@ impl ReferenceResolver {
             }
             ParsedIntent::DictationText(_)
             | ParsedIntent::ContinueLastTask
+            | ParsedIntent::ClearContext { .. }
             | ParsedIntent::Unresolved { .. } => ResolutionResult::NotFound,
         }
     }
@@ -107,8 +108,179 @@ pub fn resolve_reference(
             raw_target,
         } => resolve_target_pronoun(action_hint.as_deref(), raw_target, context, default_browser),
         ReferenceKind::SummarizeLast => resolve_summarize_last(context, default_browser),
+        ReferenceKind::ReadLast => resolve_read_last(context, default_browser),
         ReferenceKind::CopyPoints => resolve_copy_points(context),
+        ReferenceKind::CopyCommands => resolve_copy_commands(context),
+        ReferenceKind::FindInContent { query } => {
+            resolve_find_in_content(query, context, default_browser)
+        }
     }
+}
+
+fn resolve_read_last(
+    context: &TaskContext,
+    default_browser: &str,
+) -> ResolutionResult<ResolvedCommand> {
+    let last_app = context.last_app().unwrap_or("");
+    if context.active_browser.is_some() || is_browser_id(last_app) {
+        let browser = context.preferred_browser(default_browser);
+        return ResolutionResult::Resolved(ResolvedCommand {
+            actions: vec![ActionKind::ReadPage { max_chars: 4000 }],
+            supersedes_active: false,
+            summary: format!("read active {browser} page"),
+            clarified_browser: None,
+            clarified_destination: None,
+        });
+    }
+    ResolutionResult::Resolved(ResolvedCommand {
+        actions: vec![ActionKind::ReadActiveWindow {
+            max_chars: 4000,
+            focus_query: None,
+        }],
+        supersedes_active: false,
+        summary: "read active window content".to_string(),
+        clarified_browser: None,
+        clarified_destination: None,
+    })
+}
+
+fn resolve_copy_commands(context: &TaskContext) -> ResolutionResult<ResolvedCommand> {
+    if let Some(ref snap) = context.last_extracted_content {
+        if !snap.extracted_commands.is_empty() {
+            return ResolutionResult::Resolved(ResolvedCommand {
+                actions: vec![ActionKind::WriteClipboard {
+                    text: snap.extracted_commands.join("\r\n"),
+                }],
+                supersedes_active: false,
+                summary: format!(
+                    "copy {} command(s) from {}",
+                    snap.extracted_commands.len(),
+                    snap.source_label
+                ),
+                clarified_browser: None,
+                clarified_destination: None,
+            });
+        }
+        return ResolutionResult::NeedsClarification(format!(
+            "No CLI or installation commands were found in {} to copy.",
+            snap.source_label
+        ));
+    }
+    if let Ok(ctrl_c) = crate::execution::action::KeyChord::parse("Ctrl+C") {
+        return ResolutionResult::Resolved(ResolvedCommand {
+            actions: vec![ActionKind::PressKey {
+                chord: ctrl_c,
+                expected_app_id: context.active_app.clone(),
+            }],
+            supersedes_active: false,
+            summary: "copy active selection".to_string(),
+            clarified_browser: None,
+            clarified_destination: None,
+        });
+    }
+    ResolutionResult::NotFound
+}
+
+fn resolve_find_in_content(
+    query: &str,
+    context: &TaskContext,
+    default_browser: &str,
+) -> ResolutionResult<ResolvedCommand> {
+    if let Some(ref snap) = context.last_extracted_content {
+        let matched = extract_matching_content_lines(snap, query);
+        if !matched.is_empty() {
+            return ResolutionResult::Resolved(ResolvedCommand {
+                actions: vec![ActionKind::ReportContextSummary {
+                    source_label: format!("{} [{}]", snap.source_label, query),
+                    summary: matched,
+                }],
+                supersedes_active: false,
+                summary: format!("find '{}' in {}", query, snap.source_label),
+                clarified_browser: None,
+                clarified_destination: None,
+            });
+        }
+    }
+
+    let last_app = context.last_app().unwrap_or("");
+    if context.active_browser.is_some() || is_browser_id(last_app) {
+        let browser = context.preferred_browser(default_browser);
+        return ResolutionResult::Resolved(ResolvedCommand {
+            actions: vec![ActionKind::ReadPage { max_chars: 6000 }],
+            supersedes_active: false,
+            summary: format!("inspect active {browser} page for '{query}'"),
+            clarified_browser: None,
+            clarified_destination: None,
+        });
+    }
+    ResolutionResult::Resolved(ResolvedCommand {
+        actions: vec![ActionKind::ReadActiveWindow {
+            max_chars: 4000,
+            focus_query: Some(query.to_string()),
+        }],
+        supersedes_active: false,
+        summary: format!("search active window for '{query}'"),
+        clarified_browser: None,
+        clarified_destination: None,
+    })
+}
+
+fn extract_matching_content_lines(
+    snap: &crate::conversation::ExtractedContentSnapshot,
+    query: &str,
+) -> String {
+    let stopwords = [
+        "the",
+        "a",
+        "an",
+        "for",
+        "of",
+        "on",
+        "in",
+        "to",
+        "instructions",
+        "steps",
+        "section",
+    ];
+    let mut terms: Vec<String> = query
+        .to_ascii_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty() && !stopwords.contains(t))
+        .map(|t| {
+            if t == "installation" {
+                "install".to_string()
+            } else {
+                t.to_string()
+            }
+        })
+        .collect();
+    if terms.is_empty() {
+        terms.push(query.trim().to_ascii_lowercase());
+    }
+    let wants_commands = query.to_ascii_lowercase().contains("install")
+        || query.to_ascii_lowercase().contains("command");
+
+    let mut matched = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for line in snap.sanitized_body.lines() {
+        let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let low = t.to_ascii_lowercase();
+        if terms.iter().any(|term| low.contains(term.as_str())) && seen.insert(low) {
+            matched.push(t.to_string());
+        }
+    }
+    if wants_commands {
+        for cmd in &snap.extracted_commands {
+            let low = cmd.to_ascii_lowercase();
+            if seen.insert(low) {
+                matched.push(cmd.clone());
+            }
+        }
+    }
+    matched.into_iter().take(6).collect::<Vec<_>>().join(" | ")
 }
 
 fn resolve_summarize_last(
@@ -1461,7 +1633,8 @@ mod tests {
                 "Ownership prevents data races at compile time".to_string(),
                 "Borrow checker verifies lifetimes safely".to_string(),
             ],
-            sanitized_body: "Ownership prevents data races at compile time.".to_string(),
+            extracted_commands: vec!["rustup update stable".to_string()],
+            sanitized_body: "Install Rust: curl --proto '=https' -sSf https://sh.rustup.rs | sh\nrustup update stable".to_string(),
             has_injection_signals: false,
         });
 
@@ -1488,6 +1661,40 @@ mod tests {
                 }],
                 supersedes_active: false,
                 summary: "copy 2 key point(s) from page 'The Rust Programming Language'".to_string(),
+                clarified_browser: None,
+                clarified_destination: None,
+            })
+        );
+
+        assert_eq!(
+            resolve_reference(
+                &ReferenceKind::FindInContent {
+                    query: "installation instructions".to_string()
+                },
+                &ctx,
+                &reg,
+                "chrome"
+            ),
+            ResolutionResult::Resolved(ResolvedCommand {
+                actions: vec![ActionKind::ReportContextSummary {
+                    source_label: "page 'The Rust Programming Language' [installation instructions]".to_string(),
+                    summary: "Install Rust: curl --proto '=https' -sSf https://sh.rustup.rs | sh | rustup update stable".to_string(),
+                }],
+                supersedes_active: false,
+                summary: "find 'installation instructions' in page 'The Rust Programming Language'".to_string(),
+                clarified_browser: None,
+                clarified_destination: None,
+            })
+        );
+
+        assert_eq!(
+            resolve_reference(&ReferenceKind::CopyCommands, &ctx, &reg, "chrome"),
+            ResolutionResult::Resolved(ResolvedCommand {
+                actions: vec![ActionKind::WriteClipboard {
+                    text: "rustup update stable".to_string(),
+                }],
+                supersedes_active: false,
+                summary: "copy 1 command(s) from page 'The Rust Programming Language'".to_string(),
                 clarified_browser: None,
                 clarified_destination: None,
             })
