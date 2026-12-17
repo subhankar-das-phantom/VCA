@@ -140,6 +140,13 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
             .swap(false, std::sync::atomic::Ordering::SeqCst)
     }
 
+    /// Returns whether the connected browser transport currently targets an incognito tab (non-blocking).
+    pub fn browser_active_tab_incognito(&self) -> bool {
+        self.browser
+            .as_ref()
+            .is_some_and(|b| b.try_is_active_tab_incognito())
+    }
+
     fn clear_extracted_content(&self) {
         self.last_read_was_incognito
             .store(true, std::sync::atomic::Ordering::SeqCst);

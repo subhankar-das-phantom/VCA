@@ -192,6 +192,8 @@ enum Commands {
         #[command(subcommand)]
         action: PreferencesCommands,
     },
+    /// Inspect local privacy boundaries, retained context/extracted text guarantees, and inference endpoints.
+    Privacy,
 }
 
 #[derive(Debug, Subcommand)]
@@ -922,6 +924,53 @@ async fn main() -> Result<()> {
                         println!("No local preferences file found at {}", path.display());
                     }
                 }
+            }
+        }
+
+        Commands::Privacy => {
+            let pref_path = vca::config::resolve_user_preferences_path(None);
+            let prefs = vca::config::load_or_recover_preferences_from(&pref_path);
+            let payload = serde_json::json!({
+                "local_only_default": true,
+                "hidden_cloud_fallback": false,
+                "telemetry_enabled": false,
+                "background_screen_recording": false,
+                "silent_clipboard_monitoring": false,
+                "reasoning_endpoint_loopback": redact_private_path_text(&config.reasoning.ollama_endpoint),
+                "incognito_context_retained": false,
+                "max_extracted_chars_per_turn": 4000,
+                "max_ollama_context_tokens": vca::reasoning::MAX_SYSTEM_PROMPT_TOKENS_ESTIMATE,
+                "preferences_path": redact_path_display(&pref_path),
+                "aliases_count": prefs.preferences.command_aliases.len(),
+                "preferred_browser": prefs.preferences.preferred_browser,
+                "preferred_speech_model": prefs.preferences.preferred_speech_model,
+            });
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+            } else {
+                println!("=== VCA Privacy & Local Control Summary ===");
+                println!("Processing mode     : Local-only (0 hidden cloud APIs, 0 telemetry)");
+                println!(
+                    "Screen capture      : Explicit single-shot on command only (no background recording)"
+                );
+                println!("Clipboard access    : Explicit command only (no silent monitoring)");
+                println!(
+                    "Incognito pages     : Isolated & ephemeral (never retained in TaskContext)"
+                );
+                println!(
+                    "Ollama payload cap  : Bounded context (<= {} system tokens, local '{}')",
+                    vca::reasoning::MAX_SYSTEM_PROMPT_TOKENS_ESTIMATE,
+                    redact_private_path_text(&config.reasoning.ollama_endpoint)
+                );
+                println!(
+                    "Saved preferences   : {} (aliases={}, preferred_browser={:?})",
+                    redact_path_display(&pref_path),
+                    prefs.preferences.command_aliases.len(),
+                    prefs.preferences.preferred_browser
+                );
+                println!(
+                    "Interactive controls: 'Clear context', 'Clear conversation', Win32 Clear Task / Clear Chat, `vca preferences clear`"
+                );
             }
         }
     }

@@ -163,6 +163,17 @@ impl BrowserController {
             && guard.active_tab_incognito
     }
 
+    /// Non-blocking snapshot check for UI/privacy status reporting.
+    pub fn try_is_active_tab_incognito(&self) -> bool {
+        self.state.try_lock().ok().is_some_and(|guard| {
+            guard
+                .transport
+                .as_ref()
+                .is_some_and(|t| t.connection_state() == BrowserConnectionState::Connected)
+                && guard.active_tab_incognito
+        })
+    }
+
     /// Connects or refreshes an active CDP session for standalone page actions (reading, typing,
     /// clicking, scrolling) without launching a duplicate managed browser or blocking on TCP.
     pub async fn connect_for_page_action(
@@ -1205,9 +1216,27 @@ impl BrowserController {
         max_chars: usize,
         token: &TaskToken,
     ) -> Result<(BrowserOperationResult, QuarantinedText), BrowserError> {
-        let mut guard = self.state.lock().await;
-        let (transport, session_id, target) = snapshot_session(&mut guard)?;
-        let incognito = guard.active_tab_incognito;
+        let (transport, session_id, target, cached_incognito) = {
+            let mut guard = self.state.lock().await;
+            let (transport, session_id, target) = snapshot_session(&mut guard)?;
+            (transport, session_id, target, guard.active_tab_incognito)
+        };
+        let refreshed_incog =
+            match crate::browser::targets::BrowserTargetManager::new(Arc::clone(&transport))
+                .list_targets(Some(token), self.op_timeout.min(Duration::from_millis(800)))
+                .await
+            {
+                Ok(targets) => targets
+                    .into_iter()
+                    .find(|t| t.identity.target_id == target.target_id)
+                    .map(|t| t.incognito),
+                Err(_) => None,
+            };
+        let incognito = refreshed_incog.unwrap_or(cached_incognito);
+        if let Some(incog) = refreshed_incog {
+            let mut guard = self.state.lock().await;
+            guard.active_tab_incognito = incog;
+        }
         let discovery = BrowserElementDiscovery::new(transport);
         let raw = discovery
             .read_page_text(Some(&session_id), max_chars, Some(token), self.op_timeout)

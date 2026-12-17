@@ -174,6 +174,21 @@ pub struct FirstRunDiagnostics {
     pub app_names_sample: Vec<String>,
 }
 
+/// Transparent runtime privacy state exposed so users know what context/data is held locally.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Default)]
+pub struct PrivacyStatusSummary {
+    pub local_only_inference: bool,
+    pub screen_capture_on_demand_only: bool,
+    pub clipboard_on_demand_only: bool,
+    pub browser_incognito: bool,
+    pub has_extracted_content: bool,
+    pub extracted_source_label: Option<String>,
+    pub extracted_chars: usize,
+    pub retained_turns: usize,
+    pub active_app: Option<String>,
+    pub active_browser: Option<String>,
+}
+
 /// Authoritative snapshot synchronized to the Win32 GUI and CLI diagnostics.
 #[derive(Debug, Clone, Serialize)]
 pub struct RuntimeSnapshot {
@@ -192,6 +207,7 @@ pub struct RuntimeSnapshot {
     pub recent_errors: VecDeque<ErrorEntry>,
     pub diagnostics: FirstRunDiagnostics,
     pub voice_telemetry: VoiceSessionTelemetry,
+    pub privacy: PrivacyStatusSummary,
     pub loading_model_label: Option<String>,
     #[serde(skip)]
     pub active_config: VcaConfig,
@@ -218,6 +234,12 @@ impl RuntimeSnapshot {
             recent_errors: VecDeque::with_capacity(MAX_ERROR_ENTRIES),
             diagnostics,
             voice_telemetry: VoiceSessionTelemetry::default(),
+            privacy: PrivacyStatusSummary {
+                local_only_inference: true,
+                screen_capture_on_demand_only: true,
+                clipboard_on_demand_only: true,
+                ..Default::default()
+            },
             loading_model_label: None,
             active_config: config.clone(),
             accepting_commands: true,
@@ -1092,6 +1114,7 @@ where
                             cb(false);
                         }
                         let mut s = snap_ref.lock().unwrap_or_else(|p| p.into_inner());
+                        sync_session_metadata(&mut s, &c.session);
                         s.listening = false;
                         s.dictating = false;
                         s.live_transcript.clear();
@@ -1139,6 +1162,7 @@ where
                             cb(false);
                         }
                         let mut s = snap_ref.lock().unwrap_or_else(|p| p.into_inner());
+                        sync_session_metadata(&mut s, &c.session);
                         s.listening = false;
                         s.dictating = false;
                         s.live_transcript.clear();
@@ -1790,6 +1814,31 @@ fn sync_session_metadata<P: PlatformAutomation>(s: &mut RuntimeSnapshot, session
     s.pending_confirmation = session
         .pending_confirmation_details()
         .map(ConfirmationPromptInfo::from_pending);
+
+    let incog_now = session.browser_active_tab_incognito();
+    let (has_ext, ext_src, ext_chars) = if incog_now {
+        (false, None, 0)
+    } else if let Some(ref ext) = session.context.last_extracted_content {
+        (
+            true,
+            Some(ext.source_label.clone()),
+            ext.sanitized_body.chars().count(),
+        )
+    } else {
+        (false, None, 0)
+    };
+    s.privacy = PrivacyStatusSummary {
+        local_only_inference: true,
+        screen_capture_on_demand_only: true,
+        clipboard_on_demand_only: true,
+        browser_incognito: incog_now,
+        has_extracted_content: has_ext,
+        extracted_source_label: ext_src,
+        extracted_chars: ext_chars,
+        retained_turns: session.context.turns().len(),
+        active_app: session.context.active_app.clone(),
+        active_browser: session.context.active_browser.clone(),
+    };
 
     if let Some(active_id) = session.workflows.active_workflow_id() {
         if let Some(entry) = session

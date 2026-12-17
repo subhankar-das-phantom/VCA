@@ -243,6 +243,11 @@ impl<P: PlatformAutomation> VcaSession<P> {
             .map(|p| p.summary.as_str())
     }
 
+    /// Returns whether the active browser tab in this session is incognito (non-blocking).
+    pub fn browser_active_tab_incognito(&self) -> bool {
+        self.engine.browser_active_tab_incognito()
+    }
+
     /// Returns the original `TaskToken` bound to the pending confirmation, if any.
     pub fn pending_confirmation_token(&self) -> Option<TaskToken> {
         self.pending_confirmation

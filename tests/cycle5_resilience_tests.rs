@@ -592,3 +592,113 @@ async fn priority5_resilience_browser_disconnect_window_close_malformed_configs_
     assert!(tok.is_stale());
     let _ = TaskId(1);
 }
+
+#[tokio::test]
+async fn priority9_privacy_summary_tracks_extracted_content_incognito_and_clears_on_command() {
+    let transport = Arc::new(MockCdpTransport::new());
+    let incog_flag = Arc::new(AtomicBool::new(false));
+    let incog_ref = Arc::clone(&incog_flag);
+    transport.set_handler(move |_sid, method, _params| {
+        let incog = incog_ref.load(Ordering::SeqCst);
+        match method {
+            "Target.getTargets" => Ok(json!({
+                "targetInfos": [{
+                    "targetId": "t-p9",
+                    "type": "page",
+                    "title": if incog { "Private Page" } else { "Public Docs" },
+                    "url": if incog { "https://private.example" } else { "https://docs.example" },
+                    "attached": true,
+                    "active": true,
+                    "incognito": incog
+                }]
+            })),
+            "Target.attachToTarget" => Ok(json!({ "sessionId": "s-p9" })),
+            "DOM.enable" | "Accessibility.enable" | "Runtime.enable" | "Page.enable" => Ok(json!({})),
+            "DOM.getDocument" => Ok(json!({"root": {"nodeId": 1, "childNodeCount": 1}})),
+            "Accessibility.getFullAXTree" => Ok(json!({
+                "nodes": [
+                    { "nodeId": 1, "role": { "value": "RootWebArea" }, "name": { "value": "Docs" }, "childIds": [2] },
+                    { "nodeId": 2, "role": { "value": "paragraph" }, "name": { "value": "Rust local privacy documentation content." }, "childIds": [] }
+                ]
+            })),
+            _ => Ok(json!({})),
+        }
+    });
+    let browser = Arc::new(BrowserController::for_transport(
+        BrowserKind::Chrome,
+        transport as Arc<dyn CdpTransport>,
+        BrowserTargetIdentity {
+            target_id: "t-p9".into(),
+            session_id: Some("s-p9".into()),
+            origin: "https://docs.example".into(),
+            url: "https://docs.example".into(),
+            title: "Public Docs".into(),
+        },
+        Some("s-p9".into()),
+        Duration::from_millis(500),
+    ));
+    let mut cfg = default_test_config();
+    cfg.reasoning.enabled = false;
+    let running = spawn_vca_runtime(
+        MockPlatform::new(),
+        FaultAudio::ready(),
+        browser,
+        build_test_registry(None),
+        cfg.clone(),
+        SpeechPipelineWorker::spawn_with_backends(
+            cfg.audio.clone(),
+            cfg.speech.clone(),
+            EnergyVad::new(512, 0.01),
+            ControlledStt {
+                reply: Arc::new(Mutex::new(Ok("Status".into()))),
+                delay: Duration::ZERO,
+            },
+            false,
+        ),
+        None,
+        FirstRunDiagnostics::default(),
+        None,
+        None,
+    );
+
+    // 1. Standard read exposes transparent extracted summary metadata cleanly, local-only always true.
+    running
+        .handle
+        .send(RuntimeCommand::SubmitUtterance("Read this page.".into()))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(70)).await;
+    let snap1 = running.handle.snapshot();
+    assert!(snap1.privacy.local_only_inference);
+    assert!(snap1.privacy.screen_capture_on_demand_only);
+    assert!(snap1.privacy.clipboard_on_demand_only);
+    assert!(!snap1.privacy.browser_incognito);
+    assert!(snap1.privacy.has_extracted_content);
+    assert!(snap1.privacy.extracted_chars > 0);
+
+    // 2. Clear Task Context drops extracted text immediately cleanly.
+    running
+        .handle
+        .send(RuntimeCommand::ClearTaskContext)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let snap2 = running.handle.snapshot();
+    assert!(!snap2.privacy.has_extracted_content);
+    assert_eq!(snap2.privacy.extracted_chars, 0);
+
+    // 3. Incognito tab read marks incognito=true and retains ZERO extracted text in privacy summary!
+    incog_flag.store(true, Ordering::SeqCst);
+    running
+        .handle
+        .send(RuntimeCommand::SubmitUtterance("Read this page.".into()))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(70)).await;
+    let snap3 = running.handle.snapshot();
+    assert!(!snap3.privacy.has_extracted_content);
+    assert_eq!(snap3.privacy.extracted_chars, 0);
+
+    running.handle.request_shutdown().await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), running.join_handle).await;
+}

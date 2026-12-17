@@ -2368,9 +2368,22 @@ fn paint_main_window(hwnd: HWND, st: &MainAppState) {
                 ),
             )
         } else {
+            let p = &st.last_snapshot.privacy;
+            let incog = if p.browser_incognito {
+                "Incognito(non-retained)"
+            } else {
+                "Standard Tab"
+            };
+            let ext = if p.has_extracted_content {
+                format!("Extracted: {} chars", p.extracted_chars)
+            } else {
+                "Extracted: 0 chars".to_string()
+            };
             (
                 CLR_MUTED,
-                "All local desktop & browser automation safety policies active".to_string(),
+                format!(
+                    "Local-only AI & Policies Active   |   {incog}   |   {ext}   |   On-demand Capture & Clipboard"
+                ),
             )
         };
         SetTextColor(hdc, summary_clr);
