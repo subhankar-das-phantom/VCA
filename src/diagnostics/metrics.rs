@@ -75,6 +75,69 @@ pub struct ActionLatencyBreakdown {
     pub end_to_end_ms: f64,
 }
 
+/// Complete end-to-end latency telemetry for a single push-to-talk voice turn.
+#[derive(Debug, Clone, Serialize, PartialEq, Default)]
+pub struct VoiceTurnTelemetry {
+    pub ptt_to_audio_start_ms: Option<f64>,
+    pub audio_drain_ms: f64,
+    pub resample_ms: f64,
+    pub vad_ms: f64,
+    pub stt_inference_ms: f64,
+    pub speech_end_to_transcript_ms: f64,
+    pub transcript_to_action_ms: f64,
+    pub speech_end_to_first_response_ms: f64,
+    pub unresolved: bool,
+}
+
+impl VoiceTurnTelemetry {
+    pub fn format_compact(&self) -> String {
+        let ptt = self
+            .ptt_to_audio_start_ms
+            .map(|v| format!("{v:.1}ms"))
+            .unwrap_or_else(|| "n/a".to_string());
+        format!(
+            "ptt->audio={} | speech_end->stt={:.1}ms (drain={:.1}ms, resamp={:.1}ms, vad={:.1}ms, stt={:.1}ms) | stt->action={:.1}ms | speech_end->resp={:.1}ms{}",
+            ptt,
+            self.speech_end_to_transcript_ms,
+            self.audio_drain_ms,
+            self.resample_ms,
+            self.vad_ms,
+            self.stt_inference_ms,
+            self.transcript_to_action_ms,
+            self.speech_end_to_first_response_ms,
+            if self.unresolved { " [unresolved]" } else { "" },
+        )
+    }
+}
+
+/// Session-level voice interaction counters and most recent latency measurements.
+#[derive(Debug, Clone, Serialize, PartialEq, Default)]
+pub struct VoiceSessionTelemetry {
+    pub turn_seq: u64,
+    pub press_count: u64,
+    pub executed_count: u64,
+    pub unresolved_count: u64,
+    pub no_speech_count: u64,
+    pub missed_activation_count: u64,
+    pub recognition_error_count: u64,
+    pub cancelled_count: u64,
+    pub last_press_to_audio_start_ms: Option<f64>,
+    pub last_cancel_latency_ms: Option<f64>,
+    pub last_turn: Option<VoiceTurnTelemetry>,
+}
+
+impl VoiceSessionTelemetry {
+    pub fn record_turn(&mut self, turn: VoiceTurnTelemetry) {
+        self.turn_seq = self.turn_seq.saturating_add(1);
+        if turn.unresolved {
+            self.unresolved_count = self.unresolved_count.saturating_add(1);
+        } else {
+            self.executed_count = self.executed_count.saturating_add(1);
+        }
+        self.last_turn = Some(turn);
+    }
+}
+
 /// Summary distribution metrics (in milliseconds) for benchmark reporting.
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct LatencyStats {

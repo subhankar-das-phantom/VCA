@@ -1233,3 +1233,143 @@ async fn phase7_runtime_distinguishes_blocked_failed_cancelled_confirm_and_runni
     running.handle.request_shutdown().await;
     let _ = tokio::time::timeout(Duration::from_secs(3), running.join_handle).await;
 }
+
+#[tokio::test]
+async fn cycle5_runtime_voice_telemetry_tracks_turns_no_speech_missed_errors_and_cancel_latency() {
+    let stt_reply = Arc::new(Mutex::new(Ok("Open Notepad".to_string())));
+    let audio = MockAudio::ready();
+    let (_platform, running) = spawn_test_runtime(
+        default_test_config(),
+        Arc::clone(&audio),
+        Arc::clone(&stt_reply),
+    );
+
+    // 1. Missed activation: StopListening with no active capture.
+    running
+        .handle
+        .send(RuntimeCommand::StopListening)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert_eq!(
+        running
+            .handle
+            .snapshot()
+            .voice_telemetry
+            .missed_activation_count,
+        1
+    );
+
+    // 2. False activation / silence: VAD rejects -> no_speech_count == 1.
+    audio.set_behavior(AudioBehavior::Samples(
+        vec![0.0f32; 8_000],
+        CaptureMetricsSnapshot::default(),
+    ));
+    running
+        .handle
+        .send(RuntimeCommand::StartListening)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    running
+        .handle
+        .send(RuntimeCommand::StopListening)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let snap2 = running.handle.snapshot();
+    assert_eq!(snap2.voice_telemetry.press_count, 1);
+    assert_eq!(snap2.voice_telemetry.no_speech_count, 1);
+
+    // 3. Recognition error (STT failure) -> recognition_error_count == 1.
+    *audio.behavior.lock().unwrap() = AudioBehavior::Samples(
+        MockAudio::ready().behavior.lock().unwrap().let_samples(),
+        CaptureMetricsSnapshot::default(),
+    );
+    *stt_reply.lock().unwrap() = Err("simulated ONNX failure".to_string());
+    running
+        .handle
+        .send(RuntimeCommand::StartListening)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    running
+        .handle
+        .send(RuntimeCommand::StopListening)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert_eq!(
+        running
+            .handle
+            .snapshot()
+            .voice_telemetry
+            .recognition_error_count,
+        1
+    );
+
+    // 4. Recovery -> successful PTT turn populates VoiceTurnTelemetry cleanly.
+    *stt_reply.lock().unwrap() = Ok("Open Notepad".to_string());
+    running
+        .handle
+        .send(RuntimeCommand::StartListening)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    running
+        .handle
+        .send(RuntimeCommand::StopListening)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let snap4 = running.handle.snapshot();
+    assert_eq!(snap4.voice_telemetry.executed_count, 1);
+    let turn = snap4
+        .voice_telemetry
+        .last_turn
+        .clone()
+        .expect("last_turn should be populated after executed PTT turn");
+    assert!(turn.ptt_to_audio_start_ms.is_some());
+    assert!(turn.speech_end_to_transcript_ms >= 0.0);
+    assert!(turn.transcript_to_action_ms >= 0.0);
+    assert!(turn.speech_end_to_first_response_ms >= turn.speech_end_to_transcript_ms);
+
+    // 5. Cancel latency measurement while listening/active.
+    running
+        .handle
+        .send(RuntimeCommand::StartListening)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    running
+        .handle
+        .send(RuntimeCommand::CancelActive("user test cancel".to_string()))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let snap5 = running.handle.snapshot();
+    assert_eq!(snap5.phase, RuntimePhase::Cancelled);
+    assert!(snap5.voice_telemetry.cancelled_count >= 1);
+    assert!(
+        snap5
+            .voice_telemetry
+            .last_cancel_latency_ms
+            .is_some_and(|ms| ms < 50.0)
+    );
+
+    running.handle.request_shutdown().await;
+    let _ = tokio::time::timeout(Duration::from_secs(3), running.join_handle).await;
+}
+
+trait AudioBehaviorTestExt {
+    fn let_samples(&self) -> Vec<f32>;
+}
+
+impl AudioBehaviorTestExt for AudioBehavior {
+    fn let_samples(&self) -> Vec<f32> {
+        match self {
+            AudioBehavior::Samples(s, _) => s.clone(),
+            _ => Vec::new(),
+        }
+    }
+}

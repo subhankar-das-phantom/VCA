@@ -6,6 +6,7 @@ use crate::config::{
     ReasoningBackend, VcaConfig, resolve_user_config_save_path, save_vca_config_to,
 };
 use crate::conversation::ConversationState;
+use crate::diagnostics::VoiceSessionTelemetry;
 use crate::execution::action::{ActionKind, ExecutionLifecycle};
 use crate::execution::cancellation::CancellationController;
 use crate::execution::result::TaskReport;
@@ -188,6 +189,7 @@ pub struct RuntimeSnapshot {
     pub recent_activity: VecDeque<ActivityEntry>,
     pub recent_errors: VecDeque<ErrorEntry>,
     pub diagnostics: FirstRunDiagnostics,
+    pub voice_telemetry: VoiceSessionTelemetry,
     pub loading_model_label: Option<String>,
     #[serde(skip)]
     pub active_config: VcaConfig,
@@ -213,6 +215,7 @@ impl RuntimeSnapshot {
             recent_activity: VecDeque::with_capacity(MAX_ACTIVITY_ENTRIES),
             recent_errors: VecDeque::with_capacity(MAX_ERROR_ENTRIES),
             diagnostics,
+            voice_telemetry: VoiceSessionTelemetry::default(),
             loading_model_label: None,
             active_config: config.clone(),
             accepting_commands: true,
@@ -818,7 +821,7 @@ where
                 transcript: String,
                 result: Result<TaskReport, String>,
             },
-            VoiceCycle(VoiceCycleResult),
+            VoiceCycle(Box<VoiceCycleResult>),
         }
         enum SupersededExecMode {
             Cancel(String),
@@ -845,6 +848,7 @@ where
         let mut exec_epoch: u64 = 0;
         let mut cancelled_until_epoch: u64 = 0;
         let mut superseded_mode: Option<SupersededExecMode> = None;
+        let mut pending_cancel_started_at: Option<Instant> = None;
         let mut deferred_cmds: VecDeque<RuntimeCommand> = VecDeque::new();
         let mut active_load_cancel: Option<CancellationController> = None;
         let speech_load_seq = Arc::new(AtomicU64::new(0));
@@ -905,17 +909,26 @@ where
                                         match superseded_mode.take() {
                                             Some(SupersededExecMode::Cancel(reason)) => {
                                                 let _ = returned_coord.on_cancel(&reason);
+                                                if let Some(cancel_t0) = pending_cancel_started_at.take() {
+                                                    let mut s = snap_ref.lock().unwrap_or_else(|p| p.into_inner());
+                                                    s.voice_telemetry.last_cancel_latency_ms =
+                                                        Some(cancel_t0.elapsed().as_secs_f64() * 1000.0);
+                                                }
                                             }
                                             Some(SupersededExecMode::InterruptForPtt) => {
+                                                pending_cancel_started_at = None;
                                                 let _ = returned_coord
                                                     .session
                                                     .cancellation
                                                     .begin_task(Some("interrupted by push-to-talk"));
                                             }
-                                            None => {}
+                                            None => {
+                                                pending_cancel_started_at = None;
+                                            }
                                         }
                                     } else {
                                         superseded_mode = None;
+                                        pending_cancel_started_at = None;
                                         if let Some(cb) = &dictation_hook {
                                             cb(returned_coord.session.state_machine.is_dictating());
                                         }
@@ -936,7 +949,7 @@ where
                                                     &events_tx,
                                                     &wake_ref,
                                                     &returned_coord.session,
-                                                    res,
+                                                    *res,
                                                 );
                                             }
                                         }
@@ -1001,7 +1014,10 @@ where
                                 let res = c
                                     .finish_ptt_release(release, job_res, transcription_done_at)
                                     .await;
-                                (c, PendingExecOutcome::VoiceCycle(res))
+                                (
+                                    c,
+                                    PendingExecOutcome::VoiceCycle(Box::new(res)),
+                                )
                             });
                             pending_exec = Some((epoch, handle));
                         }
@@ -1016,6 +1032,7 @@ where
                 }
 
                 RuntimeCommand::CancelActive(reason) => {
+                    let t_cancel = Instant::now();
                     let _ = cancellation.cancel_active(&reason);
                     if let Some((_, handle)) = pending_stt.take() {
                         handle.abort();
@@ -1023,19 +1040,25 @@ where
                     deferred_cmds.retain(|c| !is_deferred_voice_or_exec_cmd(c));
                     if let Some(ref mut c) = coord {
                         let _ = c.on_cancel(&reason);
+                        pending_cancel_started_at = None;
                     } else if pending_exec.is_some() {
                         cancelled_until_epoch = exec_epoch;
                         superseded_mode = Some(SupersededExecMode::Cancel(reason.clone()));
+                        pending_cancel_started_at = Some(t_cancel);
                     }
                     if let Some(cb) = &dictation_hook {
                         cb(false);
                     }
+                    let cancel_ms = t_cancel.elapsed().as_secs_f64() * 1000.0;
                     let mut s = snap_ref.lock().unwrap_or_else(|p| p.into_inner());
                     s.listening = false;
                     s.dictating = false;
                     s.live_transcript.clear();
                     s.interpreted_command.clear();
                     s.pending_confirmation = None;
+                    s.voice_telemetry.cancelled_count =
+                        s.voice_telemetry.cancelled_count.saturating_add(1);
+                    s.voice_telemetry.last_cancel_latency_ms = Some(cancel_ms);
                     s.current_step = format!("Cancelled ({reason})");
                     s.push_activity(RuntimePhase::Cancelled, format!("Cancelled: {reason}"));
                     emit_event(
@@ -1122,6 +1145,7 @@ where
                         s.last_error = None;
                         s.recent_activity.clear();
                         s.recent_errors.clear();
+                        s.voice_telemetry = VoiceSessionTelemetry::default();
                         s.current_workflow = "None".to_string();
                         s.current_step =
                             "Conversation cleared (saved preferences intact)".to_string();
@@ -1207,12 +1231,18 @@ where
                         continue;
                     };
                     match c.on_ptt_pressed() {
-                        VoiceCycleResult::CaptureStarted { .. } => {
+                        VoiceCycleResult::CaptureStarted {
+                            press_to_capture_ms,
+                        } => {
                             let mut s = snap_ref.lock().unwrap_or_else(|p| p.into_inner());
                             s.listening = true;
                             s.last_error = None;
                             s.live_transcript.clear();
                             s.interpreted_command.clear();
+                            s.voice_telemetry.press_count =
+                                s.voice_telemetry.press_count.saturating_add(1);
+                            s.voice_telemetry.last_press_to_audio_start_ms =
+                                Some(press_to_capture_ms);
                             s.current_step = "Recording microphone input".to_string();
                             s.push_activity(RuntimePhase::Listening, "Listening...");
                             emit_event(
@@ -1225,6 +1255,10 @@ where
                             let mut s = snap_ref.lock().unwrap_or_else(|p| p.into_inner());
                             s.listening = false;
                             s.live_transcript.clear();
+                            s.voice_telemetry.press_count =
+                                s.voice_telemetry.press_count.saturating_add(1);
+                            s.voice_telemetry.recognition_error_count =
+                                s.voice_telemetry.recognition_error_count.saturating_add(1);
                             s.current_step = "Microphone unavailable".to_string();
                             s.push_error("audio", &message);
                             s.push_activity(
@@ -1796,8 +1830,15 @@ fn apply_voice_cycle_result<P: PlatformAutomation>(
 ) {
     match res {
         VoiceCycleResult::Executed {
-            transcript, report, ..
+            transcript,
+            report,
+            telemetry,
+            ..
         } => {
+            {
+                let mut s = snap_ref.lock().unwrap_or_else(|p| p.into_inner());
+                s.voice_telemetry.record_turn(telemetry);
+            }
             apply_utterance_result(
                 snap_ref,
                 events_tx,
@@ -1808,8 +1849,15 @@ fn apply_voice_cycle_result<P: PlatformAutomation>(
             );
         }
         VoiceCycleResult::UnresolvedTranscript {
-            transcript, reason, ..
+            transcript,
+            reason,
+            telemetry,
+            ..
         } => {
+            {
+                let mut s = snap_ref.lock().unwrap_or_else(|p| p.into_inner());
+                s.voice_telemetry.record_turn(telemetry);
+            }
             apply_utterance_result(
                 snap_ref,
                 events_tx,
@@ -1823,6 +1871,13 @@ fn apply_voice_cycle_result<P: PlatformAutomation>(
             let mut s = snap_ref.lock().unwrap_or_else(|p| p.into_inner());
             s.listening = false;
             s.live_transcript.clear();
+            if reason.contains("no active capture") {
+                s.voice_telemetry.missed_activation_count =
+                    s.voice_telemetry.missed_activation_count.saturating_add(1);
+            } else {
+                s.voice_telemetry.no_speech_count =
+                    s.voice_telemetry.no_speech_count.saturating_add(1);
+            }
             sync_session_metadata(&mut s, session);
             s.current_step = reason.clone();
             s.push_activity(RuntimePhase::Idle, format!("No speech: {reason}"));
@@ -1836,6 +1891,7 @@ fn apply_voice_cycle_result<P: PlatformAutomation>(
             let mut s = snap_ref.lock().unwrap_or_else(|p| p.into_inner());
             s.listening = false;
             s.live_transcript.clear();
+            s.voice_telemetry.cancelled_count = s.voice_telemetry.cancelled_count.saturating_add(1);
             sync_session_metadata(&mut s, session);
             s.current_step = format!("Cancelled ({reason})");
             s.push_activity(RuntimePhase::Cancelled, format!("Cancelled: {reason}"));
@@ -1849,6 +1905,8 @@ fn apply_voice_cycle_result<P: PlatformAutomation>(
             let mut s = snap_ref.lock().unwrap_or_else(|p| p.into_inner());
             s.listening = false;
             s.live_transcript.clear();
+            s.voice_telemetry.recognition_error_count =
+                s.voice_telemetry.recognition_error_count.saturating_add(1);
             sync_session_metadata(&mut s, session);
             s.current_step = "Recovered from error".to_string();
             s.push_error("voice", &message);

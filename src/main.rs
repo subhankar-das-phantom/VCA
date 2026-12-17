@@ -688,7 +688,7 @@ async fn main() -> Result<()> {
         Commands::Listen => {
             #[cfg(target_os = "windows")]
             {
-                use vca::runtime::{RuntimeCommand, RuntimeEvent};
+                use vca::runtime::{RuntimeCommand, RuntimeEvent, RuntimePhase};
 
                 let (rt_handle, mut events_rx, join_handle) =
                     start_shared_runtime(Arc::clone(&platform), config.clone(), registry).await?;
@@ -698,6 +698,8 @@ async fn main() -> Result<()> {
                     config.hotkeys.cancel,
                     config.hotkeys.finish_dictation
                 );
+
+                let mut last_voice_turn_seq: u64 = 0;
 
                 loop {
                     tokio::select! {
@@ -714,12 +716,38 @@ async fn main() -> Result<()> {
                                 RuntimeEvent::StateUpdated(phase) => {
                                     let snap = rt_handle.snapshot();
                                     println!("[{}] {}", phase.label(), snap.current_step);
+                                    if snap.voice_telemetry.turn_seq > last_voice_turn_seq
+                                        && let Some(ref turn) = snap.voice_telemetry.last_turn
+                                    {
+                                        last_voice_turn_seq = snap.voice_telemetry.turn_seq;
+                                        println!(
+                                            "  [VOICE TELEMETRY #{}] {} | no_speech={} missed={} err={} cancel={}",
+                                            last_voice_turn_seq,
+                                            turn.format_compact(),
+                                            snap.voice_telemetry.no_speech_count,
+                                            snap.voice_telemetry.missed_activation_count,
+                                            snap.voice_telemetry.recognition_error_count,
+                                            snap.voice_telemetry.cancelled_count
+                                        );
+                                    }
+                                    if matches!(phase, RuntimePhase::Cancelled)
+                                        && let Some(cancel_ms) = snap.voice_telemetry.last_cancel_latency_ms
+                                    {
+                                        println!("  [CANCEL TELEMETRY] cancel_latency={cancel_ms:.2}ms");
+                                    }
                                 }
                                 RuntimeEvent::ConfirmationRequired(conf) => {
                                     println!(
                                         "[CONFIRMATION REQUIRED] {} (target={}, reason={}) — type 'yes' to approve or 'no' to cancel:",
                                         conf.proposed_action, conf.target_app, conf.reason
                                     );
+                                    let snap = rt_handle.snapshot();
+                                    if snap.voice_telemetry.turn_seq > last_voice_turn_seq
+                                        && let Some(ref turn) = snap.voice_telemetry.last_turn
+                                    {
+                                        last_voice_turn_seq = snap.voice_telemetry.turn_seq;
+                                        println!("  [VOICE TELEMETRY #{}] {}", last_voice_turn_seq, turn.format_compact());
+                                    }
                                     let mut line = String::new();
                                     let _ = io::stdin().read_line(&mut line);
                                     let approved = matches!(
@@ -736,6 +764,13 @@ async fn main() -> Result<()> {
                                 }
                                 RuntimeEvent::ErrorReported { source, message } => {
                                     eprintln!("[ERROR:{source}] {message}");
+                                    let snap = rt_handle.snapshot();
+                                    if snap.voice_telemetry.turn_seq > last_voice_turn_seq
+                                        && let Some(ref turn) = snap.voice_telemetry.last_turn
+                                    {
+                                        last_voice_turn_seq = snap.voice_telemetry.turn_seq;
+                                        println!("  [VOICE TELEMETRY #{}] {}", last_voice_turn_seq, turn.format_compact());
+                                    }
                                 }
                                 RuntimeEvent::ShutdownCompleted => break,
                                 RuntimeEvent::DiagnosticsUpdated | RuntimeEvent::ConfigReloaded => {}

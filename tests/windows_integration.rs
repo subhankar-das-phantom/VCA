@@ -310,6 +310,9 @@ mod win_tests {
                     }
                     HotkeySignal::PushToTalkReleased => {
                         let res = coord.on_ptt_released().await;
+                        if let Some(telemetry) = res.telemetry() {
+                            println!("PTT telemetry: {}", telemetry.format_compact());
+                        }
                         println!("PTT cycle result: {res:?}");
                         got_transcript = matches!(
                             res,
@@ -1558,5 +1561,180 @@ mod win_tests {
         let _ = mgr.shutdown();
         server.abort();
         let _ = std::fs::remove_dir_all(&profile_dir);
+    }
+
+    #[tokio::test]
+    #[ignore = "WAV-based end-to-end acceptance test requiring Silero VAD + Parakeet TDT ONNX models and target/test_open_chrome.wav"]
+    async fn live_wav_speech_pipeline_with_parakeet_end_to_end() {
+        use std::sync::{Arc, Mutex};
+        use vca::audio::AudioError;
+        use vca::audio::capture::{
+            ActiveCaptureHandle, AudioCaptureBackend, AudioDeviceInfo, CapturedAudio,
+        };
+        use vca::audio::resampler::AudioFormatSpec;
+        use vca::audio::ring_buffer::CaptureMetricsSnapshot;
+        use vca::automation::platform::{AutomationError, LaunchResult, PlatformCapabilities};
+        use vca::planner::{VoiceCycleResult, VoicePipelineCoordinator};
+        use vca::speech::{SpeechPipelineWorker, inspect_models};
+
+        let mut cfg = VcaConfig::default();
+        cfg.speech.moonshine_variant = "parakeet".to_string();
+        assert!(
+            inspect_models(&cfg.speech).all_ready(),
+            "Silero VAD & Parakeet TDT INT8 models must be present"
+        );
+        let wav = std::path::Path::new("target/test_open_chrome.wav");
+        assert!(wav.exists(), "target/test_open_chrome.wav missing");
+        let mut reader = hound::WavReader::open(wav).unwrap();
+        let spec = reader.spec();
+        let wav_samples: Vec<f32> = reader
+            .samples::<i16>()
+            .map(|s| f32::from(s.unwrap()) / 32768.0)
+            .collect();
+
+        struct WavHandle(Vec<f32>, AudioFormatSpec);
+        impl ActiveCaptureHandle for WavHandle {
+            fn is_healthy(&self) -> bool {
+                true
+            }
+            fn last_error(&self) -> Option<String> {
+                None
+            }
+            fn metrics(&self) -> CaptureMetricsSnapshot {
+                CaptureMetricsSnapshot::default()
+            }
+            fn stop_and_drain(self: Box<Self>) -> Result<CapturedAudio, AudioError> {
+                Ok(CapturedAudio {
+                    samples_interleaved: self.0,
+                    format: self.1,
+                    metrics: CaptureMetricsSnapshot::default(),
+                    device_error: None,
+                })
+            }
+        }
+        struct WavBackend(Vec<f32>, AudioFormatSpec);
+        impl AudioCaptureBackend for WavBackend {
+            fn list_input_devices(&self) -> Result<Vec<AudioDeviceInfo>, AudioError> {
+                Ok(Vec::new())
+            }
+            fn start_capture(
+                &self,
+                _config: &vca::config::AudioConfig,
+            ) -> Result<Box<dyn ActiveCaptureHandle>, AudioError> {
+                Ok(Box::new(WavHandle(self.0.clone(), self.1)))
+            }
+        }
+        struct RecordingNoLaunchPlatform(Mutex<Vec<String>>);
+        impl vca::automation::platform::PlatformAutomation for RecordingNoLaunchPlatform {
+            fn capabilities(&self) -> PlatformCapabilities {
+                PlatformCapabilities {
+                    platform_name: "wav-acceptance-recording-platform",
+                    can_launch_apps: true,
+                    can_enumerate_windows: true,
+                    can_focus_windows: true,
+                    can_inject_input: false,
+                    can_read_accessibility_tree: false,
+                    can_capture_global_ptt: false,
+                    notes: "records real WAV dispatch without spawning user desktop apps",
+                }
+            }
+            fn launch_application(
+                &self,
+                executable: &std::path::Path,
+                _args: &[String],
+            ) -> Result<LaunchResult, AutomationError> {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push(executable.display().to_string());
+                Ok(LaunchResult {
+                    pid: Some(9999),
+                    launched_target: executable.to_path_buf(),
+                })
+            }
+            fn open_folder(&self, _path: &std::path::Path) -> Result<(), AutomationError> {
+                Ok(())
+            }
+            fn open_file(&self, _path: &std::path::Path) -> Result<(), AutomationError> {
+                Ok(())
+            }
+            fn enumerate_windows(
+                &self,
+            ) -> Result<Vec<vca::automation::platform::WindowInfo>, AutomationError> {
+                Ok(Vec::new())
+            }
+            fn foreground_window(
+                &self,
+            ) -> Result<Option<vca::automation::platform::WindowInfo>, AutomationError>
+            {
+                Ok(None)
+            }
+            fn focus_window(
+                &self,
+                hwnd: isize,
+            ) -> Result<vca::automation::platform::WindowInfo, AutomationError> {
+                Err(AutomationError::WindowNotFound(hwnd.to_string()))
+            }
+            fn close_window(&self, _hwnd: isize) -> Result<(), AutomationError> {
+                Ok(())
+            }
+            fn type_text(
+                &self,
+                _text: &str,
+                _expected_target: Option<&vca::automation::platform::WindowQuery>,
+            ) -> Result<(), AutomationError> {
+                Ok(())
+            }
+            fn press_key(
+                &self,
+                _chord: &vca::execution::action::KeyChord,
+                _expected_target: Option<&vca::automation::platform::WindowQuery>,
+            ) -> Result<(), AutomationError> {
+                Ok(())
+            }
+        }
+
+        let apps = built_in_app_defaults();
+        let discovered = discover_applications(&apps);
+        let registry = ApplicationRegistry::from_config(
+            &ApplicationsConfig {
+                applications: apps,
+                folders: BTreeMap::new(),
+            },
+            &discovered,
+        );
+        let worker = SpeechPipelineWorker::spawn_default(cfg.audio.clone(), cfg.speech.clone());
+        assert!(worker.init_stats().models_loaded);
+        let platform = Arc::new(RecordingNoLaunchPlatform(Mutex::new(Vec::new())));
+        let session = VcaSession::new(platform.clone(), cfg, registry);
+        let backend = Arc::new(WavBackend(
+            wav_samples,
+            AudioFormatSpec {
+                sample_rate: spec.sample_rate,
+                channels: spec.channels,
+            },
+        ));
+        let mut coord = VoicePipelineCoordinator::new(session, backend, worker);
+        assert!(matches!(
+            coord.on_ptt_pressed(),
+            VoiceCycleResult::CaptureStarted { .. }
+        ));
+        match coord.on_ptt_released().await {
+            VoiceCycleResult::Executed {
+                transcript,
+                telemetry,
+                ..
+            } => {
+                println!(
+                    "WAV Parakeet end-to-end transcript=\"{transcript}\" telemetry: {}",
+                    telemetry.format_compact()
+                );
+                assert!(transcript.to_ascii_lowercase().contains("chrome"));
+                assert!(!platform.0.lock().unwrap().is_empty());
+                assert!(telemetry.ptt_to_audio_start_ms.is_some());
+                assert!(telemetry.speech_end_to_first_response_ms > 0.0);
+            }
+            other => panic!("expected Executed from Parakeet WAV pipeline, got {other:?}"),
+        }
     }
 }

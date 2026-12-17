@@ -4,7 +4,7 @@ use crate::automation::platform::PlatformAutomation;
 use crate::conversation::{
     ConversationMode, ConversationState, DictationSessionManager, DictationTarget,
 };
-use crate::diagnostics::StageTimestamps;
+use crate::diagnostics::{StageTimestamps, VoiceTurnTelemetry};
 use crate::execution::action::ActionKind;
 use crate::execution::cancellation::TaskToken;
 use crate::execution::result::TaskReport;
@@ -29,12 +29,14 @@ pub enum VoiceCycleResult {
         release_to_transcript_ms: f64,
         report: TaskReport,
         timestamps: StageTimestamps,
+        telemetry: VoiceTurnTelemetry,
     },
     UnresolvedTranscript {
         transcript: String,
         reason: String,
         release_to_transcript_ms: f64,
         timestamps: StageTimestamps,
+        telemetry: VoiceTurnTelemetry,
     },
     NoSpeech {
         reason: String,
@@ -45,6 +47,17 @@ pub enum VoiceCycleResult {
     RecoveredError {
         message: String,
     },
+}
+
+impl VoiceCycleResult {
+    pub fn telemetry(&self) -> Option<&VoiceTurnTelemetry> {
+        match self {
+            Self::Executed { telemetry, .. } | Self::UnresolvedTranscript { telemetry, .. } => {
+                Some(telemetry)
+            }
+            _ => None,
+        }
+    }
 }
 
 /// Captured audio and monotonic stage timestamps handed off after push-to-talk release
@@ -83,6 +96,7 @@ pub struct VoicePipelineCoordinator<P: PlatformAutomation, A: AudioCaptureBacken
     pub worker: Arc<SpeechPipelineWorker>,
     pub dictation: DictationSessionManager,
     active_capture: Option<InFlightCapture>,
+    last_press_to_capture_ms: Option<f64>,
 }
 
 impl<P: PlatformAutomation, A: AudioCaptureBackend> VoicePipelineCoordinator<P, A> {
@@ -97,6 +111,7 @@ impl<P: PlatformAutomation, A: AudioCaptureBackend> VoicePipelineCoordinator<P, 
             worker: Arc::new(worker),
             dictation,
             active_capture: None,
+            last_press_to_capture_ms: None,
         }
     }
 
@@ -109,16 +124,19 @@ impl<P: PlatformAutomation, A: AudioCaptureBackend> VoicePipelineCoordinator<P, 
         let t0 = Instant::now();
         // Drop any stale capture if a previous press somehow overlapped.
         self.active_capture.take();
+        self.last_press_to_capture_ms = None;
 
         let token = self.session.cancellation.begin_task(None);
         match self.audio.start_capture(&self.session.config.audio) {
             Ok(handle) => {
+                let press_to_capture_ms = t0.elapsed().as_secs_f64() * 1000.0;
                 self.session
                     .state_machine
                     .transition(ConversationState::Listening);
                 self.active_capture = Some(InFlightCapture { handle, token });
+                self.last_press_to_capture_ms = Some(press_to_capture_ms);
                 VoiceCycleResult::CaptureStarted {
-                    press_to_capture_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                    press_to_capture_ms,
                 }
             }
             Err(err) => {
@@ -246,6 +264,20 @@ impl<P: PlatformAutomation, A: AudioCaptureBackend> VoicePipelineCoordinator<P, 
                 // Only finalized transcripts reach VcaSession; dictation mode stays strictly isolated.
                 let session_res = self.session.handle_utterance(&outcome.text).await;
                 self.sync_dictation_after_utterance(was_dictating, &outcome.text, &session_res);
+                let completed_at = Instant::now();
+                let audio_drain_ms = release
+                    .audio_finalized_at
+                    .saturating_duration_since(release.release_at)
+                    .as_secs_f64()
+                    * 1000.0;
+                let transcript_to_action_ms = completed_at
+                    .saturating_duration_since(transcription_done_at)
+                    .as_secs_f64()
+                    * 1000.0;
+                let speech_end_to_first_response_ms = completed_at
+                    .saturating_duration_since(release.release_at)
+                    .as_secs_f64()
+                    * 1000.0;
                 let timestamps = StageTimestamps {
                     ptt_release_at: Some(release.release_at),
                     audio_finalized_at: Some(release.audio_finalized_at),
@@ -255,7 +287,18 @@ impl<P: PlatformAutomation, A: AudioCaptureBackend> VoicePipelineCoordinator<P, 
                     tool_dispatched_at: None,
                     native_api_returned_at: None,
                     app_ready_at: None,
-                    completed_at: Some(Instant::now()),
+                    completed_at: Some(completed_at),
+                };
+                let telemetry = VoiceTurnTelemetry {
+                    ptt_to_audio_start_ms: self.last_press_to_capture_ms.take(),
+                    audio_drain_ms,
+                    resample_ms,
+                    vad_ms,
+                    stt_inference_ms: outcome.inference_ms,
+                    speech_end_to_transcript_ms: release_to_transcript_ms,
+                    transcript_to_action_ms,
+                    speech_end_to_first_response_ms,
+                    unresolved: session_res.is_err(),
                 };
                 match session_res {
                     Ok(report) => VoiceCycleResult::Executed {
@@ -266,12 +309,14 @@ impl<P: PlatformAutomation, A: AudioCaptureBackend> VoicePipelineCoordinator<P, 
                         release_to_transcript_ms,
                         report,
                         timestamps,
+                        telemetry,
                     },
                     Err(reason) => VoiceCycleResult::UnresolvedTranscript {
                         transcript: outcome.text,
                         reason,
                         release_to_transcript_ms,
                         timestamps,
+                        telemetry,
                     },
                 }
             }
@@ -305,6 +350,7 @@ impl<P: PlatformAutomation, A: AudioCaptureBackend> VoicePipelineCoordinator<P, 
     /// Cancels active capture, transcription, or pending action immediately.
     pub fn on_cancel(&mut self, reason: &str) -> VoiceCycleResult {
         self.active_capture.take();
+        self.last_press_to_capture_ms = None;
         self.session.cancellation.cancel_active(reason);
         self.session.state_machine.cancel();
         self.dictation.cancel();
@@ -788,7 +834,10 @@ mod tests {
 
         match coord.on_ptt_released().await {
             VoiceCycleResult::Executed {
-                report, timestamps, ..
+                report,
+                timestamps,
+                telemetry,
+                ..
             } => {
                 assert!(report.outcomes[0].is_completed());
                 let ptt_rel = timestamps.ptt_release_at.expect("ptt_release_at missing");
@@ -804,6 +853,13 @@ mod tests {
                 assert!(audio_fin <= stt_done);
                 assert_eq!(timestamps.intent_resolved_at, stt_done);
                 assert!(stt_done <= completed);
+                assert!(telemetry.ptt_to_audio_start_ms.is_some());
+                assert!(
+                    telemetry.speech_end_to_first_response_ms
+                        >= telemetry.speech_end_to_transcript_ms
+                );
+                assert!(telemetry.transcript_to_action_ms >= 0.0);
+                assert!(!telemetry.unresolved);
                 assert_eq!(platform.action_count(), 1);
             }
             other => panic!("expected Executed, got {other:?}"),

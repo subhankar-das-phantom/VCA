@@ -805,3 +805,101 @@ fn process_memory_and_cpu_telemetry_smoke_assertions() {
     assert!(cpu.total_cpu_ms >= 0.0);
     assert!((cpu.total_cpu_ms - (cpu.kernel_ms + cpu.user_ms)).abs() < 1e-6);
 }
+
+#[tokio::test]
+async fn cycle5_voice_pipeline_tracks_telemetry_false_activations_and_error_recovery() {
+    let platform = MockPlatform::new();
+    let fmt_16k = AudioFormatSpec {
+        sample_rate: 16_000,
+        channels: 1,
+    };
+
+    // 1. Missed activation (release with no active capture).
+    let session = VcaSession::new(
+        platform.clone(),
+        default_test_config(),
+        build_test_registry(None),
+    );
+    let silence = MockCaptureBackend::with_audio(vec![0.0f32; 8_000], fmt_16k);
+    let worker_silence = SpeechPipelineWorker::spawn_with_backends(
+        AudioConfig::default(),
+        SpeechConfig::default(),
+        EnergyVad::new(480, 0.05),
+        MockSttEngine::ok("Open Chrome"),
+        true,
+    );
+    let mut coord = VoicePipelineCoordinator::new(session, silence, worker_silence);
+    assert!(matches!(
+        coord.on_ptt_released().await,
+        VoiceCycleResult::NoSpeech { ref reason } if reason.contains("no active capture")
+    ));
+
+    // 2. False activation (near-silence burst rejected by VAD before STT).
+    assert!(matches!(
+        coord.on_ptt_pressed(),
+        VoiceCycleResult::CaptureStarted { .. }
+    ));
+    assert!(matches!(
+        coord.on_ptt_released().await,
+        VoiceCycleResult::NoSpeech { .. }
+    ));
+    assert!(platform.take_calls().is_empty());
+
+    // 3. Recovery after transient STT failure -> subsequent command succeeds cleanly.
+    let session3 = VcaSession::new(
+        platform.clone(),
+        default_test_config(),
+        build_test_registry(None),
+    );
+    let audio_ok = MockCaptureBackend::with_audio(speech_burst_16k(32_000, 4_800, 24_000), fmt_16k);
+    let worker_err = SpeechPipelineWorker::spawn_with_backends(
+        AudioConfig::default(),
+        SpeechConfig::default(),
+        EnergyVad::new(480, 0.05),
+        MockSttEngine::failing("transient STT crash"),
+        false,
+    );
+    let mut coord_err = VoicePipelineCoordinator::new(session3, audio_ok.clone(), worker_err);
+    assert!(matches!(
+        coord_err.on_ptt_pressed(),
+        VoiceCycleResult::CaptureStarted { .. }
+    ));
+    assert!(matches!(
+        coord_err.on_ptt_released().await,
+        VoiceCycleResult::RecoveredError { .. }
+    ));
+    assert_eq!(
+        coord_err.session.state_machine.state(),
+        ConversationState::Error
+    );
+
+    let worker_ok = SpeechPipelineWorker::spawn_with_backends(
+        AudioConfig::default(),
+        SpeechConfig::default(),
+        EnergyVad::new(480, 0.05),
+        MockSttEngine::ok("Open Chrome"),
+        true,
+    );
+    let mut coord_recovered = VoicePipelineCoordinator::new(coord_err.session, audio_ok, worker_ok);
+    assert!(matches!(
+        coord_recovered.on_ptt_pressed(),
+        VoiceCycleResult::CaptureStarted { .. }
+    ));
+    match coord_recovered.on_ptt_released().await {
+        VoiceCycleResult::Executed {
+            transcript,
+            telemetry,
+            ..
+        } => {
+            assert_eq!(transcript, "Open Chrome");
+            assert!(telemetry.ptt_to_audio_start_ms.is_some());
+            assert!(telemetry.speech_end_to_transcript_ms >= 0.0);
+            assert!(telemetry.transcript_to_action_ms >= 0.0);
+            assert!(
+                telemetry.speech_end_to_first_response_ms >= telemetry.speech_end_to_transcript_ms
+            );
+            assert!(!telemetry.unresolved);
+        }
+        other => panic!("expected Executed after STT recovery, got {other:?}"),
+    }
+}
