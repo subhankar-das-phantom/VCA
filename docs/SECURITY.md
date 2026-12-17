@@ -107,3 +107,15 @@ All Rust transitive crates and planned model weights are audited independently i
    - `collect_visible_ax_text` omits password inputs as well as credential/cookie headers/tokens (`document.cookie`, `set-cookie:`, `authorization: bearer/basic`, `x-api-key:`, `ghp_`, `github_pat_`, `sk-proj-`, `sk-live-`, `access_token=`, PEM private key headers).
    - `extract_safe_commands` stores sanitized CLI strings solely for user-requested clipboard copying (`WriteClipboard`) — never passing them to a shell.
    - `VcaSession::clear_task_context`, `clear_conversation_context`, and `clear_user_preferences` (`vca preferences clear`) allow independent clearing of transient task context vs persistent local TOML preferences (`preferences.toml`).
+
+---
+
+## 9. Cycle 4 Security & Privacy Audit Additions (`tests/phase8_security_audit_tests.rs`)
+
+1. **Cross-Layer Workflow & Incognito Isolation Fixed (`src/execution/{engine,workflow}.rs`, `src/planner/session.rs`, `src/browser/{targets,controller}.rs`):**
+   - Closed a Cycle 4 audit finding where `WorkflowCoordinator::execute_with_options_and_progress` dispatched workflow steps without tracking `--incognito` / `-inprivate` browser launches across subsequent steps (`incognito_flag_for_open`, `step_incognito_flag`).
+   - Added `BrowserTargetManager::verify_target_live_with_meta` to preserve live `incognito: bool` tab state on reattachment, and guarded `ReadPage` / `ReadActiveWindow` (`take_last_read_was_incognito`, `clear_extracted_content`) so private incognito page text never persists into cross-turn `TaskContext::last_extracted_content`.
+2. **OCR Specificity, File-Save Postcondition & Loopback LLM Guarantees (`src/perception/ocr.rs`, `src/execution/engine.rs`, `src/reasoning/validator.rs`):**
+   - `find_ocr_target_candidates` refuses low-confidence (`< 0.35`), generic (`"the button"`, `"it"`), and short vague substring clicks before policy evaluation.
+   - `VerifyFileSaved` checks non-empty metadata **and** readable file opening (`File::open`) rather than trusting keyboard save shortcuts alone.
+   - `repair_unescaped_quotes_in_single_object` strictly repairs syntax-only single `{...}` payloads before re-running full `#[serde(deny_unknown_fields)]`, `ApplicationRegistry`/`validate_navigation_url`, and `UntrustedDataGuard` checks; remote `ollama_endpoint` URLs remain hard-blocked offline (`loopback` only).

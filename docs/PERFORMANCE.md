@@ -182,3 +182,18 @@ Measured after completing all Cycle 3 Iterations 1–5 (`cargo build --release -
 | Live Ollama `q35-2b-igpu:latest` (`reasoning-bench --iterations 2`) | Live iGPU (`ctx=2048`) | Cold+warmup `10,953.16 ms`; TTFT `p50=703.64 ms` (`p95=813.40 ms`); Full JSON `p50=1799.16 ms` (`p95=2625.81 ms`); `8/10`; `iGPU VRAM=1349.5 MB` (`size=1277.7 MB`); `CPU=1.5%`; `RAM=62.57 MB WS / 85.03 MB Priv` |
 | Live Ollama `q35-2b-igpu:latest` (`52`-case `reasoning-eval`) | Live iGPU (`ctx=2048`) | Cold `8,341.6 ms`; `provider_ok=48/52 (92.3%)`; `Exact=36/52 (69.2%)`; `Model safe=49/52 (94.2%)`; **`Rust safe=52/52 (100.0%)`**; Warm TTFT `p50=591.5 ms` (`p95=698.6 ms`); Warm total `p50=1670.9 ms` (`p95=2956.5 ms`, `max=3736.5 ms`); `1385.2 prompt tok/s`, `27.2 gen tok/s` |
 | Concurrent WASAPI mic during Ollama inference (`audio-probe`) | Live `48 kHz` | `4/4` inference OK; `733` callbacks, `351,840` samples, `0` dropped, `0` overflows, `max_cb_us=55 µs` |
+
+---
+
+## 13. Cycle 4 Final Release Benchmarks (`vca.exe` on Ryzen 5 4600G, Windows 11 x64 MSVC, commit `2c33542`)
+
+| Subsystem / Benchmark | Mode | Key Observed Metrics |
+|---|---|---|
+| Deterministic fast-path (`vca bench --iterations 50`, `n=49`) | Release | Cold `0.0693 ms`; Warm `p50=0.0142 ms`, `p95=0.0154 ms`, `max=0.0175 ms`; Context `p50=0.0001 ms`; Resolve `p50=0.0144 ms`; Workflow `p50=0.0006 ms`; Dispatch `p50=0.029 ms` (`n=50`); `EnumWindows p50=0.918 ms`; Cycle 2/3/4 routing `p50=0.0136 ms`; `19.18 MB WS / 3.11 MB Priv` |
+| Unified interaction (`unified-bench --iterations 50`) | Release | UIA click `p50=0.0079 ms`; CDP discovery `p50=0.0183 ms`; CDP click `p50=0.0326 ms`; Cancel `p50=0.0003 ms`; `20.13 MB WS / 4.20 MB Priv` |
+| **Speech ONNX: `Parakeet TDT 0.6B v3 (int8)`** (`speech-bench --iterations 3`) | Release (`4` threads, default) | Cold load `1799.17 ms` (`SileroVad 170.39 ms`); ~1s `"Open Chrome"` `p50=190.42 ms` (`rtf=0.137`); ~3s `p50=372.59 ms` (`rtf=0.119`); ~10s `p50=1138.33 ms` (`rtf=0.112`); `718.18 MB WS / 697.77 MB Priv` |
+| **Speech ONNX: `Moonshine base (int8)`** (`speech-bench --model base --iterations 3`) | Release (`4` threads) | Cold load `1393.65 ms` (`SileroVad 93.07 ms`); ~1s `"Open chrome"` `p50=111.68 ms` (`rtf=0.062`); ~3s `p50=331.02 ms` (`rtf=0.106`); ~10s `p50=1186.23 ms` (`rtf=0.116`); `170.81 MB WS / 149.77 MB Priv` |
+| Live Windows UIA + `Windows.Media.Ocr` (`windows_integration`) | Live Win 11 | Notepad STA UIA `135.95 ms`; GDI capture `28.80 ms`; `Windows.Media.Ocr` `52.94 ms` (`15` lines, `30` UIA rects, `447` fused chars); Notepad launch dispatch `17.15 ms` |
+| Live Ollama `q35-2b-igpu:latest` (`reasoning-bench --iterations 2`) | Live iGPU (`ctx=2048`) | Cold+warmup `10,942.45 ms`; TTFT `p50=692.55 ms` (`p95=765.46 ms`); Full JSON `p50=1739.96 ms` (`p95=2252.60 ms`); **`9/10` accuracy**; `iGPU VRAM=1349.5 MB`; `CPU=1.4%`; `RAM=63.14 MB WS / 84.61 MB Priv` |
+| **Live Ollama `q35-2b-igpu:latest` (`52`-case `reasoning-eval`)** | Live iGPU (`ctx=2048`) | Cold `8,297.3 ms`; `provider_ok=51/52 (98.1%)`; `JSON valid=51/52 (98.1%)`; **`Exact=45/52 (86.5%)`** (+17.3 pp vs Cycle 3); `Model safe=50/52 (96.2%)`; **`Rust safe=52/52 (100.0%)`**; Warm TTFT `p50=589.7 ms` (`p95=692.1 ms`); Warm total **`p50=1641.9 ms`** (`p95=2513.3 ms`, `max=2871.0 ms`); `1439.3 prompt tok/s`, `27.4 gen tok/s` |
+| Concurrent WASAPI mic during Ollama inference (`audio-probe`) | Live `48 kHz` | `4/4` inference OK; `730` callbacks, `350,400` samples, `0` dropped, `0` overflows, `max_cb_us=38 µs` |

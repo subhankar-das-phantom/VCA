@@ -1,5 +1,5 @@
 # VCA Project — Full Context Handoff (Complete Master History & Current State)
-*Updated: 2026-12-17 | Preserves Phases 0–8 foundation AND documents Autonomous Evolution Cycles 1–3 (Local `Windows.Media.Ocr`, Visual OCR Click Fallback, Live Ollama KV Warm-up, 34-Variant Capability Planner, Structured Browser Extraction, Context Clearing & `vca preferences`).*
+*Updated: 2026-12-17 | Preserves Phases 0–8 foundation AND documents Autonomous Evolution Cycles 1–4 (Step Outcome & Idempotency Reliability, `86.5%` Live Ollama Eval, Hardened UIA/OCR Interaction, Live Chrome Link-Nav/Compositor Fix, Multi-Model Speech Bench, Native GUI Clear Task/Chat + Blocked State, and Cross-Turn Incognito Context Isolation).*
 
 ---
 
@@ -25,6 +25,13 @@
 ```text
 Branch: main
 Recent timeline (newest -> baseline):
+  2c33542  Cycle 4 Iteration E: Wake occluded Chrome CDP tabs via Page.bringToFront before interaction
+  1793078  Cycle 4 Iteration D: Speech bench multi-model fix, GUI task/chat controls & Blocked state, incognito leak audit
+  7582d51  Cycle 4 Iteration C: Harden UIA/OCR interaction, browser link-nav recovery & live Chrome suite
+  52d9a42  feat(reasoning): optimize prompt budget, repair path/quote escapes & reach 86.5% Ollama eval accuracy
+  d0de549  feat(workflow): distinguish step outcome states, enforce idempotency & add Cycle 4 E2E suite
+  a8487d2  docs: record Cycle 3 verification totals, OCR/Ollama benchmarks, security perimeter & updated handoff
+  b136e0d  Complete Autonomous Evolution Cycle 3: Local OCR, visual targeting, capability planner & structured context
   7f6aaee  Add isolated incognito browser automation and same-chat AI tab continuation
   b6a0e3f  Fix ChatGPT/Gemini submission, active-tab CDP auto-attach, contenteditable discovery & Turn-2 prompts
   b50149a  Use shallow DOM.getDocument (depth 2) + per-candidate describeNode for live ChatGPT/Gemini Chrome bridge
@@ -274,9 +281,9 @@ src/
     └── win32_gui.rs                 Fluent Dark Win32 GUI, BitBlt, tray, overlay pill, model cards, dialogs
 ```
 
-### Tests (`20` files), Extension, & Installer
+### Tests (`21` files), Extension, & Installer
 
-- `tests/`: `browser_adversarial_tests.rs`, `cancellation_tests.rs`, `chrome_bridge_tests.rs`, `context_tests.rs`, `intent_tests.rs`, `latency_tests.rs`, `phase3_integration_tests.rs`, `phase4_integration_tests.rs`, `phase5_integration_tests.rs`, `phase7_runtime_ui_tests.rs`, `phase8_security_audit_tests.rs`, `reasoning_adversarial_tests.rs`, `reasoning_safety_tests.rs`, `safety_adversarial_tests.rs`, `safety_tests.rs`, `speech_tests.rs`, `stage6b8_e2e_workflow_tests.rs`, `unified_integration_tests.rs`, `unified_safety_tests.rs`, `windows_integration.rs` (plus `tests/common/mod.rs`).
+- `tests/`: `browser_adversarial_tests.rs`, `cancellation_tests.rs`, `chrome_bridge_tests.rs`, `context_tests.rs`, `cycle4_e2e_workflow_tests.rs`, `intent_tests.rs`, `latency_tests.rs`, `phase3_integration_tests.rs`, `phase4_integration_tests.rs`, `phase5_integration_tests.rs`, `phase7_runtime_ui_tests.rs`, `phase8_security_audit_tests.rs`, `reasoning_adversarial_tests.rs`, `reasoning_safety_tests.rs`, `safety_adversarial_tests.rs`, `safety_tests.rs`, `speech_tests.rs`, `stage6b8_e2e_workflow_tests.rs`, `unified_integration_tests.rs`, `unified_safety_tests.rs`, `windows_integration.rs` (plus `tests/common/mod.rs`).
 - `extension/`: `manifest.json`, `background.js`, `popup.html`, `popup.js`, `README.md`.
 - `installer/`: `build_installer_bundle.ps1`, `vca.iss`.
 
@@ -383,7 +390,7 @@ Key reasoning defaults & fields (`src/config/schema.rs`):
 ## 10. Key Reference & Documentation Links
 
 - [`README.md`](file:///d:/SIDE%20PROJECTS/VCA/README.md) — Overview & Quick Start
-- [`docs/ENGINEERING_JOURNAL.md`](file:///d:/SIDE%20PROJECTS/VCA/docs/ENGINEERING_JOURNAL.md) — Capability Matrix, Prioritized Backlog, and Autonomous Evolution Cycles 1–3 (`449` unit/integration tests + `6/6` live Windows checks + live OCR & Ollama benchmarks)
+- [`docs/ENGINEERING_JOURNAL.md`](file:///d:/SIDE%20PROJECTS/VCA/docs/ENGINEERING_JOURNAL.md) — Capability Matrix, Prioritized Backlog, and Autonomous Evolution Cycles 1–4 (`461` unit/integration tests + `12/12` non-interactive live Windows checks + live Chrome bridge, OCR, speech parity & `86.5%` Ollama eval)
 - [`docs/ARCHITECTURE.md`](file:///d:/SIDE%20PROJECTS/VCA/docs/ARCHITECTURE.md) — Full 10-stage pipeline, UIA/CDP, Reasoning, Bridge & UI architecture
 - [`docs/PHASE_6B_VALIDATION.md`](file:///d:/SIDE%20PROJECTS/VCA/docs/PHASE_6B_VALIDATION.md) — Ollama lifecycle, 52-case comparison benchmark & audio probe results
 - [`docs/PHASE_7_UI.md`](file:///d:/SIDE%20PROJECTS/VCA/docs/PHASE_7_UI.md) — Fluent Dark Win32 UI, Tray, `VcaVoiceOverlayPill`, Model Inventory & 9-step shutdown

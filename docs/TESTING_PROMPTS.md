@@ -214,19 +214,27 @@ Run these against `interactive` (with `[reasoning] enabled = true`) to verify `S
 ## 5. Automated Verification & Benchmark Suite
 
 ```powershell
-# Full offline unit + integration suite (449 passed, 0 failed, 12 opt-in ignored tests)
+# Full offline unit + integration suite (461 passed, 0 failed, 13 opt-in ignored tests)
 node --check extension\background.js
 cargo fmt --all -- --check
 cargo clippy --all-targets -j 2 -- -D warnings
 cargo test -j 2
 
-# Phase 6 reasoning safety, adversarial & Chrome Native Messaging bridge tests only
-cargo test --test reasoning_safety_tests --test reasoning_adversarial_tests --test chrome_bridge_tests
+# Targeted Cycle 4 reliability, GUI runtime & security/audit suites
+cargo test -j 2 --test cycle4_e2e_workflow_tests --test phase7_runtime_ui_tests --test phase8_security_audit_tests --test chrome_bridge_tests --test speech_tests
 
-# Live Cycle 3 Ollama eval (52 cases + concurrent audio probe) & Unified benchmark
+# Side-by-side Release Speech benchmark (Parakeet TDT 0.6B v3 INT8 vs Moonshine Base INT8)
+.\target\release\vca.exe speech-bench --model parakeet-v3 --short-wav target\bench_wavs\short.wav --medium-wav target\bench_wavs\medium.wav --long-wav target\bench_wavs\long.wav --iterations 3 2>&1 | Out-String
+.\target\release\vca.exe speech-bench --model base --short-wav target\bench_wavs\short.wav --medium-wav target\bench_wavs\medium.wav --long-wav target\bench_wavs\long.wav --iterations 3 2>&1 | Out-String
+
+# Live Cycle 4 Ollama eval (52 cases + concurrent audio probe -> 86.5% exact, 100% Rust safe), Reasoning bench & Unified bench
 .\target\release\vca.exe --config config/local.toml reasoning-eval --timeout-ms 20000 --audio-probe | Out-String
+.\target\release\vca.exe --config config/local.toml reasoning-bench --iterations 2 | Out-String
 .\target\release\vca.exe unified-bench --iterations 50 | Out-String
 
-# Opt-in live Windows 11 desktop integration tests (run sequentially when Notepad single-instance UIA runs)
-cargo test -j 2 --test windows_integration -- --ignored --test-threads=1 --nocapture live_windows_capture_ocr_and_uia_bounding_rect_integration
+# Non-interactive sequential live Windows 11 integration tests (12/12 passed; excludes human-keypress PTT test)
+cargo test -j 2 --test windows_integration -- --ignored --test-threads=1 --skip live_physical_ptt_to_transcript_workflow --nocapture
+
+# Interactive human Push-to-Talk microphone verification (run manually and press Ctrl+Space within 10s)
+cargo test -j 2 --test windows_integration live_physical_ptt_to_transcript_workflow -- --ignored --nocapture
 ```
