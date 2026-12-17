@@ -24,6 +24,8 @@ pub enum ReferenceKind {
     },
     /// E.g., "Summarize it", "Summarize that"
     SummarizeLast,
+    /// E.g., "Make it shorter", "Shorten the summary", "Brief summary"
+    ShortenSummary,
     /// E.g., "Read that", "Read it", "Read this"
     ReadLast,
     /// E.g., "Copy the important points", "Copy the summary", "Copy that"
@@ -173,6 +175,13 @@ impl DeterministicParser {
             };
         }
 
+        // Follow-up Save-As in the active editor ("Save it as installation-notes.txt").
+        if let Some(intent) =
+            parse_standalone_save_as_intent(&cmd_norm, cmd_raw, context.active_app.as_deref())
+        {
+            return intent;
+        }
+
         // Compound clauses split cleanly on ", and then " / " and then " / ", then " / " then " / " and "
         // while keeping "search for X and Y" and "type X and Y" intact.
         let clauses = split_compound_clauses(cmd_raw);
@@ -203,7 +212,8 @@ impl DeterministicParser {
                             ActionKind::NavigateBrowser { browser_id, .. }
                             | ActionKind::SearchWeb { browser_id, .. }
                             | ActionKind::BrowserNewTab { browser_id, .. }
-                            | ActionKind::BrowserSwitchTab { browser_id, .. } => {
+                            | ActionKind::BrowserSwitchTab { browser_id, .. }
+                            | ActionKind::BrowserSwitchOtherTab { browser_id } => {
                                 active_browser_in_chain = browser_id.clone();
                                 active_app_in_chain = Some(browser_id.clone());
                             }
@@ -635,6 +645,35 @@ fn parse_single_clause(
     }
     if matches!(
         norm.as_str(),
+        "don't save"
+            | "dont save"
+            | "don't save it"
+            | "dont save it"
+            | "do not save"
+            | "do not save it"
+    ) {
+        return Some(vec![ActionKind::CancelTask {
+            reason: "user requested not to save".to_string(),
+        }]);
+    }
+
+    if matches!(
+        norm.as_str(),
+        "use the other tab"
+            | "use other tab"
+            | "switch to the other tab"
+            | "switch to other tab"
+            | "go to the other tab"
+            | "go to other tab"
+            | "other tab"
+    ) {
+        return Some(vec![ActionKind::BrowserSwitchOtherTab {
+            browser_id: active_browser.to_string(),
+        }]);
+    }
+
+    if matches!(
+        norm.as_str(),
         "close tab" | "close the tab" | "close this tab" | "close current tab"
     ) {
         return Some(vec![ActionKind::BrowserCloseTab {
@@ -825,7 +864,7 @@ fn parse_single_clause(
         }
     }
 
-    // Web & AI-site search ("search for React documentation?", "search X on chatgpt", "look up X", "find X", "browse for X").
+    // Web & AI-site search ("search for React documentation?", "search Chrome for X", "search X on chatgpt", "look up X", "find X", "browse for X").
     if let Some(query_part) = strip_any_prefix(
         clean_raw.trim(),
         &[
@@ -839,6 +878,14 @@ fn parse_single_clause(
     ) {
         let query = trim_trailing_sentence_punct(query_part);
         if !query.is_empty() {
+            if let Some((explicit_browser, browser_query)) =
+                split_leading_browser_for_query(query, registry)
+            {
+                return Some(vec![ActionKind::SearchWeb {
+                    query: browser_query,
+                    browser_id: explicit_browser,
+                }]);
+            }
             if let Some((stripped_query, dest)) = split_ai_destination_suffix(query) {
                 let q = stripped_query.trim();
                 let q_opt = (!q.is_empty()).then_some(q);
@@ -1210,6 +1257,21 @@ fn try_parse_context_or_reference(
         }
     }
 
+    if matches!(
+        cmd_norm,
+        "not that button"
+            | "no not that button"
+            | "wrong button"
+            | "thats the wrong button"
+            | "that's the wrong button"
+            | "not that one"
+            | "no not that one"
+    ) {
+        return Some(ParsedIntent::NeedsClarification {
+            message: "Understood — I won't use that control. Please name the exact button label you want, or ask 'what buttons are available'.".to_string(),
+        });
+    }
+
     // 5. Corrections with "no ..." / "actually ..." / "... instead".
     let has_correction_prefix = cmd_norm.starts_with("no ") || cmd_norm.starts_with("actually ");
     let has_instead_suffix = cmd_norm.ends_with(" instead");
@@ -1313,6 +1375,27 @@ fn try_parse_context_or_reference(
     ) {
         return Some(ParsedIntent::ReferenceRequest {
             kind: ReferenceKind::SummarizeLast,
+            raw: raw.to_string(),
+        });
+    }
+    if matches!(
+        cmd_norm,
+        "make it shorter"
+            | "make that shorter"
+            | "make summary shorter"
+            | "make the summary shorter"
+            | "shorter"
+            | "shorter summary"
+            | "shorten it"
+            | "shorten that"
+            | "shorten the summary"
+            | "brief summary"
+            | "give me a shorter summary"
+            | "summarize it concisely"
+            | "summarize concisely"
+    ) {
+        return Some(ParsedIntent::ReferenceRequest {
+            kind: ReferenceKind::ShortenSummary,
             raw: raw.to_string(),
         });
     }
@@ -2013,6 +2096,146 @@ fn parse_create_and_save_note_command(norm: &str, raw: &str) -> Option<Vec<Actio
     ])
 }
 
+fn parse_standalone_save_as_intent(
+    norm: &str,
+    raw: &str,
+    active_app: Option<&str>,
+) -> Option<ParsedIntent> {
+    use crate::execution::action::{KeyCode, Modifier};
+
+    const PREFIXES: &[&str] = &[
+        "save it on my desktop as ",
+        "save it on desktop as ",
+        "save it on my desktop to ",
+        "save it on desktop to ",
+        "save this on my desktop as ",
+        "save this on desktop as ",
+        "save file on desktop as ",
+        "save it as ",
+        "save this as ",
+        "save file as ",
+        "save note as ",
+        "save as ",
+        "save it to ",
+        "save this to ",
+        "save to ",
+    ];
+
+    let raw_lower = raw.trim().to_ascii_lowercase();
+    let trimmed_raw = strip_polite_prefixes(raw.trim());
+    let tail_raw =
+        strip_any_prefix(trimmed_raw, PREFIXES).or_else(|| strip_any_prefix(norm, PREFIXES))?;
+    let tail_raw = tail_raw
+        .trim()
+        .trim_end_matches(['.', '!', '?', ';', ','])
+        .trim()
+        .trim_matches(['"', '\''])
+        .trim();
+
+    let wants_desktop = raw_lower.contains("desktop");
+    if tail_raw.is_empty()
+        || tail_raw.contains("..")
+        || tail_raw.chars().any(char::is_control)
+        || tail_raw
+            .chars()
+            .any(|c| matches!(c, '*' | '?' | '<' | '>' | '|'))
+    {
+        return Some(ParsedIntent::NeedsClarification {
+            message: "Refused save path: please provide a clean file name without wildcards or '..' traversal.".to_string(),
+        });
+    }
+
+    let lower_tail = tail_raw.to_ascii_lowercase();
+    if lower_tail.contains("\\windows")
+        || lower_tail.contains("\\system32")
+        || lower_tail.contains("\\program files")
+        || [
+            ".exe", ".bat", ".cmd", ".ps1", ".vbs", ".js", ".msi", ".dll",
+        ]
+        .iter()
+        .any(|ext| lower_tail.ends_with(ext))
+    {
+        return Some(ParsedIntent::NeedsClarification {
+            message: format!(
+                "Blocked unsafe save target '{tail_raw}'. Specify a text or document filename such as 'notes.txt'."
+            ),
+        });
+    }
+
+    let candidate_path = std::path::PathBuf::from(tail_raw);
+    let save_path = if candidate_path.is_absolute() && !wants_desktop {
+        if candidate_path.file_name().is_none() {
+            return Some(ParsedIntent::NeedsClarification {
+                message: "Please include a filename in the save path.".to_string(),
+            });
+        }
+        candidate_path
+    } else if tail_raw.contains('\\') || tail_raw.contains('/') {
+        return Some(ParsedIntent::NeedsClarification {
+            message: format!(
+                "For safety, relative folders aren't guessed ('{tail_raw}'). Provide just a filename (saved to Desktop) or an explicit full path."
+            ),
+        });
+    } else {
+        let filename = if tail_raw.contains('.') {
+            tail_raw.to_string()
+        } else {
+            format!("{tail_raw}.txt")
+        };
+        let desktop_dir = std::env::var_os("USERPROFILE")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir)
+            .join("Desktop");
+        desktop_dir.join(filename)
+    };
+
+    match active_app {
+        Some(app_id) if app_id.eq_ignore_ascii_case("notepad") => {}
+        _ => {
+            return Some(ParsedIntent::NeedsClarification {
+                message: format!(
+                    "Open or focus Notepad first so I know which document to save as '{}'.",
+                    save_path.display()
+                ),
+            });
+        }
+    }
+
+    let save_path_text = save_path.display().to_string();
+    let actions = ensure_readiness_before_input_actions(vec![
+        ActionKind::FocusApplication {
+            app_id: "notepad".to_string(),
+        },
+        ActionKind::PressKey {
+            chord: KeyChord {
+                modifiers: vec![Modifier::Ctrl],
+                key: KeyCode::Char('S'),
+            },
+            expected_app_id: Some("notepad".to_string()),
+        },
+        ActionKind::TypeText {
+            text: save_path_text,
+            expected_app_id: Some("notepad".to_string()),
+        },
+        ActionKind::PressKey {
+            chord: KeyChord {
+                modifiers: Vec::new(),
+                key: KeyCode::Enter,
+            },
+            expected_app_id: Some("notepad".to_string()),
+        },
+        ActionKind::VerifyFileSaved {
+            path: save_path,
+            timeout_ms: 4000,
+        },
+    ]);
+
+    Some(ParsedIntent::Actions {
+        actions,
+        supersedes_active: false,
+    })
+}
+
 fn ui_control_kind_from_phrase(lower: &str) -> Option<crate::interaction::contracts::TargetKind> {
     use crate::interaction::contracts::TargetKind;
     let trimmed = lower.trim();
@@ -2028,6 +2251,28 @@ fn ui_control_kind_from_phrase(lower: &str) -> Option<crate::interaction::contra
         Some(TargetKind::Link)
     } else if trimmed.ends_with(" panel") {
         Some(TargetKind::Group)
+    } else {
+        None
+    }
+}
+
+fn split_leading_browser_for_query(
+    query_raw: &str,
+    registry: &ApplicationRegistry,
+) -> Option<(String, String)> {
+    let trimmed = query_raw.trim();
+    let trimmed = strip_any_prefix(trimmed, &["on ", "in "]).unwrap_or(trimmed);
+    let lower = trimmed.to_ascii_lowercase();
+    let idx = lower.find(" for ")?;
+    let head = trimmed[..idx].trim();
+    let tail = trimmed[idx + " for ".len()..].trim();
+    if head.is_empty() || tail.is_empty() {
+        return None;
+    }
+    let head_norm = normalize_command(head);
+    let app = registry.resolve_app(&head_norm)?;
+    if is_browser_id(&app.id) {
+        Some((app.id.clone(), tail.to_string()))
     } else {
         None
     }

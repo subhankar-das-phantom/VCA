@@ -1737,4 +1737,99 @@ mod win_tests {
             other => panic!("expected Executed from Parakeet WAV pipeline, got {other:?}"),
         }
     }
+
+    #[tokio::test]
+    #[ignore = "Sequentially probes live Windows 11 apps (Notepad, Explorer, Chrome/Edge, Settings/Terminal) for UIA/OCR/window compatibility"]
+    async fn live_cycle5_desktop_app_compatibility_matrix() {
+        use vca::automation::platform::UiaSearchOptions;
+        use vca::execution::cancellation::CancellationController;
+
+        let apps = built_in_app_defaults();
+        let discovered = discover_applications(&apps);
+        let cfg = ApplicationsConfig {
+            applications: apps,
+            folders: BTreeMap::new(),
+        };
+        let registry = ApplicationRegistry::from_config(&cfg, &discovered);
+        let platform = Arc::new(NativePlatform::new());
+        let uia = platform.uia_backend().expect("Win32 UIA backend missing");
+        let cancel_ctrl = CancellationController::new();
+        let tok = cancel_ctrl.begin_task(None);
+
+        let before_hwnds: std::collections::HashSet<isize> = platform
+            .enumerate_windows()
+            .unwrap()
+            .into_iter()
+            .map(|w| w.hwnd)
+            .collect();
+
+        // 1. Live Notepad probe: launch, discover UIA, maximize/restore, read, close cleanly.
+        let mut session = VcaSession::new(platform.clone(), VcaConfig::default(), registry.clone());
+        let open_np = session.handle_utterance("Open Notepad.").await.unwrap();
+        assert!(open_np.outcomes[0].is_completed());
+        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+        let np_win = platform
+            .enumerate_windows()
+            .unwrap()
+            .into_iter()
+            .find(|w| w.process_name.eq_ignore_ascii_case("notepad.exe") && w.is_visible);
+        if let Some(ref win) = np_win {
+            let controls = uia
+                .discover_interactive_controls(win.hwnd, &UiaSearchOptions::default(), Some(&tok))
+                .unwrap_or_default();
+            let edits = uia
+                .discover_editable_controls(win.hwnd, &UiaSearchOptions::default(), Some(&tok))
+                .unwrap_or_default();
+            let max_rep = session.handle_utterance("Maximize Notepad.").await.unwrap();
+            let res_rep = session.handle_utterance("Restore Notepad.").await.unwrap();
+            println!(
+                "[COMPAT:Notepad] discovered={} editable={} interactive={} maximize_ok={} restore_ok={}",
+                discovered.contains_key("notepad"),
+                edits.len(),
+                controls.len(),
+                max_rep.outcomes.iter().all(|o| o.is_completed()),
+                res_rep.outcomes.iter().all(|o| o.is_completed())
+            );
+            if !before_hwnds.contains(&win.hwnd) {
+                let _ = platform.close_window(win.hwnd);
+            }
+        }
+
+        // 2. Non-destructive read-only probe of already-open Windows desktop surfaces (Explorer, Chrome, Edge, VS Code, Terminal, Settings).
+        let open_windows = platform.enumerate_windows().unwrap();
+        for (label, proc_names) in [
+            ("Explorer", &["explorer.exe"][..]),
+            ("Chrome", &["chrome.exe"][..]),
+            ("Edge", &["msedge.exe"][..]),
+            ("VSCode", &["Code.exe"][..]),
+            ("WindowsTerminal", &["WindowsTerminal.exe"][..]),
+            (
+                "WindowsSettings",
+                &["SystemSettings.exe", "ApplicationFrameHost.exe"][..],
+            ),
+        ] {
+            let found = open_windows.iter().find(|w| {
+                w.is_visible
+                    && proc_names
+                        .iter()
+                        .any(|p| w.process_name.eq_ignore_ascii_case(p))
+            });
+            if let Some(w) = found {
+                let inter = uia
+                    .discover_interactive_controls(w.hwnd, &UiaSearchOptions::default(), Some(&tok))
+                    .map(|v| v.len())
+                    .unwrap_or(0);
+                let edits = uia
+                    .discover_editable_controls(w.hwnd, &UiaSearchOptions::default(), Some(&tok))
+                    .map(|v| v.len())
+                    .unwrap_or(0);
+                println!(
+                    "[COMPAT:{label}] status=RUNNING title=\"{}\" elevated={} uia_interactive={} uia_editable={}",
+                    w.title, w.is_elevated, inter, edits
+                );
+            } else {
+                println!("[COMPAT:{label}] status=NOT_RUNNING (non-destructive probe skipped)");
+            }
+        }
+    }
 }

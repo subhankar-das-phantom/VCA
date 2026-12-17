@@ -217,6 +217,8 @@ impl SafetyPolicy {
                 SafetyVerdict::Allowed
             }
 
+            ActionKind::BrowserSwitchOtherTab { .. } => SafetyVerdict::Allowed,
+
             ActionKind::BrowserFocusElement { hint, .. } => {
                 if let Err(verdict) = UntrustedDataGuard::reject_if_untrusted(hint) {
                     return verdict;
@@ -832,6 +834,7 @@ fn action_tag(action: &ActionKind) -> &'static str {
         ActionKind::NavigateBrowser { .. } => "NAVIGATE_BROWSER",
         ActionKind::BrowserNewTab { .. } => "BROWSER_NEW_TAB",
         ActionKind::BrowserSwitchTab { .. } => "BROWSER_SWITCH_TAB",
+        ActionKind::BrowserSwitchOtherTab { .. } => "BROWSER_SWITCH_OTHER_TAB",
         ActionKind::BrowserCloseTab { .. } => "BROWSER_CLOSE_TAB",
         ActionKind::BrowserNavigateBack { .. } => "BROWSER_NAVIGATE_BACK",
         ActionKind::BrowserNavigateForward { .. } => "BROWSER_NAVIGATE_FORWARD",

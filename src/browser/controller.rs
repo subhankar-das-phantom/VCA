@@ -1140,6 +1140,36 @@ impl BrowserController {
         })
     }
 
+    pub async fn switch_to_other_tab(
+        &self,
+        browser: BrowserKind,
+        registry: &ApplicationRegistry,
+        token: &TaskToken,
+    ) -> Result<BrowserOperationResult, BrowserError> {
+        self.ensure_connected(browser, registry, token).await?;
+        let mut guard = self.state.lock().await;
+        let current_target_id = guard.active_target.as_ref().map(|t| t.target_id.clone());
+        let current_incog = guard.active_tab_incognito;
+        let (transport, _, _) = snapshot_session(&mut guard)?;
+        let navigator = BrowserNavigator::new(transport, self.op_timeout);
+        let (tab, new_sid) = navigator
+            .switch_to_other_tab(current_target_id.as_deref(), Some(current_incog), token)
+            .await?;
+        guard.cdp_session_id = Some(new_sid.clone());
+        guard.active_target = Some(identity_from_tab(&tab, Some(new_sid)));
+        guard.active_tab_incognito = tab.incognito;
+        guard.active_element_hint = None;
+        Ok(BrowserOperationResult {
+            operation: "switch_other_tab".to_string(),
+            tab: Some(tab.clone()),
+            matched_element: None,
+            page_text: None,
+            elapsed_ms: 0.0,
+            verified: true,
+            detail: format!("Switched to the other tab '{}' ({})", tab.title, tab.url),
+        })
+    }
+
     pub async fn close_tab(
         &self,
         target_query: Option<&str>,

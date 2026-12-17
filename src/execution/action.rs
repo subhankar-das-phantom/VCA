@@ -224,6 +224,9 @@ pub enum ActionKind {
         browser_id: String,
         query: String,
     },
+    BrowserSwitchOtherTab {
+        browser_id: String,
+    },
     BrowserCloseTab {
         browser_id: String,
         target: Option<String>,
@@ -352,6 +355,7 @@ impl ActionKind {
             self,
             ActionKind::BrowserNewTab { url: None, .. }
                 | ActionKind::BrowserSwitchTab { .. }
+                | ActionKind::BrowserSwitchOtherTab { .. }
                 | ActionKind::BrowserCloseTab { .. }
                 | ActionKind::BrowserNavigateBack { .. }
                 | ActionKind::BrowserNavigateForward { .. }
@@ -400,6 +404,7 @@ impl ActionKind {
 
             ActionKind::BrowserNewTab { .. }
             | ActionKind::BrowserSwitchTab { .. }
+            | ActionKind::BrowserSwitchOtherTab { .. }
             | ActionKind::BrowserCloseTab { .. }
             | ActionKind::BrowserNavigateBack { .. }
             | ActionKind::BrowserNavigateForward { .. }

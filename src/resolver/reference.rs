@@ -108,6 +108,7 @@ pub fn resolve_reference(
             raw_target,
         } => resolve_target_pronoun(action_hint.as_deref(), raw_target, context, default_browser),
         ReferenceKind::SummarizeLast => resolve_summarize_last(context, default_browser),
+        ReferenceKind::ShortenSummary => resolve_shorten_summary(context),
         ReferenceKind::ReadLast => resolve_read_last(context, default_browser),
         ReferenceKind::CopyPoints => resolve_copy_points(context),
         ReferenceKind::CopyCommands => resolve_copy_commands(context),
@@ -322,23 +323,88 @@ fn resolve_summarize_last(
     })
 }
 
+fn resolve_shorten_summary(context: &TaskContext) -> ResolutionResult<ResolvedCommand> {
+    let Some(ref snap) = context.last_extracted_content else {
+        return ResolutionResult::NeedsClarification(
+            "No active summary or extracted content yet. Read a page or window first, then ask to make it shorter.".to_string(),
+        );
+    };
+    let short = shorten_summary_text(&snap.summary, &snap.important_points);
+    if short.is_empty() {
+        return ResolutionResult::NeedsClarification(
+            "The active extracted content does not have enough summary text to shorten further."
+                .to_string(),
+        );
+    }
+    ResolutionResult::Resolved(ResolvedCommand {
+        actions: vec![ActionKind::ReportContextSummary {
+            source_label: format!("concise {}", snap.source_label),
+            summary: short,
+        }],
+        supersedes_active: false,
+        summary: format!("condense summary ({})", snap.source_label),
+        clarified_browser: None,
+        clarified_destination: None,
+    })
+}
+
+fn shorten_summary_text(summary: &str, points: &[String]) -> String {
+    let base = summary.trim();
+    if base.is_empty() {
+        return points
+            .first()
+            .map(|p| p.trim().to_string())
+            .unwrap_or_default();
+    }
+    let first_sentence = base
+        .split_terminator(['.', '!', '?', ';', '|'])
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+        .unwrap_or(base);
+    let candidate = if first_sentence.len() + 20 < base.len() {
+        first_sentence.to_string()
+    } else if let Some(first_pt) = points.first().map(|p| p.trim()).filter(|p| !p.is_empty()) {
+        first_pt.to_string()
+    } else {
+        base.to_string()
+    };
+    let chars: Vec<char> = candidate.chars().collect();
+    if chars.len() > 140 {
+        let truncated: String = chars.into_iter().take(137).collect();
+        format!("{}...", truncated.trim_end())
+    } else {
+        candidate
+    }
+}
+
 fn resolve_copy_points(context: &TaskContext) -> ResolutionResult<ResolvedCommand> {
-    if let Some(ref snap) = context.last_extracted_content
-        && !snap.important_points.is_empty()
-    {
-        return ResolutionResult::Resolved(ResolvedCommand {
-            actions: vec![ActionKind::WriteClipboard {
-                text: snap.important_points.join("\r\n"),
-            }],
-            supersedes_active: false,
-            summary: format!(
-                "copy {} key point(s) from {}",
-                snap.important_points.len(),
-                snap.source_label
-            ),
-            clarified_browser: None,
-            clarified_destination: None,
-        });
+    if let Some(ref snap) = context.last_extracted_content {
+        if !snap.important_points.is_empty() {
+            return ResolutionResult::Resolved(ResolvedCommand {
+                actions: vec![ActionKind::WriteClipboard {
+                    text: snap.important_points.join("\r\n"),
+                }],
+                supersedes_active: false,
+                summary: format!(
+                    "copy {} key point(s) from {}",
+                    snap.important_points.len(),
+                    snap.source_label
+                ),
+                clarified_browser: None,
+                clarified_destination: None,
+            });
+        }
+        if !snap.summary.trim().is_empty() {
+            return ResolutionResult::Resolved(ResolvedCommand {
+                actions: vec![ActionKind::WriteClipboard {
+                    text: snap.summary.clone(),
+                }],
+                supersedes_active: false,
+                summary: format!("copy summary from {}", snap.source_label),
+                clarified_browser: None,
+                clarified_destination: None,
+            });
+        }
     }
     if let Ok(ctrl_c) = crate::execution::action::KeyChord::parse("Ctrl+C") {
         return ResolutionResult::Resolved(ResolvedCommand {

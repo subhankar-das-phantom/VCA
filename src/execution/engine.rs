@@ -1161,6 +1161,23 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                 ))
             }
 
+            ActionKind::BrowserSwitchOtherTab { browser_id } => {
+                let bc = self.require_browser_controller()?;
+                let kind = BrowserKind::from_app_id(browser_id)
+                    .ok_or_else(|| AutomationError::ApplicationNotFound(browser_id.clone()))?;
+                self.ensure_cdp_or_refuse_duplicate_browser(bc, kind, registry, token)
+                    .await?;
+                let res = bc
+                    .switch_to_other_tab(kind, registry, token)
+                    .await
+                    .map_err(map_browser_err)?;
+                record.timestamps.native_api_returned_at = Some(Instant::now());
+                Ok((
+                    res.detail.clone(),
+                    VerificationStatus::Verified { detail: res.detail },
+                ))
+            }
+
             ActionKind::BrowserCloseTab { target, .. } => {
                 let bc = self.require_browser_controller()?;
                 let res = bc
@@ -3381,8 +3398,13 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
             return self.try_connect_incognito_session(bc, kind, token).await;
         }
         let browser_id = kind.app_id();
-        if !bc.allows_managed_launch() || bc.is_active_session_for(Some(browser_id)).await {
+        if bc.is_active_session_for(Some(browser_id)).await {
             return true;
+        }
+        if !bc.allows_managed_launch() {
+            // Only forward to an injected non-managed transport when it is NOT already
+            // attached to a different browser (e.g., switching from Chrome extension to Edge).
+            return !bc.is_active_session_for(None).await;
         }
         if !allow_external_cdp_attach {
             return false;
@@ -3482,6 +3504,7 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
             | ActionKind::BrowserCloseTab { .. } => None,
             ActionKind::BrowserFocusElement { browser_id, .. } => browser_id.as_deref(),
             ActionKind::BrowserSwitchTab { browser_id, .. }
+            | ActionKind::BrowserSwitchOtherTab { browser_id }
             | ActionKind::BrowserNavigateBack { browser_id }
             | ActionKind::BrowserNavigateForward { browser_id }
             | ActionKind::BrowserReload { browser_id } => Some(browser_id.as_str()),

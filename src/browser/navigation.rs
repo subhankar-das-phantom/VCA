@@ -388,6 +388,76 @@ impl BrowserNavigator {
         Ok((tab, session_id))
     }
 
+    /// Switches to the unique other open tab when exactly two tabs exist in the current
+    /// incognito/normal isolation boundary; fails with an explicit ambiguity/single-tab error
+    /// otherwise rather than silently guessing.
+    pub async fn switch_to_other_tab(
+        &self,
+        active_target_id: Option<&str>,
+        expected_incognito: Option<bool>,
+        token: &TaskToken,
+    ) -> Result<(BrowserTab, String), BrowserError> {
+        ensure_not_stale(token, "switch_to_other_tab cancelled before dispatch")?;
+
+        let tabs = self
+            .targets
+            .list_tabs(active_target_id, Some(token), self.op_timeout)
+            .await?;
+
+        let scoped_tabs: Vec<BrowserTab> = match expected_incognito {
+            Some(incog) => tabs.into_iter().filter(|t| t.incognito == incog).collect(),
+            None => tabs,
+        };
+
+        let others: Vec<BrowserTab> = scoped_tabs
+            .iter()
+            .filter(|t| {
+                let is_current = active_target_id.is_some_and(|id| id == t.tab_id) || t.active;
+                !is_current
+            })
+            .cloned()
+            .collect();
+
+        match others.len() {
+            0 => Err(BrowserError::TargetNotFound(
+                "only one browser tab is open in this session; there is no other tab to switch to"
+                    .to_string(),
+            )),
+            1 => {
+                let mut tab = others.into_iter().next().expect("checked len == 1");
+                self.transport
+                    .send_command(
+                        None,
+                        "Target.activateTarget",
+                        json!({ "targetId": tab.tab_id }),
+                        Some(token),
+                        self.op_timeout,
+                    )
+                    .await?;
+
+                let session_id = self
+                    .targets
+                    .attach_to_target(&tab.tab_id, Some(token), self.op_timeout)
+                    .await?;
+
+                tab.session_id = Some(session_id.clone());
+                tab.active = true;
+                Ok((tab, session_id))
+            }
+            n => {
+                let titles = others
+                    .iter()
+                    .take(5)
+                    .map(|t| format!("'{}'", t.title))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                Err(BrowserError::TargetNotFound(format!(
+                    "ambiguous request 'use the other tab': {n} other tabs are open ({titles}); please name which tab to switch to"
+                )))
+            }
+        }
+    }
+
     /// Closes `tab_id` via `Target.closeTarget` and verifies `success: true` when present.
     pub async fn close_tab(
         &self,

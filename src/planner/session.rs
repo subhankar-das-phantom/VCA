@@ -930,6 +930,22 @@ impl<P: PlatformAutomation> VcaSession<P> {
                 self.context.last_extracted_content = None;
             } else if let Some(snapshot) = self.engine.take_last_extracted_content() {
                 self.context.last_extracted_content = Some(snapshot);
+            } else if let Some(short) = report.outcomes.iter().rev().find_map(|o| {
+                if o.is_completed()
+                    && let ActionKind::ReportContextSummary {
+                        source_label,
+                        summary,
+                    } = &o.record.kind
+                    && source_label.starts_with("concise ")
+                {
+                    Some(summary.clone())
+                } else {
+                    None
+                }
+            }) && let Some(ref mut snap) = self.context.last_extracted_content
+            {
+                snap.summary = short.clone();
+                snap.important_points = vec![short];
             }
             self.state_machine.transition(ConversationState::Idle);
         } else if let Some(last) = report.outcomes.last() {
@@ -1211,6 +1227,7 @@ impl<P: PlatformAutomation> VcaSession<P> {
                 a,
                 ActionKind::BrowserNewTab { .. }
                     | ActionKind::BrowserSwitchTab { .. }
+                    | ActionKind::BrowserSwitchOtherTab { .. }
                     | ActionKind::BrowserCloseTab { .. }
                     | ActionKind::BrowserNavigateBack { .. }
                     | ActionKind::BrowserNavigateForward { .. }
@@ -1391,6 +1408,7 @@ impl<P: PlatformAutomation> VcaSession<P> {
                 | ActionKind::SearchWeb { browser_id, .. }
                 | ActionKind::BrowserNewTab { browser_id, .. }
                 | ActionKind::BrowserSwitchTab { browser_id, .. }
+                | ActionKind::BrowserSwitchOtherTab { browser_id }
                 | ActionKind::BrowserCloseTab { browser_id, .. }
                 | ActionKind::BrowserNavigateBack { browser_id }
                 | ActionKind::BrowserNavigateForward { browser_id }
@@ -1567,6 +1585,7 @@ impl<P: PlatformAutomation> VcaSession<P> {
                 }
                 ActionKind::BrowserNewTab { browser_id, .. }
                 | ActionKind::BrowserSwitchTab { browser_id, .. }
+                | ActionKind::BrowserSwitchOtherTab { browser_id }
                 | ActionKind::BrowserNavigateBack { browser_id }
                 | ActionKind::BrowserNavigateForward { browser_id }
                 | ActionKind::BrowserReload { browser_id } => {
@@ -1948,6 +1967,15 @@ fn is_confirmation_reject_phrase(norm: &str) -> bool {
             | "deny"
             | "don't"
             | "dont"
+            | "don't save"
+            | "dont save"
+            | "don't save it"
+            | "dont save it"
+            | "do not"
+            | "do not save"
+            | "do not save it"
+            | "not that button"
+            | "wrong button"
             | "stop"
             | "abort"
             | "nevermind"
