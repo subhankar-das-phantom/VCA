@@ -376,6 +376,103 @@ impl ActionKind {
     ) -> bool {
         actions.into_iter().any(ActionKind::requires_browser_cdp)
     }
+
+    /// Classifies side-effect reversibility so retries and workflow recovery never
+    /// silently duplicate already-committed external or mutating operations.
+    pub fn side_effect_class(&self) -> ActionSideEffectClass {
+        match self {
+            ActionKind::WaitForWindow { .. }
+            | ActionKind::WaitForElement { .. }
+            | ActionKind::ReadPage { .. }
+            | ActionKind::ReadActiveWindow { .. }
+            | ActionKind::ReadClipboard { .. }
+            | ActionKind::ReadSelectedText { .. }
+            | ActionKind::InspectControls { .. }
+            | ActionKind::VerifyFileSaved { .. }
+            | ActionKind::ReportContextSummary { .. }
+            | ActionKind::CancelTask { .. } => ActionSideEffectClass::ReadOnlyIdempotent,
+
+            ActionKind::FocusApplication { .. }
+            | ActionKind::FocusControl { .. }
+            | ActionKind::BrowserFocusElement { .. } => {
+                ActionSideEffectClass::UIReadinessIdempotent
+            }
+
+            ActionKind::BrowserNewTab { .. }
+            | ActionKind::BrowserSwitchTab { .. }
+            | ActionKind::BrowserCloseTab { .. }
+            | ActionKind::BrowserNavigateBack { .. }
+            | ActionKind::BrowserNavigateForward { .. }
+            | ActionKind::BrowserReload { .. }
+            | ActionKind::NavigateBrowser { .. }
+            | ActionKind::SearchWeb { .. }
+            | ActionKind::Scroll { .. }
+            | ActionKind::ManageWindow { .. }
+            | ActionKind::WriteClipboard { .. }
+            | ActionKind::ToggleControl { .. }
+            | ActionKind::SelectOption { .. }
+            | ActionKind::ExpandCollapseControl { .. }
+            | ActionKind::TypeText { .. }
+            | ActionKind::PrepareSummaryInApp { .. }
+            | ActionKind::EnterDictation { .. }
+            | ActionKind::ExitDictation => ActionSideEffectClass::MutatingReversible,
+
+            ActionKind::OpenApplication { .. }
+            | ActionKind::CloseApplication { .. }
+            | ActionKind::OpenFolder { .. }
+            | ActionKind::OpenFile { .. }
+            | ActionKind::ClickElement { .. }
+            | ActionKind::PressKey { .. }
+            | ActionKind::SubmitPrompt { .. }
+            | ActionKind::DeletePath { .. }
+            | ActionKind::OverwriteFile { .. }
+            | ActionKind::RunShellCommand { .. }
+            | ActionKind::ModifySecuritySetting { .. }
+            | ActionKind::ExternalPurchaseOrSend { .. } => {
+                ActionSideEffectClass::ExternalOrIrreversible
+            }
+        }
+    }
+
+    /// Returns true only for read-only or UI-focus readiness actions safe to retry automatically.
+    pub fn is_idempotent_for_retry(&self) -> bool {
+        matches!(
+            self.side_effect_class(),
+            ActionSideEffectClass::ReadOnlyIdempotent
+                | ActionSideEffectClass::UIReadinessIdempotent
+        )
+    }
+
+    /// Returns true if repeating this action after an uncertain or completed dispatch
+    /// could duplicate user-visible mutations or external side effects.
+    pub fn may_duplicate_side_effect_on_retry(&self) -> bool {
+        !self.is_idempotent_for_retry()
+    }
+}
+
+/// Side-effect classification for automatic retry and workflow-recovery idempotency guards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ActionSideEffectClass {
+    /// Inspects state or polls disk/UI without altering external state.
+    ReadOnlyIdempotent,
+    /// Focuses or locates controls idempotently before acting.
+    UIReadinessIdempotent,
+    /// Mutates active UI, clipboard, or browser tabs (skip re-run if already committed).
+    MutatingReversible,
+    /// Launches/closes apps, presses keys, clicks buttons, submits prompts, or touches persistent state.
+    ExternalOrIrreversible,
+}
+
+/// High-level structured outcome category for a single workflow step or action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ActionOutcomeClass {
+    Completed,
+    Failed,
+    Blocked,
+    TimedOut,
+    Cancelled,
+    Skipped,
+    ConfirmationRequired,
 }
 
 /// Full execution record for one action, including lifecycle trace and latency timings.

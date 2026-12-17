@@ -1865,13 +1865,17 @@ fn extract_focus_target(norm: &str) -> Option<&str> {
 fn parse_create_and_save_note_command(norm: &str, raw: &str) -> Option<Vec<ActionKind>> {
     use crate::execution::action::{KeyCode, Modifier};
 
-    if !(norm.contains("notepad") && norm.contains("save ") && norm.contains("desktop")) {
+    if !(norm.contains("notepad")
+        && norm.contains("save ")
+        && (norm.contains("desktop") || norm.contains("save it to ") || norm.contains("save to ")))
+    {
         return None;
     }
 
     let note_text = if let Some(idx) = norm.find("write ") {
         let after_write = raw[idx..]
             .split_once("save ")
+            .or_else(|| raw[idx..].split_once("Save "))
             .map(|(head, _)| head)
             .unwrap_or(&raw[idx..]);
         let body = after_write
@@ -1879,8 +1883,10 @@ fn parse_create_and_save_note_command(norm: &str, raw: &str) -> Option<Vec<Actio
             .or_else(|| after_write.strip_prefix("Write "))
             .unwrap_or(after_write)
             .trim()
+            .trim_end_matches(" and")
             .trim_end_matches([',', ';', '.'])
             .trim();
+        let body = body.strip_suffix(" and").map(str::trim).unwrap_or(body);
         let lower_body = body.to_ascii_lowercase();
         if lower_body.is_empty()
             || matches!(
@@ -1896,33 +1902,74 @@ fn parse_create_and_save_note_command(norm: &str, raw: &str) -> Option<Vec<Actio
         "Development Note: VCA local-first task workflow check.".to_string()
     };
 
-    let filename = if let Some(as_idx) = norm.rfind(" as ") {
-        let raw_name = norm[as_idx + 4..]
-            .split(" and ")
-            .next()
-            .unwrap_or("")
-            .trim();
-        let safe: String = raw_name
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
-            .take(48)
-            .collect();
-        if safe.is_empty() {
-            "development_note.txt".to_string()
-        } else if safe.ends_with(".txt") {
-            safe
-        } else {
-            format!("{safe}.txt")
-        }
-    } else {
-        "development_note.txt".to_string()
-    };
+    let explicit_to_path = raw
+        .to_ascii_lowercase()
+        .rfind("save it to ")
+        .map(|i| (i, "save it to ".len()))
+        .or_else(|| {
+            raw.to_ascii_lowercase()
+                .rfind("save to ")
+                .map(|i| (i, "save to ".len()))
+        })
+        .and_then(|(idx, prefix_len)| {
+            let candidate = raw[idx + prefix_len..]
+                .split(" and ")
+                .next()
+                .unwrap_or("")
+                .trim()
+                .trim_matches(['"', '\''])
+                .trim_end_matches([',', ';', '.'])
+                .trim();
+            if candidate.is_empty()
+                || candidate.contains("..")
+                || candidate.chars().any(char::is_control)
+            {
+                return None;
+            }
+            let lower_p = candidate.to_ascii_lowercase();
+            if lower_p.contains("\\windows")
+                || lower_p.contains("\\system32")
+                || lower_p.contains("\\program files")
+            {
+                return None;
+            }
+            let p = std::path::PathBuf::from(candidate);
+            (p.is_absolute() && p.file_name().is_some()).then_some(p)
+        });
 
-    let desktop_dir = std::env::var_os("USERPROFILE")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join("Desktop");
-    let save_path = desktop_dir.join(filename);
+    let save_path = if let Some(p) = explicit_to_path {
+        p
+    } else if norm.contains("desktop") {
+        let filename = if let Some(as_idx) = norm.rfind(" as ") {
+            let raw_name = norm[as_idx + 4..]
+                .split(" and ")
+                .next()
+                .unwrap_or("")
+                .trim();
+            let safe: String = raw_name
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+                .take(48)
+                .collect();
+            if safe.is_empty() {
+                "development_note.txt".to_string()
+            } else if safe.ends_with(".txt") {
+                safe
+            } else {
+                format!("{safe}.txt")
+            }
+        } else {
+            "development_note.txt".to_string()
+        };
+
+        let desktop_dir = std::env::var_os("USERPROFILE")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir)
+            .join("Desktop");
+        desktop_dir.join(filename)
+    } else {
+        return None;
+    };
     let save_path_text = save_path.display().to_string();
 
     Some(vec![

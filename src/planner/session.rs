@@ -14,9 +14,10 @@ use crate::execution::action::{ActionKind, TaskId};
 use crate::execution::cancellation::{CancellationController, TaskToken};
 use crate::execution::engine::{ExecutionEngine, PinnedWindowTarget, WorkflowExecutionAuth};
 use crate::execution::result::TaskReport;
+#[cfg(test)]
+use crate::execution::workflow::WorkflowStepState;
 use crate::execution::workflow::{
     WorkflowCoordinator, WorkflowDispatchEnv, WorkflowId, WorkflowPlan, WorkflowReport,
-    WorkflowStepState,
 };
 use crate::intent::{DeterministicParser, ParsedIntent};
 use crate::reasoning::{
@@ -1436,7 +1437,7 @@ impl<P: PlatformAutomation> VcaSession<P> {
         let Some(failed_idx) = failed_plan
             .steps
             .iter()
-            .position(|s| s.state == WorkflowStepState::Failed)
+            .position(|s| s.state.is_failure_or_blocked())
         else {
             return;
         };
@@ -1473,7 +1474,7 @@ impl<P: PlatformAutomation> VcaSession<P> {
         let Some(failed_idx) = failed_plan
             .steps
             .iter()
-            .position(|s| s.state == WorkflowStepState::Failed)
+            .position(|s| s.state.is_failure_or_blocked())
         else {
             return;
         };

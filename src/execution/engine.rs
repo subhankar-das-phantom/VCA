@@ -464,6 +464,46 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                 }
             }
             Err(ExecutionError::Cancelled(reason)) => cancel_record(record, &reason),
+            Err(ExecutionError::BlockedByPolicy(reason)) => {
+                let verif_reason = if reason.starts_with("BLOCKED:") {
+                    reason.clone()
+                } else {
+                    format!("BLOCKED: {reason}")
+                };
+                record.verification = VerificationStatus::Failed {
+                    reason: verif_reason,
+                };
+                record.transition(ExecutionLifecycle::Failed {
+                    error: reason.clone(),
+                });
+                record.timestamps.completed_at = Some(Instant::now());
+                let latencies = record.timestamps.breakdown();
+                ActionOutcome {
+                    record,
+                    message: reason,
+                    latencies,
+                }
+            }
+            Err(ExecutionError::ConfirmationRequired(reason)) => {
+                let verif_reason = if reason.starts_with("CONFIRM:") {
+                    reason.clone()
+                } else {
+                    format!("CONFIRM: {reason}")
+                };
+                record.verification = VerificationStatus::Failed {
+                    reason: verif_reason,
+                };
+                record.transition(ExecutionLifecycle::Failed {
+                    error: reason.clone(),
+                });
+                record.timestamps.completed_at = Some(Instant::now());
+                let latencies = record.timestamps.breakdown();
+                ActionOutcome {
+                    record,
+                    message: reason,
+                    latencies,
+                }
+            }
             Err(ExecutionError::Interaction(InteractionError::UnsafeOrUnauthorized(detail))) => {
                 let (verif_reason, user_msg) = if let Some(rest) = detail.strip_prefix("CONFIRM: ")
                 {
@@ -2069,6 +2109,7 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                     if let Ok(meta) = std::fs::metadata(path)
                         && meta.is_file()
                         && meta.len() > 0
+                        && std::fs::File::open(path).is_ok()
                     {
                         record.timestamps.native_api_returned_at = Some(Instant::now());
                         return Ok((
@@ -2079,16 +2120,18 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                             ),
                             VerificationStatus::Verified {
                                 detail: format!(
-                                    "Confirmed non-empty saved file at '{}'",
-                                    path.display()
+                                    "Confirmed readable non-empty saved file at '{}' ({} bytes)",
+                                    path.display(),
+                                    meta.len()
                                 ),
                             },
                         ));
                     }
                     if std::time::Instant::now() >= deadline {
                         return Err(AutomationError::PathNotFound(format!(
-                            "saved file could not be verified at '{}': missing or empty",
-                            path.display()
+                            "saved file could not be verified at '{}': missing or empty after {} ms",
+                            path.display(),
+                            (*timeout_ms).clamp(250, 10_000)
                         ))
                         .into());
                     }

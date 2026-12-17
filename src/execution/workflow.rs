@@ -1,7 +1,8 @@
 use crate::automation::application::ApplicationRegistry;
 use crate::automation::platform::PlatformAutomation;
 use crate::execution::action::{
-    ActionId, ActionKind, ActionRecord, ExecutionLifecycle, TaskId, VerificationStatus,
+    ActionId, ActionKind, ActionOutcomeClass, ActionRecord, ExecutionLifecycle, TaskId,
+    VerificationStatus,
 };
 use crate::execution::cancellation::{CancellationController, TaskToken};
 use crate::execution::engine::{ExecutionEngine, PinnedWindowTarget, WorkflowExecutionAuth};
@@ -15,6 +16,7 @@ use std::time::{Duration, Instant};
 pub const MAX_WORKFLOW_HISTORY: usize = 8;
 
 const MAX_SUPERSEDED_TRACKING: usize = 32;
+const MAX_COMMITTED_IDEMPOTENCY_KEYS: usize = 64;
 
 /// Monotonic identifier for a planned multi-step workflow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -30,15 +32,26 @@ pub enum WorkflowState {
     Cancelled,
 }
 
-/// Lifecycle state of an individual workflow step, distinguishing resumable steps.
+/// Lifecycle state of an individual workflow step, distinguishing failures,
+/// policy blocks, timeouts, skips, cancellations, and resumable steps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WorkflowStepState {
     Pending,
     Running,
     Completed,
     Failed,
+    Blocked,
+    TimedOut,
+    Skipped,
     Cancelled,
     Resumable,
+}
+
+impl WorkflowStepState {
+    /// Returns true if this step halted workflow execution with an error, block, or timeout.
+    pub fn is_failure_or_blocked(self) -> bool {
+        matches!(self, Self::Failed | Self::Blocked | Self::TimedOut)
+    }
 }
 
 /// One ordered step inside a `WorkflowPlan`.
@@ -54,6 +67,14 @@ pub struct WorkflowStep {
     pub max_retries: u8,
     #[serde(default)]
     pub attempts: u8,
+    #[serde(default)]
+    pub dispatch_attempted: bool,
+    #[serde(default)]
+    pub side_effect_committed: bool,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+    #[serde(default)]
+    pub outcome_class: Option<ActionOutcomeClass>,
 }
 
 /// Ordered sequence of deterministic actions tracked across generation boundaries.
@@ -86,6 +107,10 @@ impl WorkflowPlan {
                 depends_on: None,
                 max_retries: 0,
                 attempts: 0,
+                dispatch_attempted: false,
+                side_effect_committed: false,
+                idempotency_key: None,
+                outcome_class: None,
             })
             .collect();
         Self {
@@ -134,6 +159,42 @@ impl WorkflowPlan {
             .iter()
             .any(|s| s.state == WorkflowStepState::Resumable)
     }
+
+    /// Assigns an explicit idempotency key to one step index for duplicate-execution protection.
+    pub fn with_step_idempotency_key(mut self, step_idx: usize, key: impl Into<String>) -> Self {
+        if let Some(step) = self.steps.get_mut(step_idx) {
+            step.idempotency_key = Some(key.into());
+        }
+        self
+    }
+
+    pub fn skipped_steps(&self) -> usize {
+        self.steps
+            .iter()
+            .filter(|s| s.state == WorkflowStepState::Skipped)
+            .count()
+    }
+
+    pub fn blocked_steps(&self) -> usize {
+        self.steps
+            .iter()
+            .filter(|s| s.state == WorkflowStepState::Blocked)
+            .count()
+    }
+
+    pub fn timed_out_steps(&self) -> usize {
+        self.steps
+            .iter()
+            .filter(|s| s.state == WorkflowStepState::TimedOut)
+            .count()
+    }
+
+    pub fn failed_steps(&self) -> usize {
+        self.steps
+            .iter()
+            .filter(|s| s.state == WorkflowStepState::Failed)
+            .count()
+    }
 }
 
 /// Final report returned after executing or cancelling a workflow.
@@ -156,6 +217,26 @@ impl WorkflowReport {
 
     pub fn is_failed(&self) -> bool {
         self.plan.state == WorkflowState::Failed
+    }
+
+    pub fn is_timed_out(&self) -> bool {
+        self.plan
+            .steps
+            .iter()
+            .any(|s| s.state == WorkflowStepState::TimedOut)
+            || self.task_report.is_timed_out()
+    }
+
+    pub fn is_blocked(&self) -> bool {
+        self.plan
+            .steps
+            .iter()
+            .any(|s| s.state == WorkflowStepState::Blocked)
+            || self.task_report.is_blocked()
+    }
+
+    pub fn has_skipped(&self) -> bool {
+        self.plan.skipped_steps() > 0 || self.task_report.has_skipped()
     }
 
     pub fn is_resumable(&self) -> bool {
@@ -259,6 +340,7 @@ pub struct WorkflowCoordinator {
     superseded_before_generation: u64,
     superseded_workflows: VecDeque<WorkflowId>,
     default_options: WorkflowExecutionOptions,
+    committed_idempotency_keys: VecDeque<String>,
 }
 
 impl WorkflowCoordinator {
@@ -320,6 +402,12 @@ impl WorkflowCoordinator {
     pub fn clear_task_state(&mut self) {
         self.resumable_plan = None;
         self.last_failed_plan = None;
+        self.last_failed_pinned_target = None;
+        self.committed_idempotency_keys.clear();
+    }
+
+    pub fn committed_idempotency_key_count(&self) -> usize {
+        self.committed_idempotency_keys.len()
     }
 
     /// Marks `workflow_id` as superseded so its stale steps can never be resumed via `Continue`.
@@ -559,7 +647,34 @@ impl WorkflowCoordinator {
                     cancelled = true;
                     break;
                 }
-                if matches!(plan.steps[step_idx].state, WorkflowStepState::Completed) {
+                if matches!(plan.steps[step_idx].state, WorkflowStepState::Completed)
+                    || plan.steps[step_idx].side_effect_committed
+                {
+                    if matches!(plan.steps[step_idx].state, WorkflowStepState::Completed)
+                        && plan.steps[step_idx].outcome_class.is_none()
+                    {
+                        plan.steps[step_idx].outcome_class = Some(ActionOutcomeClass::Completed);
+                    }
+                    continue;
+                }
+
+                if let Some(ref idem_key) = plan.steps[step_idx].idempotency_key
+                    && self
+                        .committed_idempotency_keys
+                        .iter()
+                        .any(|k| k == idem_key)
+                {
+                    let msg = format!(
+                        "step {} skipped: idempotency key '{}' already committed",
+                        step_idx, idem_key
+                    );
+                    let action = plan.steps[step_idx].action.clone();
+                    let outcome =
+                        synthetic_skipped_outcome(task_id, token.generation, action, &msg);
+                    plan.steps[step_idx].state = WorkflowStepState::Skipped;
+                    plan.steps[step_idx].outcome_class = Some(ActionOutcomeClass::Skipped);
+                    plan.steps[step_idx].message = Some(msg);
+                    outcomes.push(outcome);
                     continue;
                 }
 
@@ -570,14 +685,30 @@ impl WorkflowCoordinator {
                     )
                 {
                     let msg = format!(
-                        "step {} blocked because prerequisite step {} did not complete",
+                        "step {} skipped because prerequisite step {} did not complete",
                         step_idx, dep_idx
                     );
                     let action = plan.steps[step_idx].action.clone();
-                    let outcome = synthetic_failed_outcome(task_id, token.generation, action, &msg);
-                    plan.steps[step_idx].state = WorkflowStepState::Failed;
-                    plan.steps[step_idx].message = Some(msg);
-                    outcomes.push(outcome);
+                    if dep_idx >= total_steps {
+                        let outcome =
+                            synthetic_failed_outcome(task_id, token.generation, action, &msg);
+                        plan.steps[step_idx].state = WorkflowStepState::Failed;
+                        plan.steps[step_idx].outcome_class = Some(ActionOutcomeClass::Failed);
+                        plan.steps[step_idx].message = Some(msg);
+                        outcomes.push(outcome);
+                    } else {
+                        let outcome =
+                            synthetic_skipped_outcome(task_id, token.generation, action, &msg);
+                        plan.steps[step_idx].state = WorkflowStepState::Skipped;
+                        plan.steps[step_idx].outcome_class = Some(ActionOutcomeClass::Skipped);
+                        plan.steps[step_idx].message = Some(msg);
+                        outcomes.push(outcome);
+                    }
+                    mark_trailing_steps_skipped(
+                        &mut plan.steps,
+                        step_idx + 1,
+                        "skipped because prerequisite step failed or halted",
+                    );
                     break;
                 }
 
@@ -593,11 +724,18 @@ impl WorkflowCoordinator {
                         step_idx
                     );
                     let action = plan.steps[step_idx].action.clone();
-                    let outcome = synthetic_failed_outcome(task_id, token.generation, action, &msg);
-                    plan.steps[step_idx].state = WorkflowStepState::Failed;
+                    let outcome =
+                        synthetic_timed_out_outcome(task_id, token.generation, action, &msg);
+                    plan.steps[step_idx].state = WorkflowStepState::TimedOut;
+                    plan.steps[step_idx].outcome_class = Some(ActionOutcomeClass::TimedOut);
                     plan.steps[step_idx].message = Some(msg);
                     outcomes.push(outcome);
                     timed_out = true;
+                    mark_trailing_steps_skipped(
+                        &mut plan.steps,
+                        step_idx + 1,
+                        "skipped because workflow timed out",
+                    );
                     break;
                 }
 
@@ -616,16 +754,18 @@ impl WorkflowCoordinator {
                 let action = plan.steps[step_idx].action.clone();
                 let eff_wf_id = env.workflow_id.unwrap_or(plan.id);
                 let wf_auth = env.authorization.as_ref();
-                let configured_retries = if is_retryable_readiness_action(&action) {
-                    plan.steps[step_idx]
-                        .max_retries
-                        .max(options.retry_readiness_attempts)
-                        .min(3)
-                } else {
-                    0
-                };
+                let configured_retries =
+                    if is_retryable_readiness_action(&action) && action.is_idempotent_for_retry() {
+                        plan.steps[step_idx]
+                            .max_retries
+                            .max(options.retry_readiness_attempts)
+                            .min(3)
+                    } else {
+                        0
+                    };
 
                 let mut attempt_idx = 0u8;
+                let mut step_timed_out = false;
                 let outcome = loop {
                     plan.steps[step_idx].attempts = attempt_idx.saturating_add(1);
                     let run_res = match effective_timeout {
@@ -665,7 +805,8 @@ impl WorkflowCoordinator {
                                             limit.as_millis()
                                         );
                                         timed_out = true;
-                                        synthetic_failed_outcome(
+                                        step_timed_out = true;
+                                        synthetic_timed_out_outcome(
                                             task_id,
                                             token.generation,
                                             action.clone(),
@@ -692,9 +833,14 @@ impl WorkflowCoordinator {
                         }
                     };
 
+                    if run_res.record.timestamps.tool_dispatched_at.is_some() {
+                        plan.steps[step_idx].dispatch_attempted = true;
+                    }
+
                     let should_retry = attempt_idx < configured_retries
                         && !token.is_stale()
-                        && !timed_out
+                        && !step_timed_out
+                        && action.is_idempotent_for_retry()
                         && matches!(run_res.record.lifecycle, ExecutionLifecycle::Failed { .. })
                         && !is_non_retryable_failure(&run_res);
                     if should_retry {
@@ -705,12 +851,21 @@ impl WorkflowCoordinator {
                     break run_res;
                 };
 
+                let step_idem_key = plan.steps[step_idx].idempotency_key.clone();
                 let step = &mut plan.steps[step_idx];
                 step.message = Some(outcome.message.clone());
+                let outcome_class = outcome.classification();
+                step.outcome_class = Some(outcome_class);
                 match &outcome.record.lifecycle {
                     ExecutionLifecycle::Completed => {
                         step.state = WorkflowStepState::Completed;
+                        if step.action.may_duplicate_side_effect_on_retry() {
+                            step.side_effect_committed = true;
+                        }
                         outcomes.push(outcome);
+                        if let Some(key) = step_idem_key {
+                            self.record_committed_idempotency_key(key);
+                        }
                         // Yield cooperatively if more steps remain so concurrent cancellation can preempt before next step.
                         if step_idx + 1 < total_steps && !token.is_stale() {
                             tokio::task::yield_now().await;
@@ -727,17 +882,42 @@ impl WorkflowCoordinator {
                         break;
                     }
                     ExecutionLifecycle::Failed { .. } => {
-                        step.state = WorkflowStepState::Failed;
-                        if let VerificationStatus::Failed { ref reason } =
-                            outcome.record.verification
-                        {
-                            if reason.starts_with("BLOCKED:") {
+                        match outcome_class {
+                            ActionOutcomeClass::Blocked => {
+                                step.state = WorkflowStepState::Blocked;
                                 blocked_reason = Some(outcome.message.clone());
-                            } else if reason.starts_with("CONFIRM:") {
+                            }
+                            ActionOutcomeClass::TimedOut => {
+                                step.state = WorkflowStepState::TimedOut;
+                                timed_out = true;
+                            }
+                            ActionOutcomeClass::ConfirmationRequired => {
+                                step.state = WorkflowStepState::Failed;
                                 confirmation_prompt = Some(outcome.message.clone());
                             }
+                            _ => {
+                                step.state = WorkflowStepState::Failed;
+                                if let VerificationStatus::Failed { ref reason } =
+                                    outcome.record.verification
+                                {
+                                    if reason.starts_with("BLOCKED:") {
+                                        step.state = WorkflowStepState::Blocked;
+                                        blocked_reason = Some(outcome.message.clone());
+                                    } else if reason.starts_with("CONFIRM:") {
+                                        confirmation_prompt = Some(outcome.message.clone());
+                                    }
+                                }
+                            }
                         }
+                        let skip_reason = match step.state {
+                            WorkflowStepState::Blocked => {
+                                "skipped because prior step was blocked by policy"
+                            }
+                            WorkflowStepState::TimedOut => "skipped because prior step timed out",
+                            _ => "skipped because prior step failed",
+                        };
                         outcomes.push(outcome);
+                        mark_trailing_steps_skipped(&mut plan.steps, step_idx + 1, skip_reason);
                         break;
                     }
                     _ => {
@@ -794,10 +974,7 @@ impl WorkflowCoordinator {
         } else if timed_out
             || blocked_reason.is_some()
             || confirmation_prompt.is_some()
-            || plan
-                .steps
-                .iter()
-                .any(|s| s.state == WorkflowStepState::Failed)
+            || plan.steps.iter().any(|s| s.state.is_failure_or_blocked())
         {
             plan.state = WorkflowState::Failed;
             if !superseded_now {
@@ -905,6 +1082,129 @@ impl WorkflowCoordinator {
         Some(report)
     }
 
+    /// Retries a recoverable failed/timed-out workflow without repeating already-completed
+    /// mutating or irreversible steps, and refuses retries when a policy block or ambiguous
+    /// mutating dispatch already occurred.
+    pub async fn retry_last_failed_with_options<P: PlatformAutomation>(
+        &mut self,
+        env: WorkflowDispatchEnv<'_, P>,
+        task_id: TaskId,
+        options: WorkflowExecutionOptions,
+    ) -> Result<WorkflowReport, String> {
+        let mut failed_plan = self
+            .last_failed_plan
+            .take()
+            .ok_or_else(|| "no failed workflow is available to retry".to_string())?;
+        let prior_pin = self.last_failed_pinned_target.take();
+
+        if self.is_superseded(failed_plan.id, failed_plan.generation) {
+            return Err("cannot retry superseded workflow".to_string());
+        }
+        if failed_plan
+            .steps
+            .iter()
+            .any(|s| s.state == WorkflowStepState::Blocked)
+        {
+            return Err("cannot automatically retry a workflow halted by SafetyPolicy".to_string());
+        }
+
+        let Some(failed_idx) = failed_plan
+            .steps
+            .iter()
+            .position(|s| s.state.is_failure_or_blocked())
+        else {
+            return Err("failed workflow has no recoverable failed or timed-out step".to_string());
+        };
+
+        let failed_step = &failed_plan.steps[failed_idx];
+        if failed_step.outcome_class == Some(ActionOutcomeClass::ConfirmationRequired) {
+            self.last_failed_plan = Some(failed_plan);
+            self.last_failed_pinned_target = prior_pin;
+            return Err(
+                "cannot automatically retry a step awaiting explicit user confirmation".to_string(),
+            );
+        }
+        if failed_step.dispatch_attempted && failed_step.action.may_duplicate_side_effect_on_retry()
+        {
+            return Err(format!(
+                "refusing automatic retry of step {}: non-idempotent action was already dispatched and may have taken effect",
+                failed_idx
+            ));
+        }
+
+        // Revalidate any previously pinned window target before re-dispatching remaining steps.
+        let validated_pin = if let Some(pin) = prior_pin {
+            if let Some(ref app_id) = pin.app_id
+                && let Some(app) = env.registry.resolve_app(app_id)
+            {
+                let query = app.to_window_query(None);
+                match env.engine.platform().find_window(&query) {
+                    Ok(Some(live)) => {
+                        let mut updated = PinnedWindowTarget::new(Some(app_id.clone()), live);
+                        if pin.window.hwnd == updated.window.hwnd {
+                            updated.strict_hwnd = pin.strict_hwnd;
+                        }
+                        Some(updated)
+                    }
+                    Ok(None) => None,
+                    Err(e) => return Err(format!("failed to revalidate target before retry: {e}")),
+                }
+            } else {
+                Some(pin)
+            }
+        } else {
+            None
+        };
+
+        // Mark completed steps so execute_plan skips re-running them, and reset the failed
+        // step plus any trailing Skipped steps back to Pending.
+        let retry_token = env.cancellation.begin_task(None);
+        let retry_id = self.allocate_id();
+        failed_plan.id = retry_id;
+        failed_plan.generation = retry_token.generation;
+        failed_plan.state = WorkflowState::Pending;
+        for step in &mut failed_plan.steps {
+            match step.state {
+                WorkflowStepState::Completed => {
+                    if step.action.may_duplicate_side_effect_on_retry() {
+                        step.side_effect_committed = true;
+                    }
+                }
+                _ if step.index >= failed_idx => {
+                    step.state = WorkflowStepState::Pending;
+                    step.message = None;
+                    step.outcome_class = None;
+                    step.dispatch_attempted = false;
+                }
+                _ => {}
+            }
+        }
+
+        self.active_workflow_id = Some(retry_id);
+        self.active_generation = Some(retry_token.generation);
+        self.active_plan = Some(failed_plan.clone());
+
+        Ok(self
+            .execute_plan_with_pinned_options(
+                env,
+                task_id,
+                failed_plan,
+                &retry_token,
+                options,
+                validated_pin,
+            )
+            .await)
+    }
+
+    fn record_committed_idempotency_key(&mut self, key: String) {
+        if !self.committed_idempotency_keys.iter().any(|k| k == &key) {
+            if self.committed_idempotency_keys.len() >= MAX_COMMITTED_IDEMPOTENCY_KEYS {
+                self.committed_idempotency_keys.pop_front();
+            }
+            self.committed_idempotency_keys.push_back(key);
+        }
+    }
+
     fn record_superseded_id(&mut self, workflow_id: WorkflowId) {
         if !self.superseded_workflows.contains(&workflow_id) {
             if self.superseded_workflows.len() >= MAX_SUPERSEDED_TRACKING {
@@ -952,6 +1252,63 @@ fn is_non_retryable_failure(outcome: &ActionOutcome) -> bool {
         return true;
     }
     false
+}
+
+fn mark_trailing_steps_skipped(steps: &mut [WorkflowStep], start_idx: usize, reason: &str) {
+    for step in steps.iter_mut().skip(start_idx) {
+        if matches!(
+            step.state,
+            WorkflowStepState::Pending | WorkflowStepState::Resumable
+        ) {
+            step.state = WorkflowStepState::Skipped;
+            step.outcome_class = Some(ActionOutcomeClass::Skipped);
+            if step.message.is_none() {
+                step.message = Some(reason.to_string());
+            }
+        }
+    }
+}
+
+fn synthetic_timed_out_outcome(
+    task_id: TaskId,
+    generation: u64,
+    kind: ActionKind,
+    reason: &str,
+) -> ActionOutcome {
+    let mut record = ActionRecord::new(ActionId(0), task_id, generation, kind);
+    record.transition(ExecutionLifecycle::Failed {
+        error: reason.to_string(),
+    });
+    record.verification = VerificationStatus::Failed {
+        reason: reason.to_string(),
+    };
+    record.timestamps.completed_at = Some(Instant::now());
+    let latencies = record.timestamps.breakdown();
+    ActionOutcome {
+        record,
+        message: reason.to_string(),
+        latencies,
+    }
+}
+
+fn synthetic_skipped_outcome(
+    task_id: TaskId,
+    generation: u64,
+    kind: ActionKind,
+    reason: &str,
+) -> ActionOutcome {
+    let mut record = ActionRecord::new(ActionId(0), task_id, generation, kind);
+    record.transition(ExecutionLifecycle::Planned);
+    record.verification = VerificationStatus::Skipped {
+        reason: reason.to_string(),
+    };
+    record.timestamps.completed_at = Some(Instant::now());
+    let latencies = record.timestamps.breakdown();
+    ActionOutcome {
+        record,
+        message: reason.to_string(),
+        latencies,
+    }
 }
 
 fn synthetic_failed_outcome(
@@ -1563,12 +1920,14 @@ mod tests {
             .await;
 
         assert!(report.is_failed());
+        assert!(report.is_blocked());
+        assert!(report.has_skipped());
         assert!(!report.is_cancelled());
         assert_eq!(report.plan.state, WorkflowState::Failed);
         assert!(report.task_report.blocked_reason.is_some());
         assert_eq!(report.plan.steps[0].state, WorkflowStepState::Completed);
-        assert_eq!(report.plan.steps[1].state, WorkflowStepState::Failed);
-        assert_eq!(report.plan.steps[2].state, WorkflowStepState::Pending);
+        assert_eq!(report.plan.steps[1].state, WorkflowStepState::Blocked);
+        assert_eq!(report.plan.steps[2].state, WorkflowStepState::Skipped);
 
         // Trailing step 2 never executed.
         assert_eq!(platform.calls_snapshot().len(), 1);
@@ -1613,7 +1972,8 @@ mod tests {
             .await;
 
         assert!(report.is_failed());
-        assert_eq!(report.plan.steps[0].state, WorkflowStepState::Failed);
+        assert!(report.is_timed_out());
+        assert_eq!(report.plan.steps[0].state, WorkflowStepState::TimedOut);
         assert!(
             report.plan.steps[0]
                 .message
