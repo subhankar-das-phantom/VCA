@@ -322,3 +322,48 @@ Resolved the 10 real-world defects captured during the first live testing sessio
 1. Run `live_physical_ptt_to_transcript_workflow` and the manual checklist in `docs/USER_ACCEPTANCE_TESTING.md` with human speech + `Ctrl+Space`.
 2. Close installed `C:\Users\subha\AppData\Local\Programs\VCA\vca.exe` (PID `13612`) and update the installed binary from the verified release build (`target/release_check` / rebuild `target/release`).
 3. Follow up on `live_launch_wait_focus_type_and_close_notepad_and_open_folder` failure at `tests/windows_integration.rs:119` (follow-up `"Type the prompt"` return lifecycle after multi-window focus guard).
+
+---
+
+## Next-Generation Assistant Intelligence, Features & Reliability
+*Recorded: 2026-12-26 | Target Host: Windows 11 x64 MSVC | Branch: `main` (base commit `e56090b`)*
+
+### Architecture & Features Added
+- **Build Identity & Redacted Diagnostics (`build.rs`, `src/build_info.rs`, `src/lib.rs`, `src/ui/win32_gui.rs`, `src/ui/settings.rs`):** Embedded build metadata (version, commit hash, profile, build date) in the persistent GUI footer (Full & Compact modes) and Diagnostics dialog, added Compact/Expand GUI toggle, and added redacted diagnostics copy output.
+- **Browser Tab & Scroll Productivity (`src/browser/{controller,discovery,navigation}.rs`, `extension/background.js`):** Added tab cycling (`Next tab` / `Previous tab`), numbered tab switching (`Switch to tab 3`, `Show open tabs`), close/reopen tab, scroll edge/distance/stop controls, and next-section reading.
+- **Window Management, Multi-Monitor & Workspace Restore (`src/automation/platform.rs`, `src/automation/windows/{mod,window}.rs`):** Added minimize-all / show-desktop, window cycling (`Next window` / `Previous window`), multi-monitor window move, and previous workspace layout restoration.
+- **Numbered Selection, Dictation Lifecycle & Editing (`src/conversation/{mod,context,dictation}.rs`, `src/intent/parser.rs`, `src/resolver/reference.rs`, `src/planner/{session,voice}.rs`):** Added active numbered selection lists (`Select 2`, `Show options again`, `Cancel selection`), literal dictation pause/resume/cancel, newline/paragraph breaks, and delete last word/sentence while keeping Dictation Mode strictly isolated from command parsing and local LLM reasoning.
+- **Voice Controls, Response Styles & Privacy-First Clipboard History (`src/speech/tts.rs`, `src/config/{mod,preferences,schema}.rs`, `src/safety/policy.rs`, `config/default.toml`):** Added replay (`Say that again`), speech rate/volume/mute controls, response verbosity styles (`Brief`/`Conversational`/`Detailed`/`Silent`), in-memory clipboard history (disabled by default: `clipboard_history_enabled = false`) with uppercase/lowercase transforms, declarative allowlisted routines (`[routines.*]`, max 12 steps, no shell/script execution), action history/retry/undo, and the 34-entry built-in command catalog synchronized with `docs/COMMAND_REFERENCE.md`.
+
+### Bug Fixes & Safety Hardening
+- **Multi-window ambiguity clarification (`src/planner/session.rs`):** Tightened ambiguous window prompts to present numbered `NumberedSelectionList` options (`say 'select 1', 'select 2', etc. to choose which window`) and prevented context pollution after failed or ambiguous target actions.
+- **Regression test alignment (`tests/nextgen_assistant_tests.rs`, `tests/phase3_integration_tests.rs`, `tests/phase4_integration_tests.rs`, `tests/speech_tests.rs`):** Added 12 end-to-end next-gen regression tests covering multi-window Notepad dictation rejection & numbered selection, selection expiration/cancel, failed-focus safety, deterministic offline commands, browser disconnect honesty, dictation pause/resume/edit isolation, TTS controls & styles, minimize-all/cycle/move-monitor/undo, routine validation & stop-on-failure, clipboard privacy defaults, history/retry/catalog, and build ID formatting. Updated `TaskHistoryStatus` in `phase3_integration_tests.rs` (plus `Focus Notepad.` recovery check), verified unverified-dictation refusal in `phase4_integration_tests.rs`, and isolated `err_platform` in `speech_tests.rs` so launching Antigravity does not create a second ambiguous window.
+
+### Screenshot Root-Cause Diagnosis (Why 3 Errors Appeared in Live Testing)
+- Installed `C:\Users\subha\AppData\Local\Programs\VCA\vca.exe` (PID `13612`) was built **2026-12-02 16:26:10** with `moonshine_variant = "base"` in `AppData\Roaming\VCA\config.toml` and `AppData\Local\Programs\VCA\config\local.toml`, and the native messaging manifest still points there.
+- All 3 errors seen in live screenshots (`tabId` vs CDP `targetId` mismatch, `unknown application 'chatgpt'`, `unknown application 'charger_bt'`) were already fixed in repo code (`src/browser/transport.rs:476-520`, `src/intent/parser.rs:4035-4044, 6230-6255`, `src/reasoning/validator.rs:430-445`).
+
+### Exact Final Verification Results (`2026-12-26`, branch `main`, base `e56090b`)
+- `cargo fmt --all -- --check`: **PASS (`exit 0`)**
+- `node --check extension\background.js`: **PASS (`exit 0`)**
+- `cargo clippy --all-targets -j 2 -- -D warnings`: **PASS (`0 warnings`)**
+- Full automated suite (`cargo test -j 2 -- --test-threads=1`): **531 passed; 0 failed; 17 ignored** across **29 targets** (`vca` lib `348/0/0`, `vca` bin `1/0/0`, `vca_setup` `3/0/0`, `nextgen_assistant_tests` `12/0/0`, `phase3_integration_tests` `18/0/0`, `phase4_integration_tests` `18/0/0`, `speech_tests` `11/0/0`, `windows_integration` `1/0/17`, `Doc-tests vca` `0/0/0`, all other targets green).
+- **Live Windows 11 tests (sequential `--ignored --test-threads=1 --nocapture`):** **3 passed, 2 failed** (both failures strictly due to 6 open user Notepad windows triggering the multi-window ambiguity safety guard — NOT weakened or bypassed):
+  - `live_real_world_calculator_settings_and_sapi_tts`: **PASS (`1.28s`)**
+  - `live_phase5_chrome_cdp_navigation_discovery_input_and_quarantine`: **PASS (`1.66s`)**
+  - `live_cycle4_chrome_rich_fixture_spa_ambiguous_and_incognito_isolation`: **PASS (`2.30s`)**
+  - `live_launch_wait_focus_type_and_close_notepad_and_open_folder`: **FAIL (`2.28s`)** — 6 user Notepad windows open; guard refused blind dictation and listed numbered options (`EnumWindows p50=1.2327 ms / p95=3.919 ms`, `ShellExecuteExW 44.695 ms`).
+  - `live_cycle1_desktop_inspection_window_layout_and_runtime_cancel`: **FAIL (`0.80s`)** — UIA `InspectText`, Win32 `SnapLeft`/`SnapRight`, `ReadClipboard`, and UIA STA cancel all passed; failed at `ManageWindow` due to the same 6 open Notepad windows.
+- **Release build (`target/release_check`, built with running PID `13612` untouched):**
+  - `target\release_check\release\vca.exe`: **14,391,808 bytes** (`26-12-2026 01:13:51`)
+  - `target\release_check\release\vca_setup.exe`: **852,992 bytes** (`26-12-2026 01:12:29`)
+- **Read-only `doctor` (`target\release_check\release\vca.exe`, `config/local.toml`):** Config valid, Audio Ready (`Headset (boAt Rockerz 518)`), Speech Ready (`Parakeet TDT 0.6B v3 (int8)`), Reasoning (`Ollama daemon stopped`, auto-start ready for `q35-2b-igpu:latest`), Chrome Bridge Connected (`manifest=true, hkcu_key=true`), 10 local models discovered, 0 downloads.
+
+### Verified Benchmarks
+- **`bench --iterations 50`:** warm parse `p50=0.0160 ms / p95=0.0171 ms`, context lookup `p50=0.0001 ms`, reference resolve `p50=0.0200 ms`, workflow plan `p50=0.0007 ms`, engine validate+dispatch `p50=0.792 ms / p95=1.161 ms`, Win32 `EnumWindows` `p50=0.784 ms / p95=1.077 ms`, memory `working_set=19.45 MB, private_bytes=3.26 MB`.
+- **`unified-bench --iterations 50` (mock desktop/CDP):** UIA discovery `p50=0.0055 ms`, revalidation `p50=0.0035 ms`, InvokePattern `p50=0.1446 ms`, CDP discovery `p50=0.0300 ms`, CDP revalidation `p50=0.0253 ms`, CDP Click `p50=0.1547 ms`, cancellation `p50=0.0005 ms`, memory `18.32 MB -> 20.26 MB` WS.
+
+### Pending Human Verification
+1. Physical `Ctrl+Space` PTT manual UAT checklist (Phases 1–12 / Scenarios A–G in `docs/USER_ACCEPTANCE_TESTING.md`) run against `target\release_check\release\vca.exe`.
+2. Re-run `live_launch_wait_focus_type_and_close_notepad_and_open_folder` and `live_cycle1_desktop_inspection_window_layout_and_runtime_cancel` with at most 1 Notepad window open.
+3. Close the Dec 2 installed copy (PID `13612`) and update the installed binary & native messaging host path when ready.

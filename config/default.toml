@@ -7,6 +7,9 @@ window_wait_timeout_ms = 5000
 poll_interval_ms = 25
 verify_foreground_before_typing = true
 restore_clipboard_after_paste = true
+# In-memory clipboard history is disabled by default for privacy.
+# Enable in VCA Settings or set true in config/local.toml to opt in.
+# clipboard_history_enabled = false
 
 [hotkeys]
 # Global push-to-talk shortcut (WH_KEYBOARD_LL press & release + missed-release recovery)
@@ -63,3 +66,63 @@ ctx_size = 2048
 max_tokens = 512
 request_timeout_ms = 8000
 warm_up = true
+
+# Optional declarative multi-step routines (no shell or script execution; max 12 steps).
+# Copy desired entries into config/local.toml and uncomment to enable.
+# Allowed step actions: open_app, focus_app, open_folder, navigate, window_layout, note.
+# Allowed window_layout values: maximize, minimize, restore, snap_left, snap_right, minimize_all.
+#
+# [routines.coding_workspace]
+# display_name = "Coding Workspace"
+# aliases = ["coding", "coding workspace", "dev workspace"]
+# description = "Opens VS Code and Windows Terminal snapped side by side."
+#
+# [[routines.coding_workspace.steps]]
+# action = "open_app"
+# app_id = "vscode"
+#
+# [[routines.coding_workspace.steps]]
+# action = "window_layout"
+# app_id = "vscode"
+# layout = "snap_left"
+#
+# [[routines.coding_workspace.steps]]
+# action = "open_app"
+# app_id = "terminal"
+#
+# [[routines.coding_workspace.steps]]
+# action = "window_layout"
+# app_id = "terminal"
+# layout = "snap_right"
+#
+# [[routines.coding_workspace.steps]]
+# action = "note"
+# text = "Coding workspace ready. Optionally add an open_folder step using a folder alias from config/applications.toml."
+#
+# [routines.study_mode]
+# display_name = "Study Mode"
+# aliases = ["study", "study mode", "reading mode"]
+# description = "Opens Notepad alongside documentation in Chrome."
+#
+# [[routines.study_mode.steps]]
+# action = "open_app"
+# app_id = "notepad"
+#
+# [[routines.study_mode.steps]]
+# action = "window_layout"
+# app_id = "notepad"
+# layout = "snap_left"
+#
+# [[routines.study_mode.steps]]
+# action = "navigate"
+# url = "https://doc.rust-lang.org/book/"
+# browser_id = "chrome"
+#
+# [[routines.study_mode.steps]]
+# action = "window_layout"
+# app_id = "chrome"
+# layout = "snap_right"
+#
+# [[routines.study_mode.steps]]
+# action = "note"
+# text = "Study mode ready."

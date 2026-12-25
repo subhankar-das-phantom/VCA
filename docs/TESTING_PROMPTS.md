@@ -8,8 +8,10 @@ Use this guide to test VCA's **Fluent Dark Desktop GUI (`vca gui`)**, **determin
 
 ### Desktop GUI + System Tray (Default App Experience)
 ```powershell
-.\target\release\vca.exe gui
-# or click Use / Offload directly inside ACTIVE & AVAILABLE LOCAL MODELS
+.\target\release_check\release\vca.exe --config config/local.toml gui
+# or after updating your installed copy:
+# .\target\release\vca.exe gui
+# Click Use / Offload directly inside ACTIVE & AVAILABLE LOCAL MODELS
 ```
 - While listening (`Start Listening` or holding `Ctrl+Space`), verify the non-activating bottom-center floating waveform pill (`VcaVoiceOverlayPill`) appears without stealing window focus, and previous overlay captions clear cleanly whenever a new recording starts, cancels, or completes.
 - Verify compound punctuated speech phrases and noisy ChatGPT/Gemini STT transcripts resolve purely on the deterministic fast path:
@@ -220,11 +222,14 @@ Run these against `interactive` (with `[reasoning] enabled = true`) to verify `S
 ## 5. Automated Verification & Benchmark Suite
 
 ```powershell
-# Full offline unit + integration suite (495 passed, 0 failed, 17 ignored across 28 targets; 324 unit tests in src/lib.rs)
+# Full offline unit + integration suite (531 passed; 0 failed; 17 ignored across 29 targets; vca lib 348/0/0)
 node --check extension\background.js
 cargo fmt --all -- --check
 cargo clippy --all-targets -j 2 -- -D warnings
 cargo test -j 2 -- --test-threads=1
+
+# Next-generation assistant regression suite (12/0/0)
+cargo test -j 2 --test nextgen_assistant_tests -- --test-threads=1
 
 # Targeted Cycle 5 telemetry, conversation, resilience, privacy, sustained soak & security suites
 cargo test -j 2 --test cycle5_conversation_and_compat_tests --test cycle5_resilience_tests --test cycle5_stability_tests --test cycle4_e2e_workflow_tests --test phase7_runtime_ui_tests --test phase8_security_audit_tests --test chrome_bridge_tests --test speech_tests

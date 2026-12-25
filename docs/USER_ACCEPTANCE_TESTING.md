@@ -181,7 +181,7 @@ This checklist is written so you can run a repeatable, end-to-end human acceptan
 
 ### Pre-Flight Setup (2 minutes)
 
-- [ ] Launch VCA (`.\target\release\vca.exe` with your `config/local.toml`, or your installed desktop shortcut).
+- [ ] Launch VCA using the **fresh repo release build** (`.\target\release_check\release\vca.exe --config config/local.toml gui`), **not** the older Dec 2 installed copy (`C:\Users\subha\AppData\Local\Programs\VCA\vca.exe`, PID `13612`, built `2026-12-02 16:26:10` with `moonshine_variant = "base"`).
 - [ ] Check the top service health chips in the VCA GUI: **Mic**, **Speech ONNX**, **Ollama**, and **Chrome** (note any intentionally disabled optional services).
 - [ ] Reload the unpacked VCA extension in `chrome://extensions` so the `about:blank` and window-focus updates in `extension/background.js` are loaded.
 - [ ] Confirm speakers/headphones are on and unmuted for the read-aloud checks.
@@ -254,3 +254,151 @@ Run this once manually in PowerShell when you are ready to verify physical `Ctrl
 ```powershell
 cargo test -j 2 --test windows_integration live_physical_ptt_to_transcript_workflow -- --ignored --nocapture
 ```
+
+---
+
+## Next-Generation Assistant Manual UAT Checklist (Phases 1–12 / Scenarios A–G)
+
+*Covers all next-generation productivity, navigation, dictation, voice style, privacy-first clipboard history, declarative routines, history/undo, compact GUI, build ID, and redacted diagnostics features.*
+
+> **Important (Fresh Build Required for Manual UAT):** Run manual UAT against the fresh repo build (`target\release_check\release\vca.exe --config config/local.toml gui`), **not** the installed `C:\Users\subha\AppData\Local\Programs\VCA\vca.exe` (PID `13612`, built **2026-12-02 16:26:10** with `moonshine_variant = "base"` in `AppData\Roaming\VCA\config.toml` and `AppData\Local\Programs\VCA\config\local.toml`, where the native messaging manifest still points). The 3 errors seen in live screenshots (`tabId` vs CDP `targetId` mismatch, `unknown application 'chatgpt'`, `unknown application 'charger_bt'`) were already fixed in repo code (`src/browser/transport.rs:476-520`, `src/intent/parser.rs:4035-4044, 6230-6255`, `src/reasoning/validator.rs:430-445`).
+
+**Verified Next-Gen Release Results (`2026-12-26`, branch `main`, base `e56090b`):**
+- `cargo fmt --all -- --check`: **PASS (`exit 0`)** | `node --check extension\background.js`: **PASS (`exit 0`)** | `cargo clippy --all-targets -j 2 -- -D warnings`: **PASS (`0 warnings`)**
+- Full automated suite (`cargo test -j 2 -- --test-threads=1`): **531 passed; 0 failed; 17 ignored** across **29 targets** (`vca` lib `348/0/0`, `vca` bin `1/0/0`, `vca_setup` `3/0/0`, `nextgen_assistant_tests` `12/0/0`, `phase3_integration_tests` `18/0/0`, `phase4_integration_tests` `18/0/0`, `speech_tests` `11/0/0`, `windows_integration` `1/0/17`, `Doc-tests vca` `0/0/0`, all other targets green).
+- Live Windows 11 tests (sequential `--ignored --test-threads=1 --nocapture`): **3 passed, 2 failed** (both failures strictly due to 6 open user Notepad windows triggering the multi-window ambiguity safety guard — NOT weakened or bypassed):
+  - `live_real_world_calculator_settings_and_sapi_tts`: **PASS (`1.28s`)**
+  - `live_phase5_chrome_cdp_navigation_discovery_input_and_quarantine`: **PASS (`1.66s`)**
+  - `live_cycle4_chrome_rich_fixture_spa_ambiguous_and_incognito_isolation`: **PASS (`2.30s`)**
+  - `live_launch_wait_focus_type_and_close_notepad_and_open_folder`: **FAIL (`2.28s`)** — 6 user Notepad windows open; guard refused blind dictation and listed numbered options (`EnumWindows p50=1.2327 ms / p95=3.919 ms`, `ShellExecuteExW 44.695 ms`).
+  - `live_cycle1_desktop_inspection_window_layout_and_runtime_cancel`: **FAIL (`0.80s`)** — UIA `InspectText`, Win32 `SnapLeft`/`SnapRight`, `ReadClipboard`, and UIA STA cancel all passed; failed at `ManageWindow` due to the same 6 open Notepad windows.
+- Release build (`target/release_check`, built with PID `13612` untouched): `vca.exe` = **14,391,808 bytes** (`26-12-2026 01:13:51`), `vca_setup.exe` = **852,992 bytes** (`26-12-2026 01:12:29`).
+- Read-only `doctor` (`target\release_check\release\vca.exe`, `config/local.toml`): Config valid, Audio Ready (`Headset (boAt Rockerz 518)`), Speech Ready (`Parakeet TDT 0.6B v3 (int8)`), Reasoning (`Ollama daemon stopped`, auto-start ready for `q35-2b-igpu:latest`), Chrome Bridge Connected (`manifest=true, hkcu_key=true`), 10 local models discovered, 0 downloads.
+- Pending human verification: Physical `Ctrl+Space` PTT manual UAT checklist below (Phases 1–12 / Scenarios A–G) and re-running the 2 Notepad live tests with at most 1 Notepad window open.
+
+*See [COMMAND_REFERENCE.md](file:///d:/SIDE%20PROJECTS/VCA/docs/COMMAND_REFERENCE.md) for the full catalog synchronized directly with `crate::intent::parser::built_in_command_catalog()`.*
+
+### GUI Controls, Build Identity & Redacted Diagnostics Checks
+
+| # | Feature / Action | Starting State | Expected Result | Result |
+|---|---|---|---|---|
+| U1 | **Build ID verification (Full & Compact modes + Setup dialog)** | Launch VCA GUI | Persistent footer displays `Build: v<version> (<git_commit>, <profile>, <YYYY-MM-DD>)` in both Full mode and Compact mode, and matches the `Build:` line inside **Diagnostics** (`VCA — System Diagnostics & Setup`). | [ ] Pass / [ ] Fail |
+| U2 | **Compact GUI mode toggle** | VCA GUI in Full mode | Click **Compact**: window shrinks to compact assistant height (`222` px client area), button label flips to **Expand**, readiness chips/lower panels hide cleanly, while the hero spotlight card and persistent `Build:` footer remain visible and readable. Click **Expand** to restore full window height cleanly. | [ ] Pass / [ ] Fail |
+| U3 | **Copy Diagnostics (Redacted)** | After running at least 1 voice/text command (and optionally copying text or opening a page) | Open **Diagnostics** and click **Copy Diagnostics**. Paste into a scratchpad and verify it contains `Build:`, component readiness (`Mic`, `STT`, `Reasoning`, `Chrome Bridge`, `TTS`, `Registry`), timing stats, privacy flags, recent activity phases, and error categories — and contains **NO** dictated transcripts, clipboard contents, credentials, URLs, window titles, or page bodies. | [ ] Pass / [ ] Fail |
+
+### Complete New Voice Command Matrix & Expected Results
+
+| Category | Exact Voice Command(s) | Expected Result | Result |
+|---|---|---|---|
+| **Browser** | `"Next tab"` / `"Previous tab"` | Cycles forward or backward through open tabs in the active browser. | [ ] Pass / [ ] Fail |
+| **Browser** | `"Switch to tab 3"` | Activates tab #3 (1-based index) directly. | [ ] Pass / [ ] Fail |
+| **Browser** | `"Show open tabs"` | Lists open browser tabs as a numbered selection list. | [ ] Pass / [ ] Fail |
+| **Browser** | `"Close tab"` | Closes the active browser tab. | [ ] Pass / [ ] Fail |
+| **Browser** | `"Reopen last closed tab"` | Restores the most recently closed browser tab. | [ ] Pass / [ ] Fail |
+| **Browser** | `"Go to the top"` / `"Go to the bottom"` | Scrolls the current web page to the top or bottom edge. | [ ] Pass / [ ] Fail |
+| **Browser** | `"Scroll a little"` / `"Scroll further"` / `"Stop scrolling"` | Adjusts scroll distance or halts continuous scrolling cleanly. | [ ] Pass / [ ] Fail |
+| **Browser** | `"Read the next section"` | Advances to and reads the next section of the active page or document. | [ ] Pass / [ ] Fail |
+| **Windows** | `"Minimize all"` / `"Show desktop"` | Minimizes all open windows to reveal the desktop. | [ ] Pass / [ ] Fail |
+| **Windows** | `"Next window"` / `"Previous window"` | Cycles focus between open desktop windows. | [ ] Pass / [ ] Fail |
+| **Windows** | `"Move window to the left/right/next monitor"` | Moves the active or named window to the requested display (or reports clearly on single-monitor setups). | [ ] Pass / [ ] Fail |
+| **Windows** | `"Restore the previous workspace"` | Restores the last saved window layout snapshot. | [ ] Pass / [ ] Fail |
+| **Selection** | `"Select 2"` / `"Option two"` / `"Switch to 3"` / `"Open the first one"` | Picks the corresponding item from the active numbered selection list. | [ ] Pass / [ ] Fail |
+| **Selection** | `"Show options again"` / `"Cancel selection"` | Repeats or dismisses the active numbered selection list. | [ ] Pass / [ ] Fail |
+| **Dictation** | `"Start dictation"` / `"Stop dictation"` / `"Cancel dictation"` | Enters literal dictation mode, exits cleanly (also via `Escape`), or cancels dictation. | [ ] Pass / [ ] Fail |
+| **Dictation** | `"Pause dictation"` / `"Resume dictation"` | Temporarily pauses or resumes accepting dictated text without leaving dictation mode. | [ ] Pass / [ ] Fail |
+| **Dictation** | `"New line"` / `"New paragraph"` | Inserts a line break or blank-line paragraph break while dictating. | [ ] Pass / [ ] Fail |
+| **Dictation** | `"Delete last word"` / `"Delete last sentence"` | Removes only the most recently dictated word or sentence. | [ ] Pass / [ ] Fail |
+| **Voice** | `"Say that again"` / `"Repeat response"` | Replays the last spoken assistant response. | [ ] Pass / [ ] Fail |
+| **Voice** | `"Speak slower"` / `"Speak faster"` | Decreases or increases local TTS playback speed. | [ ] Pass / [ ] Fail |
+| **Voice** | `"Volume up"` / `"Volume down"` | Increases or decreases assistant voice volume. | [ ] Pass / [ ] Fail |
+| **Voice** | `"Mute responses"` / `"Unmute responses"` | Silences or re-enables spoken responses (also test `"Silent mode"`). | [ ] Pass / [ ] Fail |
+| **Voice** | `"Brief mode"` / `"Conversational mode"` / `"Detailed mode"` | Switches assistant response verbosity style (also `"Set response style to silent"`). | [ ] Pass / [ ] Fail |
+| **Clipboard** | `"Show clipboard history"` | When disabled (default): explains `clipboard_history_enabled` must be enabled first. When enabled: lists recent in-memory items. | [ ] Pass / [ ] Fail |
+| **Clipboard** | `"Paste item 2"` | Pastes item #2 from in-memory clipboard history into the active text target (when enabled). | [ ] Pass / [ ] Fail |
+| **Clipboard** | `"Clear clipboard history"` | Erases all in-memory clipboard history entries. | [ ] Pass / [ ] Fail |
+| **Clipboard** | `"Convert clipboard text to uppercase"` / `"Convert clipboard text to lowercase"` | Transforms current clipboard text casing in place without leaking contents to logs/diagnostics. | [ ] Pass / [ ] Fail |
+| **Routines** | `"List routines"` | Lists all configured declarative routines (or notes none are configured yet). | [ ] Pass / [ ] Fail |
+| **Routines** | `"Show routine steps for <name>"` | Previews the allowlisted steps of `<name>` without executing them. | [ ] Pass / [ ] Fail |
+| **Routines** | `"Start routine <name>"` / `"Start <name> workspace"` | Runs each validated step of `<name>` sequentially and reports status. | [ ] Pass / [ ] Fail |
+| **History & Control** | `"What happened"` / `"Last action status"` | Summarizes the most recent attempted action and outcome. | [ ] Pass / [ ] Fail |
+| **History & Control** | `"Retry that"` / `"Try again"` | Safely retries the most recent failed action. | [ ] Pass / [ ] Fail |
+| **History & Control** | `"Undo last action"` | Reverts the last reversible focus, layout, or tab change. | [ ] Pass / [ ] Fail |
+| **History & Control** | `"What can I say"` / `"Show <category> commands"` | Displays the full built-in command catalog or filters by category (`browser`, `windows`, `dictation`, `clipboard`, `routines`, `voice`, etc.). | [ ] Pass / [ ] Fail |
+
+### End-to-End Scenarios A–G
+
+#### Scenario A — Browser Tab Cycling, Scroll Edges & Section Reading
+- **Setup:** Chrome open with 3+ tabs including a long documentation page (e.g., Rust Book or React docs) and VCA extension connected.
+- **Steps:**
+  1. `"Show open tabs"` -> confirm numbered list matches open tabs.
+  2. `"Switch to tab 3"` -> verify tab 3 becomes active and focused.
+  3. `"Previous tab"` then `"Next tab"` -> verify cycling works in both directions.
+  4. `"Go to the bottom"`, then `"Go to the top"`, then `"Scroll further"`, `"Scroll a little"`, `"Stop scrolling"` -> verify smooth scrolling and clean stop.
+  5. `"Read the next section"` -> verify section advances cleanly.
+  6. `"Close tab"`, then `"Reopen last closed tab"` -> verify closed tab is restored.
+- **Result:** [ ] Pass / [ ] Fail | Notes:
+
+#### Scenario B — Desktop Windows, Multi-Monitor Move & Workspace Restore
+- **Setup:** At least 2 desktop windows open (e.g., Notepad + Chrome); optional 2nd monitor for move test.
+- **Steps:**
+  1. `"Next window"` / `"Previous window"` -> verify focus cycles cleanly between windows.
+  2. `"Minimize all"` / `"Show desktop"` -> verify desktop is revealed.
+  3. `"Restore the previous workspace"` -> verify previous layout/windows return cleanly.
+  4. *(Multi-monitor only)* `"Move window to the right monitor"` then `"Move window to the left monitor"` (or `"Move window to the next monitor"`) -> verify window moves cleanly between displays. On single-monitor setups, verify VCA reports gracefully instead of crashing.
+- **Result:** [ ] Pass / [ ] Fail | Notes:
+
+#### Scenario C — Numbered Selection Disambiguation & Cancellation
+- **Setup:** Open 3+ Chrome tabs (or trigger any numbered option list).
+- **Steps:**
+  1. `"Show open tabs"` -> numbered list appears.
+  2. `"Show options again"` -> same numbered options repeat clearly.
+  3. `"Select 2"` (also test `"Option two"`, `"Switch to 3"`, `"Open the first one"` on subsequent runs) -> selects the exact numbered item.
+  4. Repeat step 1, then `"Cancel selection"` -> dismisses active selection list without changing windows/tabs.
+- **Result:** [ ] Pass / [ ] Fail | Notes:
+
+#### Scenario D — Literal Dictation Lifecycle & Editing Controls
+- **Setup:** Single blank Notepad window open and focused.
+- **Steps:**
+  1. `"Start dictation"` -> confirm Dictation Mode activates.
+  2. Dictate `"first sentence here"`, then `"New line"`, then `"second line"`, then `"New paragraph"`, then `"third line extra"`.
+  3. `"Delete last word"` -> removes `"extra"`.
+  4. `"Delete last sentence"` -> removes the last sentence cleanly.
+  5. `"Pause dictation"`, speak `"open chrome"`, confirm it is **not** typed or executed.
+  6. `"Resume dictation"`, dictate `"open calculator"`, confirm it is typed **literally** (Calculator does **not** launch).
+  7. `"Stop dictation"` (also verify `Escape` exits and `"Cancel dictation"` exits cleanly on a separate run).
+- **Result:** [ ] Pass / [ ] Fail | Notes:
+
+#### Scenario E — Voice Playback Controls, Replay & Response Styles
+- **Setup:** Audio output unmuted; readable text active or prior assistant response present.
+- **Steps:**
+  1. Trigger a spoken response, then `"Say that again"` / `"Repeat response"` -> replays the last spoken response.
+  2. `"Speak slower"` then `"Speak faster"` -> audible rate changes cleanly.
+  3. `"Volume down"` then `"Volume up"` -> audible level changes cleanly.
+  4. `"Mute responses"` -> next response is silent; `"Unmute responses"` -> spoken output resumes.
+  5. `"Brief mode"` -> concise reply; `"Conversational mode"` -> warmer phrasing; `"Detailed mode"` -> fuller status; `"Set response style to silent"` -> silent mode.
+- **Result:** [ ] Pass / [ ] Fail | Notes:
+
+#### Scenario F — Privacy-First Clipboard History & Case Transforms
+- **Setup:** Start with default config (`clipboard_history_enabled = false`).
+- **Steps:**
+  1. Copy `"Hello World"` to clipboard, then say `"Show clipboard history"` -> verify VCA **refuses** and states clipboard history is disabled by default for privacy.
+  2. Enable `clipboard_history_enabled` in VCA **Settings** (or `config/local.toml`).
+  3. Copy `"alpha one"` and `"beta two"`, then say `"Show clipboard history"` -> verify numbered items appear.
+  4. Focus a blank Notepad window and say `"Paste item 2"` -> verifies exact item pastes cleanly.
+  5. `"Convert clipboard text to uppercase"`, paste to confirm `"ALPHA ONE"`/`"BETA TWO"`, then `"Convert clipboard text to lowercase"` and confirm lowercase output.
+  6. `"Clear clipboard history"`, then `"Show clipboard history"` -> confirms history is empty.
+  7. Click **Diagnostics** -> **Copy Diagnostics** and verify **none** of the copied clipboard strings appear anywhere in the diagnostic report.
+- **Result:** [ ] Pass / [ ] Fail | Notes:
+
+#### Scenario G — Declarative Routines, History, Retry, Undo & In-App Help
+- **Setup:** Uncomment `[routines.coding_workspace]` and/or `[routines.study_mode]` in `config/local.toml` (copied from the sample blocks in [config/default.toml](file:///d:/SIDE%20PROJECTS/VCA/config/default.toml)).
+- **Steps:**
+  1. `"What can I say"` -> lists full command catalog across all 8 categories.
+  2. `"Show routine commands"` / `"Show browser commands"` -> filters catalog accurately.
+  3. `"List routines"` -> lists `Coding Workspace` and/or `Study Mode`.
+  4. `"Show routine steps for coding workspace"` -> previews allowlisted steps without executing them.
+  5. `"Start routine coding workspace"` (and on another run `"Start study mode"`) -> executes allowed steps cleanly and reports result.
+  6. `"What happened"` / `"Last action status"` -> reports the most recent attempted action and outcome.
+  7. Trigger a harmless failure (e.g., missing target), then `"Retry that"` / `"Try again"` -> retries the failed action safely.
+  8. Perform a reversible focus/layout/tab change, then `"Undo last action"` -> reverts cleanly.
+- **Result:** [ ] Pass / [ ] Fail | Notes:
