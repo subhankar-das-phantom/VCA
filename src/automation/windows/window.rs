@@ -371,26 +371,9 @@ pub fn verify_process_identity(
         }
     }
 
-    if !query.process_names.is_empty() {
-        let proc_matched = !win.process_name.trim().is_empty()
-            && query
-                .process_names
-                .iter()
-                .any(|p| p.eq_ignore_ascii_case(&win.process_name));
-        if !proc_matched {
-            return Err(AutomationError::WrongForegroundWindow {
-                expected: format_expected_query(query),
-                actual: format_actual_window(win),
-            });
-        }
-    } else if query.pid.is_none() && !query.title_contains.is_empty() {
-        let title_lower = win.title.to_ascii_lowercase();
-        let title_matched = !win.title.trim().is_empty()
-            && query
-                .title_contains
-                .iter()
-                .any(|t| title_lower.contains(&t.to_ascii_lowercase()));
-        if !title_matched {
+    if !query.process_names.is_empty() || (query.pid.is_none() && !query.title_contains.is_empty())
+    {
+        if !query.matches_process_or_uwp_frame(win) {
             return Err(AutomationError::WrongForegroundWindow {
                 expected: format_expected_query(query),
                 actual: format_actual_window(win),

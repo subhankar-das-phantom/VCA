@@ -199,6 +199,8 @@ pub struct RuntimeSnapshot {
     pub hotkeys_summary: String,
     pub live_transcript: String,
     pub interpreted_command: String,
+    pub selected_target: String,
+    pub pipeline_stage: String,
     pub current_workflow: String,
     pub current_step: String,
     pub last_error: Option<String>,
@@ -209,6 +211,7 @@ pub struct RuntimeSnapshot {
     pub voice_telemetry: VoiceSessionTelemetry,
     pub privacy: PrivacyStatusSummary,
     pub loading_model_label: Option<String>,
+    pub tts_status: crate::speech::TtsStatusSnapshot,
     #[serde(skip)]
     pub active_config: VcaConfig,
     pub accepting_commands: bool,
@@ -226,6 +229,8 @@ impl RuntimeSnapshot {
             hotkeys_summary: format_hotkey_summary(config),
             live_transcript: String::new(),
             interpreted_command: String::new(),
+            selected_target: "None".to_string(),
+            pipeline_stage: "Idle".to_string(),
             current_workflow: "None".to_string(),
             current_step: "Idle".to_string(),
             last_error: None,
@@ -241,6 +246,7 @@ impl RuntimeSnapshot {
                 ..Default::default()
             },
             loading_model_label: None,
+            tts_status: crate::speech::TtsStatusSnapshot::default(),
             active_config: config.clone(),
             accepting_commands: true,
             shutting_down: false,
@@ -329,6 +335,7 @@ pub struct VcaRuntimeHandle {
     wake_ui: UiWakeSlot,
     shutdown_notify: Arc<tokio::sync::Notify>,
     cancellation: CancellationController,
+    tts: Option<Arc<crate::speech::LocalTtsController>>,
 }
 
 impl VcaRuntimeHandle {
@@ -345,6 +352,9 @@ impl VcaRuntimeHandle {
 
     /// Immediately invalidates the active `TaskToken` epoch without waiting for the runtime command queue.
     pub fn cancel_active_now(&self, reason: impl Into<String>) -> u64 {
+        if let Some(ref tts) = self.tts {
+            let _ = tts.stop();
+        }
         self.cancellation.cancel_active(reason)
     }
 
@@ -355,11 +365,17 @@ impl VcaRuntimeHandle {
         }
         if is_shutdown {
             self.accepting.store(false, Ordering::Release);
+            if let Some(ref tts) = self.tts {
+                let _ = tts.stop();
+            }
             let _ = self.cancellation.cancel_active("runtime shutdown");
             self.shutdown_notify.notify_waiters();
             return Ok(());
         }
         if let RuntimeCommand::CancelActive(ref reason) = cmd {
+            if let Some(ref tts) = self.tts {
+                let _ = tts.stop();
+            }
             let _ = self.cancellation.cancel_active(reason.clone());
         }
         self.cmd_tx.try_send(cmd).map_err(|err| match err {
@@ -380,6 +396,9 @@ impl VcaRuntimeHandle {
             return Ok(());
         }
         if let RuntimeCommand::CancelActive(ref reason) = cmd {
+            if let Some(ref tts) = self.tts {
+                let _ = tts.stop();
+            }
             let _ = self.cancellation.cancel_active(reason.clone());
         }
         self.cmd_tx
@@ -390,6 +409,9 @@ impl VcaRuntimeHandle {
 
     pub async fn request_shutdown(&self) {
         self.accepting.store(false, Ordering::Release);
+        if let Some(ref tts) = self.tts {
+            let _ = tts.stop();
+        }
         let _ = self.cancellation.cancel_active("runtime shutdown");
         self.shutdown_notify.notify_waiters();
         let _ = self.cmd_tx.try_send(RuntimeCommand::Shutdown);
@@ -810,6 +832,8 @@ where
         registry.clone(),
         Arc::clone(&browser),
     );
+    let tts = Arc::new(crate::speech::LocalTtsController::new_system());
+    session.engine.set_tts(Some(Arc::clone(&tts)));
     let _ = session.load_user_preferences(None);
     if let Some(provider) = reasoning_override {
         session.set_reasoning_provider(Some(provider));
@@ -830,6 +854,7 @@ where
         wake_ui: Arc::clone(&wake_ui),
         shutdown_notify: Arc::clone(&shutdown_notify),
         cancellation: cancellation.clone(),
+        tts: Some(Arc::clone(&tts)),
     };
 
     let snap_ref = Arc::clone(&snapshot);
@@ -1057,6 +1082,7 @@ where
 
                 RuntimeCommand::CancelActive(reason) => {
                     let t_cancel = Instant::now();
+                    let _ = tts.stop();
                     let _ = cancellation.cancel_active(&reason);
                     if let Some((_, handle)) = pending_stt.take() {
                         handle.abort();
@@ -1093,6 +1119,7 @@ where
                 }
 
                 RuntimeCommand::ClearTaskContext => {
+                    let _ = tts.stop();
                     let _ = cancellation.cancel_active("user cleared task context");
                     if pending_exec.is_some() && coord.is_none() {
                         cancelled_until_epoch = exec_epoch;
@@ -1137,6 +1164,7 @@ where
                 }
 
                 RuntimeCommand::ClearConversation => {
+                    let _ = tts.stop();
                     let _ = cancellation.cancel_active("user cleared conversation");
                     if pending_exec.is_some() && coord.is_none() {
                         cancelled_until_epoch = exec_epoch;
@@ -1232,6 +1260,7 @@ where
 
                 other if coord.is_none() => {
                     if matches!(other, RuntimeCommand::StartListening) {
+                        let _ = tts.stop();
                         let _ = cancellation.cancel_active("interrupted by push-to-talk");
                         if let Some((_, handle)) = pending_stt.take() {
                             handle.abort();
@@ -1250,6 +1279,7 @@ where
                 }
 
                 RuntimeCommand::StartListening => {
+                    let _ = tts.stop();
                     if let Some((_, old)) = pending_stt.take() {
                         old.abort();
                     }
@@ -1265,6 +1295,8 @@ where
                             s.last_error = None;
                             s.live_transcript.clear();
                             s.interpreted_command.clear();
+                            s.selected_target = "None".to_string();
+                            s.pipeline_stage = "Listening for speech".to_string();
                             s.voice_telemetry.press_count =
                                 s.voice_telemetry.press_count.saturating_add(1);
                             s.voice_telemetry.last_press_to_audio_start_ms =
@@ -1314,6 +1346,7 @@ where
                                 let mut s = snap_ref.lock().unwrap_or_else(|p| p.into_inner());
                                 s.listening = false;
                                 s.live_transcript.clear();
+                                s.pipeline_stage = "Recognizing speech".to_string();
                                 s.current_step = "Running VAD & speech recognition".to_string();
                                 s.push_activity(RuntimePhase::Recognizing, "Recognizing speech...");
                             }
@@ -1381,7 +1414,18 @@ where
                             },
                         );
                         let desc = format_parsed_intent(&pre_intent);
+                        let tgt = infer_intent_target(
+                            &pre_intent,
+                            &c.session.context,
+                            &c.session.registry,
+                        );
                         s.interpreted_command = desc.clone();
+                        s.selected_target = tgt;
+                        s.pipeline_stage = if is_dict {
+                            "STT OK -> Dictation Mode".to_string()
+                        } else {
+                            "STT OK -> Intent Parsed -> Executing".to_string()
+                        };
                         s.current_step = "Executing actions".to_string();
                         s.push_activity(RuntimePhase::Executing, format!("Executing: {desc}"));
                     }
@@ -1715,6 +1759,7 @@ where
 
         // Execute complete ordered shutdown cleanly even if Shutdown bypassed queued commands
         accept_ref.store(false, Ordering::Release);
+        let _ = tts.stop();
         let _ = cancellation.cancel_active("runtime shutdown");
         speech_load_seq.fetch_add(1, Ordering::AcqRel);
         if let Some(prev) = active_load_cancel.take() {
@@ -1811,11 +1856,34 @@ fn emit_event(tx: &mpsc::Sender<RuntimeEvent>, wake_ref: &UiWakeSlot, event: Run
 
 fn sync_session_metadata<P: PlatformAutomation>(s: &mut RuntimeSnapshot, session: &VcaSession<P>) {
     s.dictating = session.state_machine.is_dictating();
+    let incog_now = session.browser_active_tab_incognito();
+    if let Some(tts) = session.engine.tts() {
+        s.tts_status = tts.status();
+    }
+    if incog_now {
+        s.selected_target = "Browser (Incognito)".to_string();
+    } else if let Some(ref active_app) = session.context.active_app {
+        let label = session
+            .registry
+            .get_app(active_app)
+            .map(|a| a.display_name.clone())
+            .unwrap_or_else(|| active_app.clone());
+        s.selected_target = label;
+    } else if let Some(ref live_win) = session.context.live_foreground_window
+        && !session.context.live_foreground_is_vca
+        && !live_win.app_id.trim().is_empty()
+    {
+        let label = session
+            .registry
+            .get_app(&live_win.app_id)
+            .map(|a| a.display_name.clone())
+            .unwrap_or_else(|| live_win.app_id.clone());
+        s.selected_target = label;
+    }
     s.pending_confirmation = session
         .pending_confirmation_details()
         .map(ConfirmationPromptInfo::from_pending);
 
-    let incog_now = session.browser_active_tab_incognito();
     let (has_ext, ext_src, ext_chars) = if incog_now {
         (false, None, 0)
     } else if let Some(ref ext) = session.context.last_extracted_content {
@@ -1930,6 +1998,7 @@ fn apply_voice_cycle_result<P: PlatformAutomation>(
                     s.voice_telemetry.no_speech_count.saturating_add(1);
             }
             sync_session_metadata(&mut s, session);
+            s.pipeline_stage = "No Speech Detected".to_string();
             s.current_step = reason.clone();
             s.push_activity(RuntimePhase::Idle, format!("No speech: {reason}"));
             emit_event(
@@ -1944,6 +2013,7 @@ fn apply_voice_cycle_result<P: PlatformAutomation>(
             s.live_transcript.clear();
             s.voice_telemetry.cancelled_count = s.voice_telemetry.cancelled_count.saturating_add(1);
             sync_session_metadata(&mut s, session);
+            s.pipeline_stage = "Cancelled".to_string();
             s.current_step = format!("Cancelled ({reason})");
             s.push_activity(RuntimePhase::Cancelled, format!("Cancelled: {reason}"));
             emit_event(
@@ -1959,6 +2029,7 @@ fn apply_voice_cycle_result<P: PlatformAutomation>(
             s.voice_telemetry.recognition_error_count =
                 s.voice_telemetry.recognition_error_count.saturating_add(1);
             sync_session_metadata(&mut s, session);
+            s.pipeline_stage = "Speech/Mic Unavailable".to_string();
             s.current_step = "Recovered from error".to_string();
             s.push_error("voice", &message);
             s.push_activity(RuntimePhase::Failed, format!("Error: {message}"));
@@ -1997,6 +2068,7 @@ fn apply_utterance_result<P: PlatformAutomation>(
     };
 
     if let Some(conf) = s.pending_confirmation.clone() {
+        s.pipeline_stage = "STT OK -> Intent OK -> Confirmation Required".to_string();
         s.current_step = "Awaiting user approval".to_string();
         s.push_activity(
             RuntimePhase::ConfirmationRequired,
@@ -2013,6 +2085,7 @@ fn apply_utterance_result<P: PlatformAutomation>(
 
     match result {
         Ok(report) if report.cancelled || report.outcomes.iter().any(|o| o.is_cancelled()) => {
+            s.pipeline_stage = "STT OK -> Intent OK -> Cancelled".to_string();
             s.current_step = "Cancelled".to_string();
             s.push_activity(
                 RuntimePhase::Cancelled,
@@ -2037,6 +2110,7 @@ fn apply_utterance_result<P: PlatformAutomation>(
                         .map(|o| o.message.clone())
                 })
                 .unwrap_or_else(|| "Action blocked by safety policy".to_string());
+            s.pipeline_stage = "STT OK -> Intent OK -> SafetyPolicy Blocked".to_string();
             s.current_step = format!("Blocked: {reason}");
             s.push_error("safety", &reason);
             s.push_activity(RuntimePhase::Blocked, format!("Blocked: {reason}"));
@@ -2062,6 +2136,7 @@ fn apply_utterance_result<P: PlatformAutomation>(
                 .find(|o| o.is_timed_out())
                 .map(|o| o.message.clone())
                 .unwrap_or_else(|| "Execution timed out".to_string());
+            s.pipeline_stage = "STT OK -> Intent OK -> Timed Out".to_string();
             s.current_step = format!("Timed out: {err}");
             s.push_error("execution", &err);
             let heard = s.live_transcript.clone();
@@ -2080,15 +2155,13 @@ fn apply_utterance_result<P: PlatformAutomation>(
             );
         }
         Ok(report) => {
-            let failed_msg = report.outcomes.iter().find_map(|o| {
-                if o.is_completed() || o.is_skipped() {
-                    None
-                } else {
-                    match &o.record.lifecycle {
-                        ExecutionLifecycle::Failed { error } => Some(error.clone()),
-                        _ => Some(o.message.clone()),
-                    }
-                }
+            let failed_outcome = report
+                .outcomes
+                .iter()
+                .find(|o| !o.is_completed() && !o.is_skipped());
+            let failed_msg = failed_outcome.map(|o| match &o.record.lifecycle {
+                ExecutionLifecycle::Failed { error } => error.clone(),
+                _ => o.message.clone(),
             });
             if matches!(
                 session.state_machine.state(),
@@ -2097,6 +2170,7 @@ fn apply_utterance_result<P: PlatformAutomation>(
                 let prompt_detail = failed_msg
                     .unwrap_or_else(|| "Clarification needed to choose target".to_string());
                 s.last_error = None;
+                s.pipeline_stage = "STT OK -> Clarification Needed".to_string();
                 s.current_step = prompt_detail.clone();
                 s.push_activity(
                     RuntimePhase::WaitingForClarification,
@@ -2109,6 +2183,10 @@ fn apply_utterance_result<P: PlatformAutomation>(
                     RuntimeEvent::StateUpdated(RuntimePhase::WaitingForClarification),
                 );
             } else if let Some(err) = failed_msg {
+                let stage = failed_outcome
+                    .map(|o| classify_failed_pipeline_stage(o, &err))
+                    .unwrap_or("STT OK -> Intent OK -> Execution Failed");
+                s.pipeline_stage = stage.to_string();
                 s.current_step = "Execution failed".to_string();
                 s.push_error("execution", &err);
                 let heard = s.live_transcript.clone();
@@ -2131,6 +2209,17 @@ fn apply_utterance_result<P: PlatformAutomation>(
                     .last()
                     .map(|o| o.message.clone())
                     .unwrap_or_else(|| "Completed".to_string());
+                let verified_ok = report.outcomes.last().is_some_and(|o| {
+                    matches!(
+                        o.record.verification,
+                        crate::execution::VerificationStatus::Verified { .. }
+                    )
+                });
+                s.pipeline_stage = if verified_ok {
+                    "STT OK -> Intent OK -> Executed -> Verified".to_string()
+                } else {
+                    "STT OK -> Intent OK -> Dispatched".to_string()
+                };
                 s.current_step = summary.clone();
                 let heard = s.live_transcript.clone();
                 s.push_activity(
@@ -2151,6 +2240,7 @@ fn apply_utterance_result<P: PlatformAutomation>(
                 ConversationState::WaitingForUser
             ) {
                 s.last_error = None;
+                s.pipeline_stage = "STT OK -> Clarification Needed".to_string();
                 s.current_step = err.clone();
                 s.push_activity(
                     RuntimePhase::WaitingForClarification,
@@ -2164,7 +2254,8 @@ fn apply_utterance_result<P: PlatformAutomation>(
                 );
                 return;
             }
-            s.current_step = "Failed".to_string();
+            s.pipeline_stage = "STT OK -> Intent/Target Resolution Failed".to_string();
+            s.current_step = "Resolution failed".to_string();
             s.push_error("session", &err);
             let heard = s.live_transcript.clone();
             s.push_activity(
@@ -2544,15 +2635,251 @@ pub fn format_action_brief(action: &ActionKind) -> String {
         ActionKind::OpenApplication { app_id, .. } => format!("OpenApplication({app_id})"),
         ActionKind::CloseApplication { app_id } => format!("CloseApplication({app_id})"),
         ActionKind::FocusApplication { app_id } => format!("FocusApplication({app_id})"),
+        ActionKind::WaitForWindow { app_id, .. } => format!("WaitForWindow({app_id})"),
         ActionKind::OpenFolder { target } => format!("OpenFolder({target})"),
         ActionKind::OpenFile { path } => format!("OpenFile({})", path.display()),
+        ActionKind::VerifyFileSaved { path, .. } => {
+            format!(
+                "VerifyFileSaved({})",
+                path.file_name().and_then(|n| n.to_str()).unwrap_or("file")
+            )
+        }
         ActionKind::SearchWeb { query, browser_id } => {
             format!("SearchWeb({browser_id}: \"{query}\")")
         }
         ActionKind::NavigateBrowser { url, browser_id } => format!("Navigate({browser_id}: {url})"),
-        ActionKind::TypeText { text, .. } => format!("TypeText({} chars)", text.chars().count()),
+        ActionKind::BrowserNewTab { browser_id, .. } => format!("NewTab({browser_id})"),
+        ActionKind::BrowserSwitchTab { browser_id, query } => {
+            format!("SwitchTab({browser_id}: \"{query}\")")
+        }
+        ActionKind::BrowserNavigateBack { browser_id } => format!("GoBack({browser_id})"),
+        ActionKind::BrowserNavigateForward { browser_id } => format!("GoForward({browser_id})"),
+        ActionKind::BrowserReload { browser_id } => format!("Reload({browser_id})"),
+        ActionKind::ReadActiveWindow { focus_query, .. } => match focus_query {
+            Some(q) => format!("ReadActiveWindow(query: \"{q}\")"),
+            None => "ReadActiveWindow".to_string(),
+        },
+        ActionKind::ReadPage { .. } => "ReadPage".to_string(),
+        ActionKind::ReadSelectedText { .. } => "ReadSelectedText".to_string(),
+        ActionKind::ReadClipboard { .. } => "ReadClipboard".to_string(),
+        ActionKind::WriteClipboard { .. } => "WriteClipboard(redacted)".to_string(),
+        ActionKind::ReadAloud { .. } => "ReadAloud".to_string(),
+        ActionKind::ControlReadAloud { op } => format!("ControlReadAloud({op:?})"),
+        ActionKind::InspectOpenContext => "InspectOpenContext".to_string(),
+        ActionKind::TypeText {
+            text,
+            expected_app_id,
+        } => match expected_app_id {
+            Some(app) => format!("TypeText({app}, {} chars)", text.chars().count()),
+            None => format!("TypeText({} chars)", text.chars().count()),
+        },
+        ActionKind::PressKey { chord, .. } => format!("PressKey({chord:?})"),
         ActionKind::SubmitPrompt { .. } => "SubmitPrompt".to_string(),
         ActionKind::CancelTask { reason } => format!("CancelTask({reason})"),
         other => format!("{other:?}"),
+    }
+}
+
+fn infer_intent_target(
+    intent: &ParsedIntent,
+    ctx: &crate::conversation::TaskContext,
+    registry: &ApplicationRegistry,
+) -> String {
+    let app_name = |id: &str| {
+        registry
+            .get_app(id)
+            .map(|a| a.display_name.clone())
+            .unwrap_or_else(|| id.to_string())
+    };
+    if let ParsedIntent::Actions { actions, .. } = intent {
+        for act in actions {
+            match act {
+                ActionKind::OpenApplication { app_id, .. }
+                | ActionKind::CloseApplication { app_id }
+                | ActionKind::FocusApplication { app_id }
+                | ActionKind::WaitForWindow { app_id, .. } => return app_name(app_id),
+                ActionKind::SearchWeb { browser_id, .. }
+                | ActionKind::NavigateBrowser { browser_id, .. }
+                | ActionKind::BrowserNewTab { browser_id, .. }
+                | ActionKind::BrowserSwitchTab { browser_id, .. }
+                | ActionKind::BrowserSwitchOtherTab { browser_id }
+                | ActionKind::BrowserNavigateBack { browser_id }
+                | ActionKind::BrowserNavigateForward { browser_id }
+                | ActionKind::BrowserReload { browser_id } => return app_name(browser_id),
+                ActionKind::TypeText {
+                    expected_app_id: Some(app_id),
+                    ..
+                }
+                | ActionKind::PressKey {
+                    expected_app_id: Some(app_id),
+                    ..
+                }
+                | ActionKind::SubmitPrompt {
+                    expected_app_id: Some(app_id),
+                } => return app_name(app_id),
+                ActionKind::OpenFolder { target } => return format!("Folder: {target}"),
+                _ => {}
+            }
+        }
+    }
+    if let Some(ref app) = ctx.active_app {
+        return app_name(app);
+    }
+    if let Some(ref win) = ctx.live_foreground_window
+        && !ctx.live_foreground_is_vca
+        && !win.app_id.trim().is_empty()
+    {
+        return app_name(&win.app_id);
+    }
+    "Active Window".to_string()
+}
+
+fn classify_failed_pipeline_stage(
+    outcome: &crate::execution::ActionOutcome,
+    err: &str,
+) -> &'static str {
+    let low = err.to_ascii_lowercase();
+    if low.contains("blocked") || low.contains("policy") {
+        "STT OK -> Intent OK -> SafetyPolicy Blocked"
+    } else if matches!(
+        outcome.record.lifecycle,
+        ExecutionLifecycle::Planned | ExecutionLifecycle::Validated
+    ) || low.contains("not found")
+        || low.contains("not registered")
+        || low.contains("ambiguous")
+        || low.contains("no matching")
+        || low.contains("executable")
+    {
+        "STT OK -> Intent OK -> Target Resolution Failed"
+    } else if matches!(
+        outcome.record.verification,
+        crate::execution::action::VerificationStatus::Failed { .. }
+    ) && outcome.record.timestamps.native_api_returned_at.is_some()
+    {
+        "STT OK -> Intent OK -> Executed -> Verification Failed"
+    } else {
+        "STT OK -> Intent OK -> Action Execution Failed"
+    }
+}
+
+#[cfg(test)]
+mod stage_e_runtime_tests {
+    use super::*;
+    use crate::automation::platform::{
+        AutomationError, LaunchResult, PlatformCapabilities, WindowInfo, WindowQuery,
+    };
+    use crate::execution::action::{
+        ActionId, ActionKind, ActionRecord, ExecutionLifecycle, TaskId,
+    };
+    use crate::execution::result::{ActionOutcome, TaskReport};
+
+    struct DummyPlat;
+    impl PlatformAutomation for DummyPlat {
+        fn capabilities(&self) -> PlatformCapabilities {
+            PlatformCapabilities {
+                platform_name: "dummy",
+                can_launch_apps: false,
+                can_enumerate_windows: false,
+                can_focus_windows: false,
+                can_inject_input: false,
+                can_read_accessibility_tree: false,
+                can_capture_global_ptt: false,
+                notes: "",
+            }
+        }
+        fn launch_application(
+            &self,
+            p: &std::path::Path,
+            _args: &[String],
+        ) -> Result<LaunchResult, AutomationError> {
+            Ok(LaunchResult {
+                pid: None,
+                launched_target: p.to_path_buf(),
+            })
+        }
+        fn open_folder(&self, _p: &std::path::Path) -> Result<(), AutomationError> {
+            Ok(())
+        }
+        fn open_file(&self, _p: &std::path::Path) -> Result<(), AutomationError> {
+            Ok(())
+        }
+        fn enumerate_windows(&self) -> Result<Vec<WindowInfo>, AutomationError> {
+            Ok(Vec::new())
+        }
+        fn foreground_window(&self) -> Result<Option<WindowInfo>, AutomationError> {
+            Ok(None)
+        }
+        fn focus_window(&self, _h: isize) -> Result<WindowInfo, AutomationError> {
+            Err(AutomationError::WindowNotFound("none".into()))
+        }
+        fn close_window(&self, _h: isize) -> Result<(), AutomationError> {
+            Ok(())
+        }
+        fn type_text(&self, _t: &str, _e: Option<&WindowQuery>) -> Result<(), AutomationError> {
+            Ok(())
+        }
+        fn press_key(
+            &self,
+            _k: &crate::execution::action::KeyChord,
+            _e: Option<&WindowQuery>,
+        ) -> Result<(), AutomationError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn apply_utterance_separates_stt_intent_target_and_failure_stages() {
+        let cfg = VcaConfig::default();
+        let reg = ApplicationRegistry::default();
+        let session = VcaSession::new(Arc::new(DummyPlat), cfg.clone(), reg);
+        let snap = Arc::new(Mutex::new(RuntimeSnapshot::new(
+            &cfg,
+            FirstRunDiagnostics::default(),
+        )));
+        let (tx, _rx) = mpsc::channel(4);
+        let wake = Arc::new(Mutex::new(None));
+
+        {
+            let mut s = snap.lock().unwrap();
+            s.interpreted_command = "OpenApplication(calculator)".to_string();
+            s.selected_target = "Calculator".to_string();
+        }
+        let mut rec = ActionRecord::new(
+            ActionId(1),
+            TaskId(1),
+            1,
+            ActionKind::OpenApplication {
+                app_id: "calculator".to_string(),
+                args: Vec::new(),
+            },
+        );
+        rec.transition(ExecutionLifecycle::Failed {
+            error: "no matching visible window found for 'Calculator'".to_string(),
+        });
+        let report = TaskReport {
+            task_id: TaskId(1),
+            generation: 1,
+            outcomes: vec![ActionOutcome {
+                record: rec,
+                message: "no matching visible window found for 'Calculator'".to_string(),
+                latencies: Default::default(),
+            }],
+            cancelled: false,
+            blocked_reason: None,
+            confirmation_prompt: None,
+        };
+        apply_utterance_result(&snap, &tx, &wake, &session, "Open Calculator", Ok(report));
+        let final_snap = snap.lock().unwrap().clone();
+        assert_eq!(final_snap.live_transcript, "Open Calculator");
+        assert_eq!(
+            final_snap.interpreted_command,
+            "OpenApplication(calculator)"
+        );
+        assert_eq!(final_snap.selected_target, "Calculator");
+        assert_eq!(
+            final_snap.pipeline_stage,
+            "STT OK -> Intent OK -> Target Resolution Failed"
+        );
+        assert!(final_snap.last_error.is_some());
     }
 }

@@ -289,6 +289,13 @@ pub enum ActionKind {
         max_chars: usize,
         focus_query: Option<String>,
     },
+    ReadAloud {
+        max_chars: usize,
+    },
+    ControlReadAloud {
+        op: TtsControlOp,
+    },
+    InspectOpenContext,
     ManageWindow {
         app_id: Option<String>,
         layout: WindowLayoutOp,
@@ -389,6 +396,9 @@ impl ActionKind {
             | ActionKind::WaitForElement { .. }
             | ActionKind::ReadPage { .. }
             | ActionKind::ReadActiveWindow { .. }
+            | ActionKind::ReadAloud { .. }
+            | ActionKind::ControlReadAloud { .. }
+            | ActionKind::InspectOpenContext
             | ActionKind::ReadClipboard { .. }
             | ActionKind::ReadSelectedText { .. }
             | ActionKind::InspectControls { .. }
@@ -478,6 +488,13 @@ pub enum ActionOutcomeClass {
     Cancelled,
     Skipped,
     ConfirmationRequired,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TtsControlOp {
+    Stop,
+    Pause,
+    Resume,
 }
 
 /// Full execution record for one action, including lifecycle trace and latency timings.

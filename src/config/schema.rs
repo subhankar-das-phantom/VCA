@@ -427,5 +427,40 @@ pub fn built_in_app_defaults() -> BTreeMap<String, AppConfigEntry> {
             default_args: Vec::new(),
         },
     );
+    map.insert(
+        "calculator".to_string(),
+        AppConfigEntry {
+            display_name: "Calculator".to_string(),
+            aliases: vec![
+                "calculator".to_string(),
+                "calc".to_string(),
+                "windows calculator".to_string(),
+            ],
+            executable: Some(PathBuf::from("calc.exe")),
+            process_names: vec![
+                "CalculatorApp.exe".to_string(),
+                "calc.exe".to_string(),
+                "win32calc.exe".to_string(),
+            ],
+            window_title_contains: vec!["Calculator".to_string()],
+            default_args: Vec::new(),
+        },
+    );
+    map.insert(
+        "settings".to_string(),
+        AppConfigEntry {
+            display_name: "Windows Settings".to_string(),
+            aliases: vec![
+                "settings".to_string(),
+                "windows settings".to_string(),
+                "system settings".to_string(),
+                "pc settings".to_string(),
+            ],
+            executable: Some(PathBuf::from("ms-settings:")),
+            process_names: vec!["SystemSettings.exe".to_string()],
+            window_title_contains: vec!["Settings".to_string()],
+            default_args: Vec::new(),
+        },
+    );
     map
 }

@@ -202,12 +202,17 @@ impl BrowserTargetManager {
 
         let needle = trimmed.to_ascii_lowercase();
         let mut matches: Vec<BrowserTab> = tabs
-            .into_iter()
+            .iter()
             .filter(|tab| {
                 tab.title.to_ascii_lowercase().contains(&needle)
                     || tab.url.to_ascii_lowercase().contains(&needle)
             })
+            .cloned()
             .collect();
+
+        if matches.is_empty() {
+            matches = match_tabs_by_tokens(&tabs, &needle);
+        }
 
         match matches.len() {
             0 => Err(BrowserError::TargetNotFound(format!(
@@ -325,6 +330,98 @@ fn effective_origin(identity: &BrowserTargetIdentity) -> String {
     } else {
         extract_origin(&identity.url)
     }
+}
+
+fn match_tabs_by_tokens(tabs: &[BrowserTab], needle: &str) -> Vec<BrowserTab> {
+    const GENERIC_TAB_WORDS: &[&str] = &[
+        "the", "a", "an", "my", "this", "that", "tab", "page", "site", "website",
+    ];
+    const DOC_QUALIFIERS: &[&str] = &["documentation", "docs", "doc"];
+
+    let all_tokens: Vec<String> = needle
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect();
+    if all_tokens.is_empty() {
+        return Vec::new();
+    }
+
+    let core_tokens: Vec<&str> = all_tokens
+        .iter()
+        .map(String::as_str)
+        .filter(|t| !GENERIC_TAB_WORDS.contains(t) && !DOC_QUALIFIERS.contains(t))
+        .collect();
+    let required: Vec<&str> = if core_tokens.is_empty() {
+        all_tokens
+            .iter()
+            .map(String::as_str)
+            .filter(|t| !GENERIC_TAB_WORDS.contains(t))
+            .collect()
+    } else {
+        core_tokens
+    };
+    if required.is_empty() {
+        return Vec::new();
+    }
+
+    let token_in_hay = |tok: &str, hay_lower: &str| -> bool {
+        if tok.len() <= 2 {
+            hay_lower
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .any(|w| w == tok)
+        } else {
+            hay_lower.contains(tok)
+        }
+    };
+
+    let matched: Vec<BrowserTab> = tabs
+        .iter()
+        .filter(|tab| {
+            let hay = format!(
+                "{} {}",
+                tab.title.to_ascii_lowercase(),
+                tab.url.to_ascii_lowercase()
+            );
+            required.iter().all(|tok| token_in_hay(tok, &hay))
+        })
+        .cloned()
+        .collect();
+
+    if matched.len() > 1
+        && all_tokens
+            .iter()
+            .any(|t| DOC_QUALIFIERS.contains(&t.as_str()))
+    {
+        let doc_filtered: Vec<BrowserTab> = matched
+            .iter()
+            .filter(|tab| {
+                let hay = format!(
+                    "{} {}",
+                    tab.title.to_ascii_lowercase(),
+                    tab.url.to_ascii_lowercase()
+                );
+                [
+                    "documentation",
+                    "docs",
+                    "/doc",
+                    "/learn",
+                    "/reference",
+                    "/guide",
+                    "/manual",
+                ]
+                .iter()
+                .any(|q| hay.contains(q))
+            })
+            .cloned()
+            .collect();
+        if !doc_filtered.is_empty() {
+            return doc_filtered;
+        }
+    }
+
+    matched
 }
 
 fn is_page_target(target_type: &str, url: &str) -> bool {
@@ -617,5 +714,76 @@ mod tests {
             .await
             .expect_err("stale token must cancel Target.getTargets");
         assert!(matches!(cancel_err, BrowserError::Cancelled(_)));
+    }
+
+    #[tokio::test]
+    async fn select_active_tab_matches_react_documentation_tab_and_preserves_ambiguity() {
+        let transport = Arc::new(MockCdpTransport::new());
+        transport.push_response(
+            "Target.getTargets",
+            Ok(serde_json::json!({
+                "targetInfos": [
+                    {
+                        "targetId": "t-react",
+                        "type": "page",
+                        "title": "Quick Start – React",
+                        "url": "https://react.dev/learn",
+                        "attached": false
+                    },
+                    {
+                        "targetId": "t-github",
+                        "type": "page",
+                        "title": "GitHub",
+                        "url": "https://github.com/",
+                        "attached": false
+                    },
+                    {
+                        "targetId": "t-google",
+                        "type": "page",
+                        "title": "Google",
+                        "url": "https://www.google.com/",
+                        "attached": true
+                    }
+                ]
+            })),
+        );
+        let manager = BrowserTargetManager::new(transport.clone());
+        let cancel = CancellationController::new();
+        let token = cancel.begin_task(None);
+
+        let react_tab = manager
+            .select_active_tab("React documentation", Some(&token), Duration::from_secs(2))
+            .await
+            .expect("should match React docs tab across Quick Start - React / react.dev/learn");
+        assert_eq!(react_tab.tab_id, "t-react");
+        assert!(react_tab.active);
+
+        // Two equally matching React tabs without disambiguator must still fail with ambiguity.
+        transport.push_response(
+            "Target.getTargets",
+            Ok(serde_json::json!({
+                "targetInfos": [
+                    {
+                        "targetId": "t-react-1",
+                        "type": "page",
+                        "title": "React Blog",
+                        "url": "https://react.dev/blog",
+                        "attached": false
+                    },
+                    {
+                        "targetId": "t-react-2",
+                        "type": "page",
+                        "title": "React Community",
+                        "url": "https://react.dev/community",
+                        "attached": false
+                    }
+                ]
+            })),
+        );
+        let err = manager
+            .select_active_tab("React", Some(&token), Duration::from_secs(2))
+            .await
+            .expect_err("multiple React tabs without qualifier must stay ambiguous");
+        assert!(matches!(err, BrowserError::TargetNotFound(_)));
     }
 }

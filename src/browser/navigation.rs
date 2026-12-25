@@ -207,7 +207,14 @@ impl BrowserNavigator {
     ) -> Result<BrowserTab, BrowserError> {
         ensure_not_stale(token, "history navigation cancelled before start")?;
 
-        let history = self.fetch_navigation_history(session_id, token).await?;
+        let history = match self.fetch_navigation_history(session_id, token).await {
+            Ok(h) => h,
+            Err(BrowserError::ProtocolError { .. }) => {
+                let _ = self.enable_page_domain(session_id, token).await;
+                self.fetch_navigation_history(session_id, token).await?
+            }
+            Err(err) => return Err(err),
+        };
         if history.entries.is_empty() {
             return Err(BrowserError::ProtocolError {
                 method: "Page.getNavigationHistory".to_string(),
@@ -383,6 +390,7 @@ impl BrowserNavigator {
             .attach_to_target(&tab.tab_id, Some(token), self.op_timeout)
             .await?;
 
+        let _ = self.enable_page_domain(&session_id, token).await;
         tab.session_id = Some(session_id.clone());
         tab.active = true;
         Ok((tab, session_id))

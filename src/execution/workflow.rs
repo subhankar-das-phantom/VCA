@@ -336,6 +336,7 @@ pub struct WorkflowCoordinator {
     resumable_plan: Option<WorkflowPlan>,
     last_failed_plan: Option<WorkflowPlan>,
     last_failed_pinned_target: Option<PinnedWindowTarget>,
+    last_completed_pinned_target: Option<PinnedWindowTarget>,
     history: VecDeque<WorkflowHistoryEntry>,
     superseded_before_generation: u64,
     superseded_workflows: VecDeque<WorkflowId>,
@@ -385,6 +386,10 @@ impl WorkflowCoordinator {
         self.last_failed_pinned_target.as_ref()
     }
 
+    pub fn last_completed_pinned_target(&self) -> Option<&PinnedWindowTarget> {
+        self.last_completed_pinned_target.as_ref()
+    }
+
     pub fn history(&self) -> &VecDeque<WorkflowHistoryEntry> {
         &self.history
     }
@@ -403,6 +408,7 @@ impl WorkflowCoordinator {
         self.resumable_plan = None;
         self.last_failed_plan = None;
         self.last_failed_pinned_target = None;
+        self.last_completed_pinned_target = None;
         self.committed_idempotency_keys.clear();
     }
 
@@ -998,6 +1004,7 @@ impl WorkflowCoordinator {
             }
         } else {
             plan.state = WorkflowState::Completed;
+            self.last_completed_pinned_target = pinned_target;
             if !superseded_now {
                 self.resumable_plan = None;
             }
@@ -1253,6 +1260,8 @@ fn is_retryable_readiness_action(action: &ActionKind) -> bool {
             | ActionKind::FocusApplication { .. }
             | ActionKind::ReadPage { .. }
             | ActionKind::ReadActiveWindow { .. }
+            | ActionKind::ReadAloud { .. }
+            | ActionKind::InspectOpenContext
             | ActionKind::ReadSelectedText { .. }
             | ActionKind::VerifyFileSaved { .. }
     )

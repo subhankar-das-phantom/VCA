@@ -98,6 +98,16 @@ pub struct TaskContext {
     pub interrupted_utterance: Option<String>,
     #[serde(skip)]
     pub last_extracted_content: Option<ExtractedContentSnapshot>,
+    #[serde(skip)]
+    pub live_foreground_app: Option<String>,
+    #[serde(skip)]
+    pub live_foreground_window: Option<InputTargetHint>,
+    #[serde(skip)]
+    pub live_fallback_window: Option<InputTargetHint>,
+    #[serde(skip)]
+    pub live_foreground_is_vca: bool,
+    #[serde(skip)]
+    pub live_browser_connected: Option<String>,
     history: VecDeque<TaskHistoryEntry>,
     turns: VecDeque<ConversationTurn>,
     recent_apps: VecDeque<String>,
@@ -161,6 +171,11 @@ impl TaskContext {
         self.last_task_id = None;
         self.interrupted_utterance = None;
         self.last_extracted_content = None;
+        self.live_foreground_app = None;
+        self.live_foreground_window = None;
+        self.live_fallback_window = None;
+        self.live_foreground_is_vca = false;
+        self.live_browser_connected = None;
         self.history.clear();
         self.turns.clear();
         self.recent_apps.clear();
@@ -176,6 +191,11 @@ impl TaskContext {
         self.active_input_target = None;
         self.interrupted_utterance = None;
         self.last_extracted_content = None;
+        self.live_foreground_app = None;
+        self.live_foreground_window = None;
+        self.live_fallback_window = None;
+        self.live_foreground_is_vca = false;
+        self.live_browser_connected = None;
         self.touch();
     }
 
@@ -420,6 +440,39 @@ impl TaskContext {
             "edge" => "chrome",
             _ => "edge",
         }
+    }
+
+    /// Returns the live OS non-VCA foreground application id when observed, falling back to
+    /// the top non-VCA window behind VCA only if VCA's own UI currently holds focus.
+    pub fn effective_live_app(&self) -> Option<&str> {
+        self.live_foreground_app.as_deref().or_else(|| {
+            if self.live_foreground_is_vca {
+                self.live_fallback_window
+                    .as_ref()
+                    .map(|w| w.app_id.as_str())
+            } else {
+                None
+            }
+        })
+    }
+
+    /// Returns the live OS non-VCA foreground window hint when observed, or top non-VCA
+    /// window behind VCA when VCA itself currently owns OS focus.
+    pub fn effective_live_window(&self) -> Option<&InputTargetHint> {
+        let fallback = if self.live_foreground_is_vca {
+            self.live_fallback_window.as_ref()
+        } else {
+            None
+        };
+        self.live_foreground_window.as_ref().or(fallback)
+    }
+
+    /// Returns `true` when an actual non-VCA desktop window (not VCA itself) is currently in
+    /// the OS foreground and does not match `expected_app_id`.
+    pub fn is_unrelated_non_vca_foreground(&self, expected_app_id: &str) -> bool {
+        self.live_foreground_app
+            .as_deref()
+            .is_some_and(|fg| !fg.eq_ignore_ascii_case(expected_app_id))
     }
 
     #[cfg(test)]

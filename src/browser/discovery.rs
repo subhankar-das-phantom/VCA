@@ -1447,6 +1447,8 @@ fn build_browser_element(
         && !dom_readonly
         && (ax.editable
             || contenteditable
+            || (role == BrowserElementRole::Combobox
+                && matches!(tag.to_ascii_lowercase().as_str(), "input" | "textarea"))
             || matches!(
                 role,
                 BrowserElementRole::SearchBox

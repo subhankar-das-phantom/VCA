@@ -2250,14 +2250,8 @@ fn paint_main_window(hwnd: HWND, st: &MainAppState) {
         );
         SelectObject(hdc, HGDIOBJ(st.gdi.font_section.0));
         SetTextColor(hdc, if hero_active { p_fg } else { CLR_MUTED });
-        let hero_status = if st.last_snapshot.listening {
-            "Listening via microphone... release hotkey when finished"
-        } else if hero_active {
-            st.last_snapshot.current_step.as_str()
-        } else {
-            st.last_snapshot.hotkeys_summary.as_str()
-        };
-        let mut hstat_w = wide(hero_status);
+        let hero_status = format_hero_status_line(&st.last_snapshot);
+        let mut hstat_w = wide(&hero_status);
         DrawTextW(
             hdc,
             &mut hstat_w,
@@ -2303,89 +2297,7 @@ fn paint_main_window(hwnd: HWND, st: &MainAppState) {
 
         // Compact single-line workflow/execution/error readout beneath input well
         SelectObject(hdc, HGDIOBJ(st.gdi.font_micro.0));
-        let wf_hint = (!st.last_snapshot.current_workflow.is_empty()
-            && st.last_snapshot.current_workflow != "None")
-            .then_some(st.last_snapshot.current_workflow.as_str());
-        let (summary_clr, summary_line) = if st.last_snapshot.phase
-            == RuntimePhase::ConfirmationRequired
-            && let Some(conf) = &st.last_snapshot.pending_confirmation
-        {
-            (
-                CLR_WARN_TEXT,
-                format!(
-                    "Awaiting approval: {} — {}",
-                    conf.proposed_action, conf.reason
-                ),
-            )
-        } else if st.last_snapshot.phase == RuntimePhase::WaitingForClarification {
-            (
-                CLR_WARN_TEXT,
-                format!("Needs clarification: {}", st.last_snapshot.current_step),
-            )
-        } else if st.last_snapshot.phase == RuntimePhase::Blocked {
-            (
-                rgb(251, 146, 60),
-                format!(
-                    "Blocked: {}",
-                    st.last_snapshot
-                        .last_error
-                        .as_deref()
-                        .unwrap_or(&st.last_snapshot.current_step)
-                ),
-            )
-        } else if let Some(err) = &st.last_snapshot.last_error {
-            (CLR_ERR_TEXT, format!("Error: {err}"))
-        } else if let Some(loading_lbl) = &st.last_snapshot.loading_model_label
-            && st.last_snapshot.live_transcript.is_empty()
-        {
-            (CLR_DOT_WARN, loading_lbl.clone())
-        } else if hero_active {
-            let wf_txt = wf_hint.unwrap_or(st.last_snapshot.interpreted_command.as_str());
-            (
-                CLR_CYAN,
-                format!(
-                    "Active [{}]: {}   |   {}",
-                    st.last_snapshot.phase.label(),
-                    st.last_snapshot.current_step,
-                    wf_txt
-                ),
-            )
-        } else if !st.last_snapshot.live_transcript.is_empty()
-            || !st.last_snapshot.interpreted_command.is_empty()
-            || wf_hint.is_some()
-        {
-            let body_clr = match st.last_snapshot.phase {
-                RuntimePhase::Cancelled => CLR_WARN_TEXT,
-                RuntimePhase::Completed => rgb(52, 211, 153),
-                _ => CLR_TEXT_BODY,
-            };
-            let right_part = wf_hint.unwrap_or(st.last_snapshot.interpreted_command.as_str());
-            (
-                body_clr,
-                format!(
-                    "Heard: \"{}\"   ->   {}   [{}]",
-                    st.last_snapshot.live_transcript, right_part, st.last_snapshot.current_step
-                ),
-            )
-        } else {
-            let p = &st.last_snapshot.privacy;
-            let incog = if p.browser_incognito {
-                "Incognito(non-retained)"
-            } else {
-                "Standard Tab"
-            };
-            let ext = if p.has_extracted_content {
-                format!("Extracted: {} chars", p.extracted_chars)
-            } else {
-                "Extracted: 0 chars".to_string()
-            };
-            (
-                CLR_MUTED,
-                format!(
-                    "Local-only AI & Policies Active   |   {incog}   |   {ext}   |   On-demand Capture & Clipboard"
-                ),
-            )
-        };
+        let (summary_clr, summary_line) = format_pipeline_summary_line(&st.last_snapshot);
         SetTextColor(hdc, summary_clr);
         let mut sum_w = wide(&summary_line);
         DrawTextW(
@@ -3743,5 +3655,161 @@ unsafe extern "system" fn setup_wnd_proc(
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+fn format_hero_status_line(snap: &RuntimeSnapshot) -> String {
+    let tts_note = match snap.tts_status.state {
+        crate::speech::TtsPlaybackState::Speaking => "   |   Read-Aloud: Speaking",
+        crate::speech::TtsPlaybackState::Paused => "   |   Read-Aloud: Paused",
+        _ => "",
+    };
+    if snap.listening {
+        return format!("Listening via microphone... release hotkey when finished{tts_note}");
+    }
+    if is_overlay_active_phase(snap) {
+        return format!(
+            "{}   |   Target: {}{tts_note}",
+            snap.current_step, snap.selected_target
+        );
+    }
+    if !snap.pipeline_stage.is_empty() && snap.pipeline_stage != "Idle" {
+        return format!(
+            "{}   |   Target: {}{tts_note}",
+            snap.pipeline_stage, snap.selected_target
+        );
+    }
+    format!("{}{tts_note}", snap.hotkeys_summary)
+}
+
+fn format_pipeline_summary_line(snap: &RuntimeSnapshot) -> (COLORREF, String) {
+    let wf_hint = (!snap.current_workflow.is_empty() && snap.current_workflow != "None")
+        .then_some(snap.current_workflow.as_str());
+    let target_tag = (!snap.selected_target.is_empty() && snap.selected_target != "None")
+        .then_some(snap.selected_target.as_str());
+
+    if snap.phase == RuntimePhase::ConfirmationRequired
+        && let Some(conf) = &snap.pending_confirmation
+    {
+        return (
+            CLR_WARN_TEXT,
+            format!(
+                "Awaiting approval: {} — {}",
+                conf.proposed_action, conf.reason
+            ),
+        );
+    }
+    if snap.phase == RuntimePhase::WaitingForClarification {
+        return (
+            CLR_WARN_TEXT,
+            format!("Needs clarification: {}", snap.current_step),
+        );
+    }
+    if snap.phase == RuntimePhase::Blocked {
+        let reason = snap.last_error.as_deref().unwrap_or(&snap.current_step);
+        return (
+            rgb(251, 146, 60),
+            if snap.live_transcript.is_empty() {
+                format!("Blocked: {reason}")
+            } else {
+                format!(
+                    "Heard: \"{}\"   |   Blocked: {reason}",
+                    snap.live_transcript
+                )
+            },
+        );
+    }
+    if let Some(err) = &snap.last_error {
+        let mut parts = Vec::new();
+        if !snap.live_transcript.is_empty() {
+            parts.push(format!("Heard: \"{}\"", snap.live_transcript));
+        }
+        if !snap.interpreted_command.is_empty() {
+            parts.push(format!("Intent: {}", snap.interpreted_command));
+        }
+        if let Some(t) = target_tag {
+            parts.push(format!("Target: {t}"));
+        }
+        parts.push(format!("Result: Error — {err}"));
+        return (CLR_ERR_TEXT, parts.join("   |   "));
+    }
+    if let Some(loading_lbl) = &snap.loading_model_label
+        && snap.live_transcript.is_empty()
+    {
+        return (CLR_DOT_WARN, loading_lbl.clone());
+    }
+    if is_overlay_active_phase(snap) {
+        let wf_txt = wf_hint.unwrap_or(snap.interpreted_command.as_str());
+        return (
+            CLR_CYAN,
+            format!(
+                "Active [{}]: {}   |   {}",
+                snap.phase.label(),
+                snap.current_step,
+                wf_txt
+            ),
+        );
+    }
+    if !snap.live_transcript.is_empty() || !snap.interpreted_command.is_empty() || wf_hint.is_some()
+    {
+        let body_clr = match snap.phase {
+            RuntimePhase::Cancelled => CLR_WARN_TEXT,
+            RuntimePhase::Completed => rgb(52, 211, 153),
+            _ => CLR_TEXT_BODY,
+        };
+        let right_part = wf_hint.unwrap_or(snap.interpreted_command.as_str());
+        return (
+            body_clr,
+            format!(
+                "Heard: \"{}\"   ->   {}   [{}]",
+                snap.live_transcript, right_part, snap.current_step
+            ),
+        );
+    }
+
+    let p = &snap.privacy;
+    let incog = if p.browser_incognito {
+        "Incognito(non-retained)"
+    } else {
+        "Standard Tab"
+    };
+    let ext = if p.has_extracted_content {
+        format!("Extracted: {} chars", p.extracted_chars)
+    } else {
+        "Extracted: 0 chars".to_string()
+    };
+    (
+        CLR_MUTED,
+        format!(
+            "Local-only AI & Policies Active   |   {incog}   |   {ext}   |   On-demand Capture & Clipboard"
+        ),
+    )
+}
+
+#[cfg(test)]
+mod stage_e_gui_tests {
+    use super::*;
+    use crate::config::VcaConfig;
+    use crate::runtime::FirstRunDiagnostics;
+
+    #[test]
+    fn pipeline_summary_keeps_heard_intent_and_target_when_action_fails() {
+        let mut snap = RuntimeSnapshot::new(&VcaConfig::default(), FirstRunDiagnostics::default());
+        snap.phase = RuntimePhase::Failed;
+        snap.live_transcript = "Open Calculator".to_string();
+        snap.interpreted_command = "OpenApplication(calculator)".to_string();
+        snap.selected_target = "Calculator".to_string();
+        snap.pipeline_stage = "STT OK -> Intent OK -> Action Execution Failed".to_string();
+        snap.last_error = Some("executable spawn failed".to_string());
+
+        let hero = format_hero_status_line(&snap);
+        assert!(hero.contains("STT OK -> Intent OK -> Action Execution Failed"));
+        assert!(hero.contains("Target: Calculator"));
+
+        let (_clr, summary) = format_pipeline_summary_line(&snap);
+        assert!(summary.contains("Heard: \"Open Calculator\""));
+        assert!(summary.contains("Intent: OpenApplication(calculator)"));
+        assert!(summary.contains("Target: Calculator"));
+        assert!(summary.contains("Result: Error — executable spawn failed"));
     }
 }

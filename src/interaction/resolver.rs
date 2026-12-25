@@ -227,13 +227,16 @@ pub(crate) fn matches_descriptor_tokens(desc: &TargetDescriptor, hint: &str) -> 
     {
         hay.push_str(" dropdown combobox expand collapse");
     }
+    if desc.supported_patterns.contains(&InteractionPattern::Value) {
+        hay.push_str(" edit input field box bar");
+    }
     hint_norm.split_whitespace().all(|tok| hay.contains(tok))
 }
 
 fn kind_keyword(kind: TargetKind) -> &'static str {
     match kind {
         TargetKind::Button => "button",
-        TargetKind::Edit => "edit input field box",
+        TargetKind::Edit => "edit input field box bar",
         TargetKind::Checkbox => "checkbox check",
         TargetKind::RadioButton => "radio option",
         TargetKind::ComboBox => "combobox combo dropdown select",

@@ -39,6 +39,7 @@ pub struct PendingConfirmation {
     pub pinned_target: Option<PinnedWindowTarget>,
     pub pending_actions: Vec<ActionKind>,
     pub summary: String,
+    pub allows_focus_handoff: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -385,6 +386,7 @@ impl<P: PlatformAutomation> VcaSession<P> {
 
         if !is_dictating {
             self.context.expire_if_needed();
+            self.refresh_live_context_snapshot().await;
             self.state_machine
                 .transition(ConversationState::CommandMode);
         }
@@ -579,6 +581,45 @@ impl<P: PlatformAutomation> VcaSession<P> {
             }
 
             other => {
+                if let ParsedIntent::ReferenceRequest {
+                    kind: crate::intent::ReferenceKind::PrepareWriteInApp { ref app_id },
+                    ..
+                } = other
+                    && let Some(windows) = self.collect_open_windows_for_app(app_id)
+                    && windows.len() > 1
+                {
+                    let display = self
+                        .registry
+                        .resolve_app(app_id)
+                        .map(|a| a.display_name.as_str())
+                        .unwrap_or(app_id);
+                    let titles: Vec<String> = windows
+                        .iter()
+                        .take(4)
+                        .map(|w| {
+                            let t = w.title.trim();
+                            if t.is_empty() {
+                                w.process_name.clone()
+                            } else {
+                                format!("'{t}'")
+                            }
+                        })
+                        .collect();
+                    self.state_machine
+                        .transition(ConversationState::WaitingForUser);
+                    return Err(format!(
+                        "Multiple {display} windows are open ({}); which window should I write in?",
+                        titles.join(", ")
+                    ));
+                }
+                let is_summarize_request = matches!(
+                    other,
+                    ParsedIntent::ReferenceRequest {
+                        kind: crate::intent::ReferenceKind::SummarizeLast
+                            | crate::intent::ReferenceKind::SummarizeActiveDocument,
+                        ..
+                    }
+                );
                 match ReferenceResolver::resolve_intent(
                     &other,
                     &self.context,
@@ -605,15 +646,26 @@ impl<P: PlatformAutomation> VcaSession<P> {
                             cmd.clarified_destination,
                         );
 
-                        Ok(self
+                        let (prepared_actions, initial_pinned) = match self
+                            .prepare_and_guard_desktop_write(task_id, effective_utterance, actions)
+                        {
+                            Ok(pair) => pair,
+                            Err(early_result) => return early_result,
+                        };
+
+                        let mut report = self
                             .execute_planned_workflow_with_pinned(
                                 task_id,
                                 effective_utterance,
-                                actions,
+                                prepared_actions,
                                 cmd.supersedes_active,
-                                None,
+                                initial_pinned,
                             )
-                            .await)
+                            .await;
+                        if is_summarize_request {
+                            self.append_local_summary_outcome_if_needed(&mut report, task_id);
+                        }
+                        Ok(report)
                     }
                     ResolutionResult::NeedsClarification(msg) => {
                         self.state_machine
@@ -846,6 +898,13 @@ impl<P: PlatformAutomation> VcaSession<P> {
                 };
 
                 // Stage: authoritative SafetyPolicy check (refuse any plan with a Blocked step upfront).
+                if let Some(blocked_cross_app) =
+                    self.guard_reasoning_cross_app_switch(utterance, &resolved_actions)
+                {
+                    self.state_machine.fail(blocked_cross_app.clone());
+                    return Some(Err(blocked_cross_app));
+                }
+
                 let plan_safety = SafetyPolicy::evaluate_plan(
                     &resolved_actions,
                     &self.config.safety,
@@ -952,6 +1011,7 @@ impl<P: PlatformAutomation> VcaSession<P> {
                 snap.summary = short.clone();
                 snap.important_points = vec![short];
             }
+            self.sync_verified_input_target_after_completion(&report);
             self.state_machine.transition(ConversationState::Idle);
         } else if let Some(last) = report.outcomes.last() {
             self.pending_confirmation = None;
@@ -1218,6 +1278,7 @@ impl<P: PlatformAutomation> VcaSession<P> {
             pending.expected_app_id.as_deref(),
             pending.is_browser_clarification,
             false,
+            false,
             "clarification",
         )
         .await
@@ -1254,6 +1315,7 @@ impl<P: PlatformAutomation> VcaSession<P> {
             pending.expected_app_id.as_deref(),
             is_browser,
             allow_windowless,
+            pending.allows_focus_handoff,
             "confirmation",
         )
         .await
@@ -1265,6 +1327,7 @@ impl<P: PlatformAutomation> VcaSession<P> {
         expected_app_id: Option<&str>,
         is_browser: bool,
         allow_windowless: bool,
+        allow_focus_handoff: bool,
         context_label: &str,
     ) -> ClarificationWindowStatus {
         let platform = self.engine.platform();
@@ -1314,6 +1377,7 @@ impl<P: PlatformAutomation> VcaSession<P> {
                 {
                     ClarificationWindowStatus::Ready
                 }
+                Ok(_) if allow_focus_handoff => ClarificationWindowStatus::Ready,
                 Ok(Some(fg)) => ClarificationWindowStatus::ForegroundSwitched(format!(
                     "foreground switched away from '{}' (pid {}) to '{}' ({}, pid {}); switch back to resume or say 'cancel'",
                     pinned.window.title, pinned.window.pid, fg.title, fg.process_name, fg.pid
@@ -1485,6 +1549,7 @@ impl<P: PlatformAutomation> VcaSession<P> {
             pinned_target,
             pending_actions,
             summary: summary.to_string(),
+            allows_focus_handoff: false,
         });
     }
 
@@ -1790,6 +1855,493 @@ impl<P: PlatformAutomation> VcaSession<P> {
             }
         }
         enriched
+    }
+
+    async fn refresh_live_context_snapshot(&mut self) {
+        self.context.live_foreground_app = None;
+        self.context.live_foreground_window = None;
+        self.context.live_fallback_window = None;
+        self.context.live_foreground_is_vca = false;
+        self.context.live_browser_connected = None;
+
+        let own_pid = std::process::id();
+        let is_vca = |w: &crate::automation::platform::WindowInfo| {
+            w.pid == own_pid || crate::interaction::coordinator::is_vca_process(&w.process_name)
+        };
+        let resolve_id = |w: &crate::automation::platform::WindowInfo| -> String {
+            self.registry
+                .apps()
+                .find(|a| a.to_window_query(None).matches(w))
+                .map(|a| a.id.clone())
+                .unwrap_or_else(|| {
+                    w.process_name
+                        .strip_suffix(".exe")
+                        .or_else(|| w.process_name.strip_suffix(".EXE"))
+                        .unwrap_or(&w.process_name)
+                        .to_ascii_lowercase()
+                })
+        };
+
+        if let Ok(Some(fg)) = self.engine.platform().foreground_window() {
+            if is_vca(&fg) {
+                self.context.live_foreground_is_vca = true;
+                if let Ok(windows) = self.engine.platform().enumerate_windows()
+                    && let Some(top) = windows.into_iter().find(|w| {
+                        w.is_visible && !w.is_minimized && !w.title.trim().is_empty() && !is_vca(w)
+                    })
+                {
+                    let app_id = resolve_id(&top);
+                    self.context.live_fallback_window = Some(InputTargetHint {
+                        app_id,
+                        window_title_hint: Some(top.title),
+                        hwnd_raw: Some(top.hwnd),
+                    });
+                }
+            } else {
+                let app_id = resolve_id(&fg);
+                self.context.live_foreground_app = Some(app_id.clone());
+                self.context.live_foreground_window = Some(InputTargetHint {
+                    app_id,
+                    window_title_hint: Some(fg.title),
+                    hwnd_raw: Some(fg.hwnd),
+                });
+            }
+        }
+
+        if let Some(bc) = self.engine.browser()
+            && bc.is_active_session_for(None).await
+        {
+            self.context.live_browser_connected = self
+                .context
+                .active_browser
+                .clone()
+                .or_else(|| Some("chrome".to_string()));
+        }
+    }
+
+    fn sync_verified_input_target_after_completion(&mut self, report: &TaskReport) {
+        if let Some(pin) = self.workflows.last_completed_pinned_target().cloned() {
+            let app_id = pin
+                .app_id
+                .or_else(|| {
+                    self.context
+                        .active_input_target
+                        .as_ref()
+                        .map(|t| t.app_id.clone())
+                })
+                .or_else(|| self.context.active_app.clone())
+                .unwrap_or_else(|| "window".to_string());
+            self.context.active_input_target = Some(InputTargetHint {
+                app_id,
+                window_title_hint: Some(pin.window.title),
+                hwnd_raw: Some(pin.window.hwnd),
+            });
+            return;
+        }
+
+        let target_app = report.outcomes.iter().rev().find_map(|o| {
+            if !o.is_completed() {
+                return None;
+            }
+            match &o.record.kind {
+                ActionKind::OpenApplication { app_id, .. }
+                | ActionKind::FocusApplication { app_id } => Some(app_id.clone()),
+                _ => None,
+            }
+        });
+        if let Some(app_id) = target_app
+            && let Some(app) = self.registry.resolve_app(&app_id)
+            && let Ok(windows) = self.engine.platform().enumerate_windows()
+        {
+            let query = app.to_window_query(None);
+            let mut matching: Vec<_> = windows
+                .into_iter()
+                .filter(|w| w.is_visible && query.matches(w))
+                .collect();
+            matching.sort_by_key(|w| w.is_minimized);
+            if matching.len() == 1 {
+                let win = &matching[0];
+                self.context.active_input_target = Some(InputTargetHint {
+                    app_id,
+                    window_title_hint: Some(win.title.clone()),
+                    hwnd_raw: Some(win.hwnd),
+                });
+            }
+        }
+    }
+
+    fn collect_open_windows_for_app(
+        &self,
+        app_id: &str,
+    ) -> Option<Vec<crate::automation::platform::WindowInfo>> {
+        let app = self.registry.resolve_app(app_id)?;
+        let query = app.to_window_query(None);
+        let mut windows = self.engine.platform().enumerate_windows().ok()?;
+        windows.retain(|w| w.is_visible && query.matches(w));
+        if windows.is_empty()
+            && let Ok(Some(fg)) = self.engine.platform().foreground_window()
+            && query.matches(&fg)
+        {
+            windows.push(fg);
+        }
+        let non_min: Vec<_> = windows
+            .iter()
+            .filter(|w| !w.is_minimized)
+            .cloned()
+            .collect();
+        if !non_min.is_empty() {
+            windows = non_min;
+        }
+        Some(windows)
+    }
+
+    fn prepare_and_guard_desktop_write(
+        &mut self,
+        task_id: TaskId,
+        utterance: &str,
+        actions: Vec<ActionKind>,
+    ) -> Result<(Vec<ActionKind>, Option<PinnedWindowTarget>), Result<TaskReport, String>> {
+        if actions
+            .iter()
+            .any(|a| matches!(a, ActionKind::OpenApplication { .. }))
+        {
+            return Ok((actions, None));
+        }
+        let is_save_as_flow = actions.len() >= 4
+            && matches!(actions.last(), Some(ActionKind::VerifyFileSaved { .. }));
+        let is_append_line_flow = actions.len() == 4
+            && matches!(actions.first(), Some(ActionKind::FocusApplication { .. }))
+            && matches!(actions.last(), Some(ActionKind::TypeText { .. }));
+        let target_app_opt: Option<String> = if actions.len() == 1 {
+            match actions.first() {
+                Some(ActionKind::TypeText {
+                    expected_app_id: Some(app),
+                    ..
+                }) => Some(app.clone()),
+                _ => None,
+            }
+        } else if is_append_line_flow || is_save_as_flow {
+            actions.iter().find_map(|a| match a {
+                ActionKind::FocusApplication { app_id } => Some(app_id.clone()),
+                ActionKind::TypeText {
+                    expected_app_id: Some(app),
+                    ..
+                } => Some(app.clone()),
+                _ => None,
+            })
+        } else {
+            None
+        };
+        let Some(target_app) = target_app_opt else {
+            return Ok((actions, None));
+        };
+        if matches!(target_app.as_str(), "chrome" | "edge" | "firefox") {
+            return Ok((actions, None));
+        }
+
+        let norm = utterance.trim().to_ascii_lowercase();
+        let is_pronoun_write = [
+            "write in it",
+            "write into it",
+            "write here",
+            "write in here",
+            "write in this",
+            "write in that",
+            "type in it",
+            "type into it",
+            "type here",
+        ]
+        .iter()
+        .any(|p| norm.starts_with(p));
+        let is_write_verb = norm.starts_with("write ") || norm.starts_with("write,");
+        if !(is_pronoun_write || is_write_verb || is_append_line_flow || is_save_as_flow) {
+            return Ok((actions, None));
+        }
+        let explicit_app_mentioned = self.registry.resolve_app(&target_app).is_some_and(|a| {
+            norm.contains(&a.display_name.to_ascii_lowercase())
+                || norm.contains(&target_app.to_ascii_lowercase())
+        });
+
+        let display_name = self
+            .registry
+            .resolve_app(&target_app)
+            .map(|a| a.display_name.clone())
+            .unwrap_or_else(|| target_app.clone());
+
+        let Some(windows) = self.collect_open_windows_for_app(&target_app) else {
+            return Ok((actions, None));
+        };
+
+        if windows.is_empty() {
+            if let Some(ref mut hint) = self.context.active_input_target
+                && hint.app_id.eq_ignore_ascii_case(&target_app)
+            {
+                hint.hwnd_raw = None;
+            }
+            let msg = format!(
+                "Cannot write in {display_name}: the {display_name} window is no longer open (refusing to fall back to another application)."
+            );
+            self.state_machine.fail(msg.clone());
+            return Err(Err(msg));
+        }
+
+        let pinned_hwnd = self
+            .context
+            .active_input_target
+            .as_ref()
+            .filter(|h| h.app_id.eq_ignore_ascii_case(&target_app))
+            .and_then(|h| h.hwnd_raw);
+
+        if is_pronoun_write
+            && let Some(old_hwnd) = pinned_hwnd
+            && !windows.iter().any(|w| w.hwnd == old_hwnd)
+        {
+            if let Some(ref mut hint) = self.context.active_input_target {
+                hint.hwnd_raw = None;
+            }
+            let msg = format!(
+                "Cannot write in {display_name}: the previously opened {display_name} window was closed."
+            );
+            self.state_machine.fail(msg.clone());
+            return Err(Err(msg));
+        }
+
+        let selected = if !explicit_app_mentioned
+            && let Some(old_hwnd) = pinned_hwnd
+            && let Some(exact) = windows.iter().find(|w| w.hwnd == old_hwnd)
+            && (windows.len() == 1 || is_pronoun_write || is_append_line_flow || is_save_as_flow)
+        {
+            exact.clone()
+        } else if windows.len() > 1 {
+            let titles: Vec<String> = windows
+                .iter()
+                .take(4)
+                .map(|w| {
+                    let t = w.title.trim();
+                    if t.is_empty() {
+                        w.process_name.clone()
+                    } else {
+                        format!("'{t}'")
+                    }
+                })
+                .collect();
+            let msg = format!(
+                "Multiple {display_name} windows are open ({}); which window should I write in?",
+                titles.join(", ")
+            );
+            self.state_machine
+                .transition(ConversationState::WaitingForUser);
+            return Err(Err(msg));
+        } else {
+            windows[0].clone()
+        };
+
+        let unrelated_fg = self.context.is_unrelated_non_vca_foreground(&target_app);
+        if unrelated_fg && !explicit_app_mentioned && !is_save_as_flow && !is_append_line_flow {
+            let prompt = format!("Should I write this in {display_name}?");
+            let (mut wf_plan, tok) = self.workflows.begin_workflow(
+                utterance,
+                vec![
+                    ActionKind::FocusApplication {
+                        app_id: target_app.clone(),
+                    },
+                    actions[0].clone(),
+                ],
+                false,
+                &self.cancellation,
+            );
+            wf_plan = wf_plan.with_sequential_dependencies();
+            let pinned =
+                PinnedWindowTarget::new(Some(target_app.clone()), selected).with_strict_hwnd(true);
+            self.pending_confirmation = Some(PendingConfirmation {
+                origin_workflow_id: wf_plan.id,
+                origin_generation: tok.generation,
+                origin_token: tok.clone(),
+                expected_app_id: Some(target_app.clone()),
+                pinned_target: Some(pinned),
+                pending_actions: wf_plan.steps.into_iter().map(|s| s.action).collect(),
+                summary: prompt.clone(),
+                allows_focus_handoff: true,
+            });
+            self.state_machine
+                .transition(ConversationState::WaitingForUser);
+            return Err(Ok(TaskReport {
+                task_id,
+                generation: tok.generation,
+                outcomes: Vec::new(),
+                cancelled: false,
+                blocked_reason: None,
+                confirmation_prompt: Some(prompt),
+            }));
+        }
+
+        let pinned = PinnedWindowTarget::new(Some(target_app.clone()), selected.clone())
+            .with_strict_hwnd(!is_save_as_flow);
+        let already_starts_with_focus =
+            matches!(actions.first(), Some(ActionKind::FocusApplication { .. }));
+        let need_focus = !already_starts_with_focus
+            && self
+                .engine
+                .platform()
+                .foreground_window()
+                .ok()
+                .flatten()
+                .is_some_and(|fg| fg.hwnd != selected.hwnd);
+        if need_focus {
+            let mut seq = Vec::with_capacity(actions.len() + 1);
+            seq.push(ActionKind::FocusApplication {
+                app_id: target_app.clone(),
+            });
+            seq.extend(actions);
+            Ok((seq, Some(pinned)))
+        } else {
+            Ok((actions, Some(pinned)))
+        }
+    }
+
+    fn guard_reasoning_cross_app_switch(
+        &self,
+        utterance: &str,
+        actions: &[ActionKind],
+    ) -> Option<String> {
+        let lower = utterance.to_ascii_lowercase();
+        let mentions_browser_or_web = [
+            "chrome",
+            "edge",
+            "firefox",
+            "browser",
+            "web",
+            "google",
+            "docs",
+            "documentation",
+            "search",
+            "look up",
+            "look into",
+            "website",
+            "page",
+        ]
+        .iter()
+        .any(|k| lower.contains(k));
+        if mentions_browser_or_web {
+            return None;
+        }
+        let has_pronoun = ["in it", "into it", "here", "in this", "in that"]
+            .iter()
+            .any(|p| lower.contains(p));
+        let is_write_without_browser = lower.starts_with("write ")
+            || lower.starts_with("type ")
+            || lower.starts_with("insert ");
+        let non_browser_ctx = self
+            .context
+            .active_app
+            .as_deref()
+            .is_some_and(|id| !matches!(id, "chrome" | "edge" | "firefox"));
+        if !(has_pronoun || (is_write_without_browser && non_browser_ctx)) {
+            return None;
+        }
+
+        let switches_to_browser = actions.iter().any(|act| match act {
+            ActionKind::OpenApplication { app_id, .. }
+            | ActionKind::FocusApplication { app_id } => {
+                matches!(app_id.as_str(), "chrome" | "edge" | "firefox")
+            }
+            ActionKind::NavigateBrowser { .. }
+            | ActionKind::SearchWeb { .. }
+            | ActionKind::BrowserNewTab { .. }
+            | ActionKind::BrowserSwitchTab { .. }
+            | ActionKind::BrowserSwitchOtherTab { .. }
+            | ActionKind::BrowserCloseTab { .. }
+            | ActionKind::BrowserNavigateBack { .. }
+            | ActionKind::BrowserNavigateForward { .. }
+            | ActionKind::BrowserReload { .. }
+            | ActionKind::BrowserFocusElement { .. } => true,
+            ActionKind::TypeText {
+                expected_app_id: Some(id),
+                ..
+            }
+            | ActionKind::SubmitPrompt {
+                expected_app_id: Some(id),
+            } => matches!(id.as_str(), "chrome" | "edge" | "firefox"),
+            _ => false,
+        });
+        if switches_to_browser {
+            let target_note = self
+                .context
+                .active_app
+                .as_deref()
+                .and_then(|id| self.registry.resolve_app(id))
+                .map(|a| a.display_name.clone())
+                .unwrap_or_else(|| "the current window".to_string());
+            return Some(format!(
+                "Refused switching to a browser when the command referred to {target_note}."
+            ));
+        }
+        None
+    }
+
+    fn append_local_summary_outcome_if_needed(&self, report: &mut TaskReport, task_id: TaskId) {
+        if report.cancelled
+            || report.blocked_reason.is_some()
+            || report.confirmation_prompt.is_some()
+            || !report.outcomes.iter().all(|o| o.is_completed())
+        {
+            return;
+        }
+        let already_summarized = report
+            .outcomes
+            .iter()
+            .any(|o| matches!(o.record.kind, ActionKind::ReportContextSummary { .. }));
+        if already_summarized {
+            return;
+        }
+        let Some(ref snap) = self.context.last_extracted_content else {
+            return;
+        };
+        let summary_text =
+            if snap.sanitized_body.trim().is_empty() || snap.summary.trim().is_empty() {
+                format!(
+                    "{} does not currently contain readable text to summarize.",
+                    snap.source_label
+                )
+            } else if snap.important_points.len() > 1 {
+                let pts: Vec<&str> = snap
+                    .important_points
+                    .iter()
+                    .take(3)
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if pts.is_empty() {
+                    snap.summary.clone()
+                } else {
+                    pts.join("; ")
+                }
+            } else {
+                snap.summary.clone()
+            };
+
+        let next_idx = report.outcomes.len() as u64 + 1;
+        let mut rec = crate::execution::action::ActionRecord::new(
+            crate::execution::action::ActionId(next_idx),
+            task_id,
+            report.generation,
+            ActionKind::ReportContextSummary {
+                source_label: snap.source_label.clone(),
+                summary: summary_text.clone(),
+            },
+        );
+        rec.transition(crate::execution::action::ExecutionLifecycle::Completed);
+        rec.verification = crate::execution::action::VerificationStatus::Verified {
+            detail: format!("local summary generated for {}", snap.source_label),
+        };
+        let msg = format!("Summary of {}: {}", snap.source_label, summary_text);
+        report
+            .outcomes
+            .push(crate::execution::result::ActionOutcome {
+                latencies: rec.timestamps.breakdown(),
+                record: rec,
+                message: msg,
+            });
     }
 }
 
@@ -3484,5 +4036,770 @@ mod tests {
             session.preferences.preferred_browser.as_deref(),
             Some("edge")
         );
+    }
+
+    #[tokio::test]
+    async fn p0_write_in_it_preserves_notepad_and_never_switches_to_chrome() {
+        let notepad = make_window(10, 100, "notepad.exe", "Untitled - Notepad");
+        let chrome = make_window(20, 200, "chrome.exe", "New Tab - Google Chrome");
+        let edit = make_edit("Text Editor", "Edit", 10, 100, 1);
+        let uia = TestMockUia::with_controls(vec![edit]);
+        let platform = TestMockPlatform::new(vec![notepad.clone(), chrome], Some(10), Some(uia));
+        let mut session = VcaSession::new(Arc::clone(&platform), test_config(), test_registry());
+
+        let rep1 = session.handle_utterance("Open Notepad.").await.unwrap();
+        assert!(rep1.outcomes.iter().all(|o| o.is_completed()));
+
+        let rep2 = session
+            .handle_utterance("Write in it, hello, this is Vishay.")
+            .await
+            .unwrap();
+        assert!(rep2.outcomes.iter().all(|o| o.is_completed()));
+
+        // Repeat and issue a second write command cleanly to the same Notepad window.
+        let rep3 = session
+            .handle_utterance("Write in it, hello, this is Vishay.")
+            .await
+            .unwrap();
+        assert!(rep3.outcomes.iter().all(|o| o.is_completed()));
+
+        let rep4 = session
+            .handle_utterance("Write in it, second line text")
+            .await
+            .unwrap();
+        assert!(rep4.outcomes.iter().all(|o| o.is_completed()));
+
+        let typed = platform.typed.lock().unwrap().clone();
+        assert_eq!(
+            typed,
+            vec![
+                "hello, this is Vishay.".to_string(),
+                "hello, this is Vishay.".to_string(),
+                "second line text".to_string(),
+            ]
+        );
+        // Foreground never drifted to Chrome (hwnd 20).
+        assert_eq!(*platform.foreground_hwnd.lock().unwrap(), Some(10));
+
+        // Manually switch foreground to Chrome, then refer to previously targeted Notepad ("Write in it...").
+        platform.set_foreground(Some(20));
+        let ask_confirm = session
+            .handle_utterance("Write in it, safe target only")
+            .await
+            .unwrap();
+        assert_eq!(
+            ask_confirm.confirmation_prompt.as_deref(),
+            Some("Should I write this in Notepad?")
+        );
+        assert_eq!(*platform.foreground_hwnd.lock().unwrap(), Some(20));
+        assert_eq!(platform.typed.lock().unwrap().len(), 3);
+
+        // Confirming resumes safely in Notepad rather than typing into Chrome.
+        let confirmed = session.handle_utterance("yes").await.unwrap();
+        assert!(confirmed.outcomes.iter().all(|o| o.is_completed()));
+        assert_eq!(*platform.foreground_hwnd.lock().unwrap(), Some(10));
+        assert_eq!(
+            platform.typed.lock().unwrap().last().map(String::as_str),
+            Some("safe target only")
+        );
+
+        // Closing Notepad rejects stale target cleanly instead of falling back to Chrome.
+        platform.close_mock_window(10);
+        platform.set_foreground(Some(20));
+        let err = session
+            .handle_utterance("Write in it, should fail")
+            .await
+            .expect_err("closed Notepad must reject stale write");
+        assert!(err.contains("Notepad"));
+        assert_eq!(platform.typed.lock().unwrap().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn p0_multiple_notepad_windows_refuse_guessing_and_unrelated_foreground_clarifies() {
+        let n1 = make_window(11, 101, "notepad.exe", "Draft 1 - Notepad");
+        let n2 = make_window(12, 102, "notepad.exe", "Draft 2 - Notepad");
+        let unrelated = make_window(30, 300, "explorer.exe", "Documents");
+        let platform = TestMockPlatform::new(vec![n1, n2, unrelated], Some(11), None);
+        let mut session = VcaSession::new(Arc::clone(&platform), test_config(), test_registry());
+
+        let err = session
+            .handle_utterance("Write in Notepad, hello")
+            .await
+            .expect_err("multiple Notepad windows must ask for clarification");
+        assert!(err.contains("Multiple Notepad windows"));
+        assert!(platform.typed.lock().unwrap().is_empty());
+
+        // Cold context with an unrelated foreground window (Explorer) never writes blindly.
+        let platform2 = TestMockPlatform::new(
+            vec![make_window(30, 300, "explorer.exe", "Documents")],
+            Some(30),
+            None,
+        );
+        let mut session2 = VcaSession::new(Arc::clone(&platform2), test_config(), test_registry());
+        let err2 = session2
+            .handle_utterance("Write in it, hello")
+            .await
+            .expect_err("cold unrelated foreground must ask which app");
+        assert!(err2.contains("Which application"));
+        assert!(platform2.typed.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn p1_active_context_tests_inspect_open_summarize_notepad_and_tab_isolation() {
+        use crate::automation::platform::{
+            EditableControlInfo, UiAutomationBackend, UiaSearchOptions,
+        };
+        use crate::browser::{BrowserController, BrowserKind, BrowserTargetIdentity, CdpTransport};
+        use crate::conversation::ExtractedContentSnapshot;
+
+        struct TextMockUia(Vec<String>);
+        impl UiAutomationBackend for TextMockUia {
+            fn discover_editable_controls(
+                &self,
+                _hwnd: isize,
+                _options: &UiaSearchOptions,
+                _token: Option<&TaskToken>,
+            ) -> Result<Vec<EditableControlInfo>, AutomationError> {
+                Ok(Vec::new())
+            }
+            fn focused_control(
+                &self,
+                _hwnd: isize,
+                _options: &UiaSearchOptions,
+                _token: Option<&TaskToken>,
+            ) -> Result<Option<EditableControlInfo>, AutomationError> {
+                Ok(None)
+            }
+            fn focus_control(
+                &self,
+                control: &EditableControlInfo,
+                _options: &UiaSearchOptions,
+                _token: Option<&TaskToken>,
+            ) -> Result<EditableControlInfo, AutomationError> {
+                Ok(control.clone())
+            }
+            fn inspect_window_text(
+                &self,
+                _hwnd: isize,
+                _max_chars: usize,
+                _options: &UiaSearchOptions,
+                _token: Option<&TaskToken>,
+            ) -> Result<Vec<String>, AutomationError> {
+                Ok(self.0.clone())
+            }
+        }
+
+        let transport = Arc::new(crate::browser::MockCdpTransport::new());
+        transport.set_handler(|_sid, method, _params| match method {
+            "Target.createTarget" => Ok(serde_json::json!({ "targetId": "tab-new" })),
+            "Target.attachToTarget" => Ok(serde_json::json!({ "sessionId": "sid-new" })),
+            "Page.enable" | "Accessibility.enable" | "DOM.enable" => Ok(serde_json::json!({})),
+            "Target.getTargets" => Ok(serde_json::json!({
+                "targetInfos": [
+                    { "targetId": "tab-1", "type": "page", "title": "Google", "url": "https://www.google.com", "attached": true },
+                    { "targetId": "tab-new", "type": "page", "title": "New Tab", "url": "https://www.google.com", "attached": true }
+                ]
+            })),
+            _ => Ok(serde_json::json!({})),
+        });
+
+        struct NotePlatform {
+            win: WindowInfo,
+            chrome: WindowInfo,
+            fg: Mutex<Option<isize>>,
+            uia: TextMockUia,
+        }
+        impl PlatformAutomation for NotePlatform {
+            fn capabilities(&self) -> PlatformCapabilities {
+                PlatformCapabilities {
+                    platform_name: "windows-test-mock",
+                    can_launch_apps: true,
+                    can_enumerate_windows: true,
+                    can_focus_windows: true,
+                    can_inject_input: true,
+                    can_read_accessibility_tree: true,
+                    can_capture_global_ptt: false,
+                    notes: "test",
+                }
+            }
+            fn uia_backend(&self) -> Option<&dyn UiAutomationBackend> {
+                Some(&self.uia)
+            }
+            fn launch_application(
+                &self,
+                exe: &Path,
+                _args: &[String],
+            ) -> Result<LaunchResult, AutomationError> {
+                Ok(LaunchResult {
+                    pid: Some(self.win.pid),
+                    launched_target: exe.to_path_buf(),
+                })
+            }
+            fn open_folder(&self, _path: &Path) -> Result<(), AutomationError> {
+                Ok(())
+            }
+            fn open_file(&self, _path: &Path) -> Result<(), AutomationError> {
+                Ok(())
+            }
+            fn enumerate_windows(&self) -> Result<Vec<WindowInfo>, AutomationError> {
+                Ok(vec![self.win.clone(), self.chrome.clone()])
+            }
+            fn foreground_window(&self) -> Result<Option<WindowInfo>, AutomationError> {
+                let id = *self.fg.lock().unwrap();
+                Ok(match id {
+                    Some(h) if h == self.win.hwnd => Some(self.win.clone()),
+                    Some(h) if h == self.chrome.hwnd => Some(self.chrome.clone()),
+                    _ => None,
+                })
+            }
+            fn focus_window(&self, hwnd: isize) -> Result<WindowInfo, AutomationError> {
+                *self.fg.lock().unwrap() = Some(hwnd);
+                if hwnd == self.chrome.hwnd {
+                    Ok(self.chrome.clone())
+                } else {
+                    Ok(self.win.clone())
+                }
+            }
+            fn close_window(&self, _hwnd: isize) -> Result<(), AutomationError> {
+                Ok(())
+            }
+            fn type_text(
+                &self,
+                _text: &str,
+                _expected_target: Option<&WindowQuery>,
+            ) -> Result<(), AutomationError> {
+                Ok(())
+            }
+            fn press_key(
+                &self,
+                _chord: &KeyChord,
+                _expected_target: Option<&WindowQuery>,
+            ) -> Result<(), AutomationError> {
+                Ok(())
+            }
+            fn set_window_layout(
+                &self,
+                _hwnd: isize,
+                _layout: crate::execution::action::WindowLayoutOp,
+            ) -> Result<WindowInfo, AutomationError> {
+                Ok(self.win.clone())
+            }
+        }
+
+        let platform = Arc::new(NotePlatform {
+            win: make_window(101, 4101, "notepad.exe", "notes.txt - Notepad"),
+            chrome: make_window(202, 4202, "chrome.exe", "Google - Google Chrome"),
+            fg: Mutex::new(Some(101)),
+            uia: TextMockUia(vec![
+                "VCA is my personal desktop assistant.".to_string(),
+                "I am testing local document summarization.".to_string(),
+            ]),
+        });
+        let bc = Arc::new(BrowserController::for_transport(
+            BrowserKind::Chrome,
+            transport as Arc<dyn CdpTransport>,
+            BrowserTargetIdentity {
+                target_id: "tab-1".to_string(),
+                session_id: Some("sid-1".to_string()),
+                origin: "https://www.google.com".to_string(),
+                url: "https://www.google.com".to_string(),
+                title: "Google".to_string(),
+            },
+            Some("sid-1".to_string()),
+            std::time::Duration::from_secs(2),
+        ));
+        let mut session =
+            VcaSession::new_with_browser(Arc::clone(&platform), test_config(), test_registry(), bc);
+
+        // Test A: "What's currently open?" answers immediately from live desktop state.
+        let open_rep = session
+            .handle_utterance("What's currently open?")
+            .await
+            .unwrap();
+        assert!(open_rep.outcomes[0].is_completed());
+        assert!(open_rep.outcomes[0].message.contains("Notepad"));
+
+        // Test B: Even if an earlier Chrome snapshot existed, "Summarize this." on Notepad reads Notepad!
+        session.context.active_browser = Some("chrome".to_string());
+        session.context.last_extracted_content = Some(ExtractedContentSnapshot {
+            source_label: "page 'Old Chrome Page'".to_string(),
+            summary: "Stale Chrome Summary".to_string(),
+            ..Default::default()
+        });
+        let sum_rep = session.handle_utterance("Summarize this.").await.unwrap();
+        assert!(sum_rep.outcomes.iter().all(|o| o.is_completed()));
+        let combined_msgs: String = sum_rep
+            .outcomes
+            .iter()
+            .map(|o| o.message.as_str())
+            .collect::<Vec<_>>()
+            .join(" | ");
+        assert!(
+            combined_msgs.contains("VCA is my personal desktop assistant"),
+            "expected live Notepad summary, got: {combined_msgs}"
+        );
+        assert!(!combined_msgs.contains("Stale Chrome Summary"));
+
+        // Test C: Switch to Chrome active -> "Open another tab." succeeds directly.
+        *platform.fg.lock().unwrap() = Some(202);
+        let tab_rep = session.handle_utterance("Open another tab.").await.unwrap();
+        assert!(tab_rep.outcomes.iter().all(|o| o.is_completed()));
+        assert!(matches!(
+            tab_rep.outcomes[0].record.kind,
+            ActionKind::BrowserNewTab { .. }
+        ));
+
+        // Test D: Switch manually to Notepad -> "Open another tab." must NOT assume Chrome.
+        *platform.fg.lock().unwrap() = Some(101);
+        let switched_err = session
+            .handle_utterance("Open another tab.")
+            .await
+            .expect_err("Notepad foreground must ask which browser before opening a tab");
+        assert!(switched_err.contains("Notepad"));
+    }
+
+    #[tokio::test]
+    async fn stage_b_notepad_write_append_save_folder_and_multiwindow_ambiguity() {
+        use crate::automation::platform::{
+            EditableControlInfo, UiAutomationBackend, UiaSearchOptions,
+        };
+        use crate::config::{ApplicationsConfig, FolderConfigEntry};
+        use crate::execution::action::{KeyCode, Modifier};
+        use std::collections::BTreeMap;
+        use std::path::PathBuf;
+
+        struct DocPlatform {
+            windows: Mutex<Vec<WindowInfo>>,
+            fg: Mutex<Option<isize>>,
+            content: Mutex<String>,
+            save_path: Mutex<Option<PathBuf>>,
+            expect_typing_failure: Mutex<bool>,
+        }
+
+        impl UiAutomationBackend for DocPlatform {
+            fn discover_editable_controls(
+                &self,
+                _hwnd: isize,
+                _options: &UiaSearchOptions,
+                _token: Option<&TaskToken>,
+            ) -> Result<Vec<EditableControlInfo>, AutomationError> {
+                Ok(vec![make_edit("Text Editor", "Edit", 10, 100, 1)])
+            }
+            fn focused_control(
+                &self,
+                _hwnd: isize,
+                _options: &UiaSearchOptions,
+                _token: Option<&TaskToken>,
+            ) -> Result<Option<EditableControlInfo>, AutomationError> {
+                Ok(Some(make_edit("Text Editor", "Edit", 10, 100, 1)))
+            }
+            fn focus_control(
+                &self,
+                control: &EditableControlInfo,
+                _options: &UiaSearchOptions,
+                _token: Option<&TaskToken>,
+            ) -> Result<EditableControlInfo, AutomationError> {
+                Ok(control.clone())
+            }
+            fn inspect_window_text(
+                &self,
+                _hwnd: isize,
+                _max_chars: usize,
+                _options: &UiaSearchOptions,
+                _token: Option<&TaskToken>,
+            ) -> Result<Vec<String>, AutomationError> {
+                if *self.expect_typing_failure.lock().unwrap() {
+                    return Ok(vec!["unchanged prior document".to_string()]);
+                }
+                let body = self.content.lock().unwrap().clone();
+                if let Some(ref p) = *self.save_path.lock().unwrap()
+                    && !p.as_os_str().is_empty()
+                {
+                    return Ok(vec![p.display().to_string()]);
+                }
+                if body.is_empty() {
+                    Ok(Vec::new())
+                } else {
+                    Ok(vec![body])
+                }
+            }
+        }
+
+        impl PlatformAutomation for DocPlatform {
+            fn capabilities(&self) -> PlatformCapabilities {
+                PlatformCapabilities {
+                    platform_name: "windows-test-mock",
+                    can_launch_apps: true,
+                    can_enumerate_windows: true,
+                    can_focus_windows: true,
+                    can_inject_input: true,
+                    can_read_accessibility_tree: true,
+                    can_capture_global_ptt: false,
+                    notes: "test",
+                }
+            }
+            fn uia_backend(&self) -> Option<&dyn UiAutomationBackend> {
+                Some(self)
+            }
+            fn launch_application(
+                &self,
+                exe: &Path,
+                _args: &[String],
+            ) -> Result<LaunchResult, AutomationError> {
+                Ok(LaunchResult {
+                    pid: Some(100),
+                    launched_target: exe.to_path_buf(),
+                })
+            }
+            fn open_folder(&self, _path: &Path) -> Result<(), AutomationError> {
+                Ok(())
+            }
+            fn open_file(&self, _path: &Path) -> Result<(), AutomationError> {
+                Ok(())
+            }
+            fn enumerate_windows(&self) -> Result<Vec<WindowInfo>, AutomationError> {
+                Ok(self.windows.lock().unwrap().clone())
+            }
+            fn foreground_window(&self) -> Result<Option<WindowInfo>, AutomationError> {
+                let id = *self.fg.lock().unwrap();
+                Ok(id.and_then(|h| {
+                    self.windows
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .find(|w| w.hwnd == h)
+                        .cloned()
+                }))
+            }
+            fn focus_window(&self, hwnd: isize) -> Result<WindowInfo, AutomationError> {
+                *self.fg.lock().unwrap() = Some(hwnd);
+                self.windows
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|w| w.hwnd == hwnd)
+                    .cloned()
+                    .ok_or_else(|| AutomationError::WindowNotFound("missing".into()))
+            }
+            fn close_window(&self, _hwnd: isize) -> Result<(), AutomationError> {
+                Ok(())
+            }
+            fn type_text(
+                &self,
+                text: &str,
+                _expected_target: Option<&WindowQuery>,
+            ) -> Result<(), AutomationError> {
+                let mut sp = self.save_path.lock().unwrap();
+                if sp.is_some() {
+                    *sp = Some(PathBuf::from(text));
+                } else {
+                    self.content.lock().unwrap().push_str(text);
+                }
+                Ok(())
+            }
+            fn press_key(
+                &self,
+                chord: &KeyChord,
+                _expected_target: Option<&WindowQuery>,
+            ) -> Result<(), AutomationError> {
+                if chord.key == KeyCode::Enter {
+                    let sp = self.save_path.lock().unwrap().take();
+                    if let Some(path) = sp
+                        && !path.as_os_str().is_empty()
+                    {
+                        if let Some(parent) = path.parent() {
+                            std::fs::create_dir_all(parent).unwrap();
+                        }
+                        std::fs::write(&path, self.content.lock().unwrap().clone()).unwrap();
+                    } else {
+                        self.content.lock().unwrap().push('\n');
+                    }
+                } else if chord.modifiers == vec![Modifier::Ctrl] && chord.key == KeyCode::Char('S')
+                {
+                    *self.save_path.lock().unwrap() = Some(PathBuf::new());
+                }
+                Ok(())
+            }
+            fn set_window_layout(
+                &self,
+                _hwnd: isize,
+                _layout: crate::execution::action::WindowLayoutOp,
+            ) -> Result<WindowInfo, AutomationError> {
+                Ok(self.windows.lock().unwrap()[0].clone())
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let vca_testing = tmp.path().join("VCA Testing");
+        std::fs::create_dir_all(&vca_testing).unwrap();
+
+        let mut cfg = ApplicationsConfig {
+            applications: crate::config::built_in_app_defaults(),
+            folders: BTreeMap::new(),
+        };
+        if let Some(notepad) = cfg.applications.get_mut("notepad") {
+            notepad.executable =
+                Some(std::env::current_exe().unwrap_or_else(|_| "notepad.exe".into()));
+        }
+        cfg.folders.insert(
+            "vca testing".to_string(),
+            FolderConfigEntry {
+                display_name: "VCA Testing".to_string(),
+                path: vca_testing.clone(),
+                aliases: vec!["vca testing folder".to_string()],
+            },
+        );
+        let reg = ApplicationRegistry::from_config(&cfg, &BTreeMap::new());
+
+        let n1 = make_window(10, 100, "notepad.exe", "Untitled - Notepad");
+        let platform = Arc::new(DocPlatform {
+            windows: Mutex::new(vec![n1]),
+            fg: Mutex::new(Some(10)),
+            content: Mutex::new(String::new()),
+            save_path: Mutex::new(None),
+            expect_typing_failure: Mutex::new(false),
+        });
+        let mut session = VcaSession::new(Arc::clone(&platform), test_config(), reg);
+
+        assert!(
+            session
+                .handle_utterance("Open Notepad.")
+                .await
+                .unwrap()
+                .outcomes
+                .iter()
+                .all(|o| o.is_completed())
+        );
+
+        // Sequence A: Write hello, this is Vishay.
+        assert!(
+            session
+                .handle_utterance("Write hello, this is Vishay.")
+                .await
+                .unwrap()
+                .outcomes
+                .iter()
+                .all(|o| o.is_completed())
+        );
+
+        // Sequence B: Append line 2 without overwriting line 1.
+        assert!(
+            session
+                .handle_utterance(
+                    "Write a second line saying VCA is my personal desktop assistant."
+                )
+                .await
+                .unwrap()
+                .outcomes
+                .iter()
+                .all(|o| o.is_completed())
+        );
+        assert_eq!(
+            platform.content.lock().unwrap().as_str(),
+            "hello, this is Vishay.\nVCA is my personal desktop assistant."
+        );
+
+        // Sequence C: Save in VCA Testing folder and verify file exists & matches on disk.
+        let save_rep = session
+            .handle_utterance("Save it as VCA-test.txt in my VCA Testing folder.")
+            .await
+            .unwrap();
+        assert!(save_rep.outcomes.iter().all(|o| o.is_completed()));
+        let saved_file = vca_testing.join("VCA-test.txt");
+        assert!(saved_file.exists());
+        assert_eq!(
+            std::fs::read_to_string(&saved_file).unwrap(),
+            "hello, this is Vishay.\nVCA is my personal desktop assistant."
+        );
+
+        // UIA post-typing verification failure catches dropped keystrokes honestly.
+        *platform.expect_typing_failure.lock().unwrap() = true;
+        let failed_verify = session
+            .handle_utterance("Write this must fail verify.")
+            .await
+            .unwrap();
+        assert!(!failed_verify.outcomes[0].is_completed());
+        *platform.expect_typing_failure.lock().unwrap() = false;
+
+        // Sequence D: Two Notepad windows open -> "Write this in Notepad." refuses to guess.
+        platform.windows.lock().unwrap().push(make_window(
+            11,
+            101,
+            "notepad.exe",
+            "Other - Notepad",
+        ));
+        let ambig = session
+            .handle_utterance("Write this in Notepad.")
+            .await
+            .expect_err("multiple Notepad windows must require clarification");
+        assert!(ambig.contains("Multiple Notepad windows"));
+    }
+
+    #[tokio::test]
+    async fn stage_c_chrome_tab_switch_react_docs_back_new_tab_and_search_bar_click() {
+        use crate::browser::{BrowserController, BrowserKind, BrowserTargetIdentity, CdpTransport};
+        use serde_json::json;
+
+        let chrome = make_window(200, 4200, "chrome.exe", "Google - Google Chrome");
+        let platform = TestMockPlatform::new(vec![chrome], Some(200), None);
+        let active_tab_id = Arc::new(Mutex::new("t-google".to_string()));
+        let hist_idx = Arc::new(Mutex::new(1isize));
+        let active_tab_cb = Arc::clone(&active_tab_id);
+        let active_tab_doc = Arc::clone(&active_tab_id);
+        let hist_cb = Arc::clone(&hist_idx);
+        let hist_doc = Arc::clone(&hist_idx);
+
+        let transport = Arc::new(crate::browser::MockCdpTransport::new());
+        transport.set_handler(move |_sid, method, params| match method {
+            "Target.getTargets" => {
+                let active = active_tab_cb.lock().unwrap().clone();
+                let react_url = if *hist_cb.lock().unwrap() == 0 {
+                    "https://react.dev/"
+                } else {
+                    "https://react.dev/learn"
+                };
+                Ok(json!({
+                    "targetInfos": [
+                        {
+                            "targetId": "t-react",
+                            "type": "page",
+                            "title": "Quick Start – React",
+                            "url": react_url,
+                            "attached": active == "t-react"
+                        },
+                        {
+                            "targetId": "t-github",
+                            "type": "page",
+                            "title": "GitHub",
+                            "url": "https://github.com/",
+                            "attached": active == "t-github"
+                        },
+                        {
+                            "targetId": "t-google",
+                            "type": "page",
+                            "title": "Google",
+                            "url": "https://www.google.com/",
+                            "attached": active == "t-google"
+                        }
+                    ]
+                }))
+            }
+            "Target.activateTarget" => {
+                if let Some(tid) = params["targetId"].as_str() {
+                    *active_tab_cb.lock().unwrap() = tid.to_string();
+                }
+                Ok(json!({}))
+            }
+            "Target.attachToTarget" => {
+                let tid = params["targetId"].as_str().unwrap_or("t-react");
+                Ok(json!({ "sessionId": format!("sid-{tid}") }))
+            }
+            "Target.createTarget" => {
+                *active_tab_cb.lock().unwrap() = "t-new".to_string();
+                Ok(json!({ "targetId": "t-new" }))
+            }
+            "Page.getNavigationHistory" => {
+                let idx = *hist_cb.lock().unwrap();
+                Ok(json!({
+                    "currentIndex": idx,
+                    "entries": [
+                        { "id": 1, "url": "https://react.dev/", "title": "React" },
+                        { "id": 2, "url": "https://react.dev/learn", "title": "Quick Start – React" }
+                    ]
+                }))
+            }
+            "Page.navigateToHistoryEntry" => {
+                if params["entryId"].as_i64() == Some(1) {
+                    *hist_cb.lock().unwrap() = 0;
+                }
+                Ok(json!({}))
+            }
+            "Accessibility.getFullAXTree" => Ok(json!({
+                "nodes": [
+                    { "nodeId": "0", "role": { "value": "RootWebArea" }, "name": { "value": "Google" }, "childIds": ["1"] },
+                    { "nodeId": "1", "parentId": "0", "role": { "value": "combobox" }, "name": { "value": "Search" }, "backendDOMNodeId": 77, "frameId": "main", "editable": false }
+                ]
+            })),
+            "DOM.getDocument" => {
+                let doc_url = match active_tab_doc.lock().unwrap().as_str() {
+                    "t-react" if *hist_doc.lock().unwrap() == 0 => "https://react.dev/",
+                    "t-react" => "https://react.dev/learn",
+                    "t-github" => "https://github.com/",
+                    _ => "https://www.google.com/",
+                };
+                Ok(json!({
+                    "root": {
+                        "nodeId": 1,
+                        "backendNodeId": 1,
+                        "frameId": "main",
+                        "documentURL": doc_url,
+                        "children": [
+                            {
+                                "backendNodeId": 77,
+                                "localName": "textarea",
+                                "frameId": "main",
+                                "attributes": ["role", "combobox", "aria-label", "Search"]
+                            }
+                        ]
+                    }
+                }))
+            }
+            "DOM.describeNode" => Ok(json!({
+                "node": {
+                    "backendNodeId": 77,
+                    "localName": "textarea",
+                    "attributes": ["role", "combobox", "aria-label", "Search"]
+                }
+            })),
+            "DOM.getBoxModel" => Ok(json!({
+                "model": { "content": [120.0, 220.0, 520.0, 220.0, 520.0, 260.0, 120.0, 260.0] }
+            })),
+            _ => Ok(json!({})),
+        });
+
+        let bc = Arc::new(BrowserController::for_transport(
+            BrowserKind::Chrome,
+            transport as Arc<dyn CdpTransport>,
+            BrowserTargetIdentity {
+                target_id: "t-google".to_string(),
+                session_id: Some("sid-t-google".to_string()),
+                origin: "https://www.google.com".to_string(),
+                url: "https://www.google.com/".to_string(),
+                title: "Google".to_string(),
+            },
+            Some("sid-t-google".to_string()),
+            std::time::Duration::from_secs(2),
+        ));
+
+        let mut session =
+            VcaSession::new_with_browser(Arc::clone(&platform), test_config(), test_registry(), bc);
+
+        // 1. Go to the React documentation tab (activates existing React tab instead of opening new).
+        let sw = session
+            .handle_utterance("Go to the React documentation tab.")
+            .await
+            .unwrap();
+        assert!(sw.outcomes.iter().all(|o| o.is_completed()));
+        assert_eq!(active_tab_id.lock().unwrap().as_str(), "t-react");
+
+        // 2. Go back (navigates backward on the active tab).
+        let back = session.handle_utterance("Go back.").await.unwrap();
+        assert!(back.outcomes.iter().all(|o| o.is_completed()));
+        assert_eq!(*hist_idx.lock().unwrap(), 0);
+
+        // 3. Click the search bar (matches editable <textarea role="combobox" aria-label="Search">).
+        let click_bar = session
+            .handle_utterance("Click the search bar.")
+            .await
+            .unwrap();
+        assert!(
+            click_bar.outcomes.iter().all(|o| o.is_completed()),
+            "click_bar failed: {click_bar:#?}"
+        );
+
+        // 4. Open another tab cleanly while Chrome is active.
+        let new_tab = session.handle_utterance("Open another tab.").await.unwrap();
+        assert!(new_tab.outcomes.iter().all(|o| o.is_completed()));
+        assert_eq!(active_tab_id.lock().unwrap().as_str(), "t-new");
     }
 }

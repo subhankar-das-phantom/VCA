@@ -114,6 +114,9 @@ function isInternalUrl(url) {
     return false;
   }
   const normalized = url.trim().toLowerCase();
+  if (normalized === "about:blank") {
+    return false;
+  }
   return INTERNAL_URL_PREFIXES.some((prefix) => normalized.startsWith(prefix));
 }
 
@@ -672,9 +675,13 @@ async function handleSendCdpCommand(cmd) {
         };
       }
     }
-    const created = await chrome.tabs.create(
-      targetUrl.length > 0 ? { url: targetUrl } : {}
-    );
+    const created = await chrome.tabs.create({
+      ...(targetUrl.length > 0 ? { url: targetUrl } : {}),
+      active: true,
+    });
+    if (created && typeof created.windowId === "number") {
+      await chrome.windows.update(created.windowId, { focused: true }).catch(() => {});
+    }
     return { ok: true, result: { targetId: String(created.id) } };
   }
 
@@ -689,7 +696,10 @@ async function handleSendCdpCommand(cmd) {
 
   if (method === "Target.activateTarget") {
     try {
-      await chrome.tabs.update(tabId, { active: true });
+      const updated = await chrome.tabs.update(tabId, { active: true });
+      if (updated && typeof updated.windowId === "number") {
+        await chrome.windows.update(updated.windowId, { focused: true }).catch(() => {});
+      }
       return { ok: true, result: {} };
     } catch {
       return {

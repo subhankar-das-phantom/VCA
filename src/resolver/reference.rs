@@ -108,12 +108,43 @@ pub fn resolve_reference(
             raw_target,
         } => resolve_target_pronoun(action_hint.as_deref(), raw_target, context, default_browser),
         ReferenceKind::SummarizeLast => resolve_summarize_last(context, default_browser),
+        ReferenceKind::SummarizeActiveDocument => {
+            resolve_summarize_active_document(context, default_browser)
+        }
         ReferenceKind::ShortenSummary => resolve_shorten_summary(context),
         ReferenceKind::ReadLast => resolve_read_last(context, default_browser),
         ReferenceKind::CopyPoints => resolve_copy_points(context),
         ReferenceKind::CopyCommands => resolve_copy_commands(context),
         ReferenceKind::FindInContent { query } => {
             resolve_find_in_content(query, context, default_browser)
+        }
+        ReferenceKind::PrepareWriteInApp { app_id } => {
+            if let Some(ref snap) = context.last_extracted_content
+                && !snap.summary.trim().is_empty()
+            {
+                let text = if !snap.sanitized_body.trim().is_empty() {
+                    snap.sanitized_body.trim().to_string()
+                } else {
+                    snap.summary.trim().to_string()
+                };
+                return ResolutionResult::Resolved(ResolvedCommand {
+                    actions: vec![ActionKind::TypeText {
+                        text,
+                        expected_app_id: Some(app_id.clone()),
+                    }],
+                    supersedes_active: false,
+                    summary: format!("write extracted text into {app_id}"),
+                    clarified_browser: None,
+                    clarified_destination: None,
+                });
+            }
+            let display = registry
+                .resolve_app(app_id)
+                .map(|a| a.display_name.as_str())
+                .unwrap_or(app_id);
+            ResolutionResult::NeedsClarification(format!(
+                "What text would you like me to write in {display}?"
+            ))
         }
     }
 }
@@ -284,6 +315,34 @@ fn extract_matching_content_lines(
     matched.into_iter().take(6).collect::<Vec<_>>().join(" | ")
 }
 
+fn resolve_summarize_active_document(
+    context: &TaskContext,
+    default_browser: &str,
+) -> ResolutionResult<ResolvedCommand> {
+    if let Some(live_app) = context.effective_live_app() {
+        if !is_browser_id(live_app) {
+            return ResolutionResult::Resolved(ResolvedCommand {
+                actions: vec![ActionKind::ReadActiveWindow {
+                    max_chars: 4000,
+                    focus_query: None,
+                }],
+                supersedes_active: false,
+                summary: format!("read and summarize active {live_app} window"),
+                clarified_browser: None,
+                clarified_destination: None,
+            });
+        }
+        return ResolutionResult::Resolved(ResolvedCommand {
+            actions: vec![ActionKind::ReadPage { max_chars: 4000 }],
+            supersedes_active: false,
+            summary: format!("read and summarize active {live_app} page"),
+            clarified_browser: None,
+            clarified_destination: None,
+        });
+    }
+    resolve_summarize_last(context, default_browser)
+}
+
 fn resolve_summarize_last(
     context: &TaskContext,
     default_browser: &str,
@@ -296,6 +355,25 @@ fn resolve_summarize_last(
             }],
             supersedes_active: false,
             summary: format!("summarize last extracted content ({})", snap.source_label),
+            clarified_browser: None,
+            clarified_destination: None,
+        });
+    }
+    if context
+        .effective_live_app()
+        .is_some_and(|id| !is_browser_id(id))
+        || context
+            .active_app
+            .as_deref()
+            .is_some_and(|id| !is_browser_id(id))
+    {
+        return ResolutionResult::Resolved(ResolvedCommand {
+            actions: vec![ActionKind::ReadActiveWindow {
+                max_chars: 4000,
+                focus_query: None,
+            }],
+            supersedes_active: false,
+            summary: "inspect and summarize active window".to_string(),
             clarified_browser: None,
             clarified_destination: None,
         });

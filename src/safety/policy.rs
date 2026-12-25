@@ -60,6 +60,16 @@ impl QuarantinedText {
         &self.escaped_body
     }
 
+    /// Returns a human-readable body with benign quote/ampersand entity escaping reversed
+    /// for UI presentation and offline TTS read-aloud (never for LLM prompts or execution),
+    /// while keeping quarantine tag delimiters escaped and never deleting legitimate lines.
+    pub fn as_readable_body(&self) -> String {
+        self.escaped_body
+            .replace("&quot;", "\"")
+            .replace("&#39;", "'")
+            .replace("&amp;", "&")
+    }
+
     pub fn is_untrusted(&self) -> bool {
         true
     }
@@ -329,9 +339,11 @@ impl SafetyPolicy {
                 reject_optional_untrusted(&[app_id.as_deref()])
             }
 
-            ActionKind::ReadClipboard { .. } | ActionKind::ReadSelectedText { .. } => {
-                SafetyVerdict::Allowed
-            }
+            ActionKind::ReadClipboard { .. }
+            | ActionKind::ReadSelectedText { .. }
+            | ActionKind::ReadAloud { .. }
+            | ActionKind::ControlReadAloud { .. }
+            | ActionKind::InspectOpenContext => SafetyVerdict::Allowed,
 
             ActionKind::InspectControls { query, app_id, .. } => {
                 reject_optional_untrusted(&[query.as_deref(), app_id.as_deref()])
@@ -851,6 +863,9 @@ fn action_tag(action: &ActionKind) -> &'static str {
         ActionKind::WaitForElement { .. } => "WAIT_FOR_ELEMENT",
         ActionKind::ReadPage { .. } => "READ_PAGE",
         ActionKind::ReadActiveWindow { .. } => "READ_ACTIVE_WINDOW",
+        ActionKind::ReadAloud { .. } => "READ_ALOUD",
+        ActionKind::ControlReadAloud { .. } => "CONTROL_READ_ALOUD",
+        ActionKind::InspectOpenContext => "INSPECT_OPEN_CONTEXT",
         ActionKind::ManageWindow { .. } => "MANAGE_WINDOW",
         ActionKind::ReadClipboard { .. } => "READ_CLIPBOARD",
         ActionKind::WriteClipboard { .. } => "WRITE_CLIPBOARD",

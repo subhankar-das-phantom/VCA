@@ -1,0 +1,636 @@
+use serde::{Deserialize, Serialize};
+use std::sync::{Arc, Mutex};
+
+const MAX_READ_ALOUD_CHARS: usize = 2_400;
+
+/// Current local text-to-speech playback lifecycle state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TtsPlaybackState {
+    Idle,
+    Speaking,
+    Paused,
+    Unavailable,
+}
+
+/// Snapshot reported cleanly to runtime diagnostics and GUI status indicators.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TtsStatusSnapshot {
+    pub state: TtsPlaybackState,
+    pub active_chars: usize,
+    pub last_error: Option<String>,
+    pub backend_label: String,
+}
+
+impl Default for TtsStatusSnapshot {
+    fn default() -> Self {
+        Self {
+            state: TtsPlaybackState::Idle,
+            active_chars: 0,
+            last_error: None,
+            backend_label: "local offline TTS".to_string(),
+        }
+    }
+}
+
+/// Backend interface for local offline speech synthesis so live Windows SAPI 5 and
+/// headless unit/integration tests share the exact same playback lifecycle.
+pub trait TtsBackend: Send + Sync {
+    fn speak(&self, text: &str) -> Result<(), String>;
+    fn stop(&self) -> Result<(), String>;
+    fn pause(&self) -> Result<(), String>;
+    fn resume(&self) -> Result<(), String>;
+    fn status(&self) -> TtsStatusSnapshot;
+}
+
+/// Thread-safe controller managing bounded, offline-only speech synthesis playback.
+pub struct LocalTtsController {
+    backend: Arc<dyn TtsBackend>,
+}
+
+impl LocalTtsController {
+    /// Creates a platform-native strictly local offline TTS controller (Windows SAPI 5 COM).
+    pub fn new_system() -> Self {
+        #[cfg(target_os = "windows")]
+        {
+            Self {
+                backend: Arc::new(windows_sapi::WindowsSapiBackend::new()),
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            Self {
+                backend: Arc::new(UnavailableTtsBackend::new(
+                    "native Windows SAPI speech synthesis is only available on Windows",
+                )),
+            }
+        }
+    }
+
+    pub fn with_backend(backend: Arc<dyn TtsBackend>) -> Self {
+        Self { backend }
+    }
+
+    pub fn speak_bounded(&self, raw_text: &str) -> Result<usize, String> {
+        let cleaned = sanitize_for_speech(raw_text);
+        if cleaned.is_empty() {
+            return Err("nothing readable to speak aloud".to_string());
+        }
+        let char_count = cleaned.chars().count();
+        self.backend.speak(&cleaned)?;
+        Ok(char_count)
+    }
+
+    pub fn stop(&self) -> Result<(), String> {
+        self.backend.stop()
+    }
+
+    pub fn pause(&self) -> Result<(), String> {
+        self.backend.pause()
+    }
+
+    pub fn resume(&self) -> Result<(), String> {
+        self.backend.resume()
+    }
+
+    pub fn status(&self) -> TtsStatusSnapshot {
+        self.backend.status()
+    }
+}
+
+/// Strips non-speech control characters, normalizes whitespace, and bounds spoken text length.
+pub fn sanitize_for_speech(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(MAX_READ_ALOUD_CHARS));
+    let mut chars_written = 0usize;
+    for raw_line in raw.lines() {
+        let collapsed = raw_line
+            .split_whitespace()
+            .filter(|w| !w.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        if collapsed.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push('\n');
+            chars_written += 1;
+        }
+        for ch in collapsed.chars() {
+            if chars_written >= MAX_READ_ALOUD_CHARS {
+                return out.trim().to_string();
+            }
+            if ch.is_control() && ch != '\n' {
+                continue;
+            }
+            out.push(ch);
+            chars_written += 1;
+        }
+    }
+    out.trim().to_string()
+}
+
+pub struct UnavailableTtsBackend {
+    reason: Mutex<String>,
+}
+
+impl UnavailableTtsBackend {
+    pub fn new(reason: impl Into<String>) -> Self {
+        Self {
+            reason: Mutex::new(reason.into()),
+        }
+    }
+}
+
+impl TtsBackend for UnavailableTtsBackend {
+    fn speak(&self, _text: &str) -> Result<(), String> {
+        Err(self.reason.lock().unwrap().clone())
+    }
+
+    fn stop(&self) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn pause(&self) -> Result<(), String> {
+        Err(self.reason.lock().unwrap().clone())
+    }
+
+    fn resume(&self) -> Result<(), String> {
+        Err(self.reason.lock().unwrap().clone())
+    }
+
+    fn status(&self) -> TtsStatusSnapshot {
+        let err = self.reason.lock().unwrap().clone();
+        TtsStatusSnapshot {
+            state: TtsPlaybackState::Unavailable,
+            active_chars: 0,
+            last_error: Some(err.clone()),
+            backend_label: format!("unavailable: {err}"),
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod windows_sapi {
+    use super::*;
+    use std::sync::{OnceLock, mpsc};
+    use windows::Win32::Media::Speech::{
+        ISpVoice, SPF_ASYNC, SPF_IS_NOT_XML, SPF_PURGEBEFORESPEAK, SPVOICESTATUS, SpVoice,
+    };
+    use windows::Win32::System::Com::{
+        CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
+    };
+    use windows::core::PCWSTR;
+
+    enum SapiCommand {
+        Speak {
+            text: String,
+            reply: mpsc::Sender<Result<(), String>>,
+        },
+        Stop {
+            reply: mpsc::Sender<Result<(), String>>,
+        },
+        Pause {
+            reply: mpsc::Sender<Result<(), String>>,
+        },
+        Resume {
+            reply: mpsc::Sender<Result<(), String>>,
+        },
+        QueryStatus {
+            reply: mpsc::Sender<TtsStatusSnapshot>,
+        },
+        Shutdown,
+    }
+
+    struct WorkerState {
+        voice: Option<ISpVoice>,
+        snapshot: TtsStatusSnapshot,
+    }
+
+    impl WorkerState {
+        fn new() -> Self {
+            Self {
+                voice: None,
+                snapshot: TtsStatusSnapshot {
+                    state: TtsPlaybackState::Idle,
+                    active_chars: 0,
+                    last_error: None,
+                    backend_label: "Windows SAPI 5 (offline)".to_string(),
+                },
+            }
+        }
+
+        fn ensure_voice(&mut self) -> Result<&ISpVoice, String> {
+            if self.voice.is_none() {
+                let voice: ISpVoice = unsafe { CoCreateInstance(&SpVoice, None, CLSCTX_ALL) }
+                    .map_err(|err| {
+                        let msg = format!("Windows speech engine unavailable: {err}");
+                        self.snapshot.state = TtsPlaybackState::Unavailable;
+                        self.snapshot.last_error = Some(msg.clone());
+                        msg
+                    })?;
+                self.voice = Some(voice);
+            }
+            self.voice
+                .as_ref()
+                .ok_or_else(|| "Windows speech engine uninitialized".to_string())
+        }
+
+        fn refresh_running_state(&mut self) {
+            let Some(ref voice) = self.voice else {
+                return;
+            };
+            let mut st = SPVOICESTATUS::default();
+            if unsafe { voice.GetStatus(&mut st, std::ptr::null_mut()) }.is_ok() {
+                if st.hrLastResult.is_err() {
+                    self.snapshot.state = TtsPlaybackState::Unavailable;
+                    self.snapshot.active_chars = 0;
+                    self.snapshot.last_error =
+                        Some(format!("audio playback failed ({:?})", st.hrLastResult));
+                    return;
+                }
+                const SPRS_IS_SPEAKING_VAL: u32 = 2;
+                if self.snapshot.state == TtsPlaybackState::Speaking
+                    && st.dwRunningState != SPRS_IS_SPEAKING_VAL
+                {
+                    self.snapshot.state = TtsPlaybackState::Idle;
+                    self.snapshot.active_chars = 0;
+                }
+            }
+        }
+    }
+
+    pub struct WindowsSapiBackend {
+        tx: OnceLock<Result<mpsc::Sender<SapiCommand>, String>>,
+        cached_snapshot: Arc<Mutex<TtsStatusSnapshot>>,
+        handle: Mutex<Option<std::thread::JoinHandle<()>>>,
+    }
+
+    impl WindowsSapiBackend {
+        pub fn new() -> Self {
+            Self {
+                tx: OnceLock::new(),
+                cached_snapshot: Arc::new(Mutex::new(TtsStatusSnapshot {
+                    state: TtsPlaybackState::Idle,
+                    active_chars: 0,
+                    last_error: None,
+                    backend_label: "Windows SAPI 5 (offline)".to_string(),
+                })),
+                handle: Mutex::new(None),
+            }
+        }
+
+        fn sender(&self) -> Result<&mpsc::Sender<SapiCommand>, String> {
+            let res = self.tx.get_or_init(|| {
+                let (cmd_tx, cmd_rx) = mpsc::channel::<SapiCommand>();
+                let snap_ref = Arc::clone(&self.cached_snapshot);
+                let builder = std::thread::Builder::new().name("vca-tts-sapi".to_string());
+                let join = builder
+                    .spawn(move || {
+                        let com_hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+                        let com_init = com_hr.is_ok();
+                        let mut state = WorkerState::new();
+                        if let Err(err) = com_hr.ok() {
+                            // RPC_E_CHANGED_MODE or COM init failure still gets captured cleanly.
+                            let _ = err;
+                        }
+
+                        while let Ok(cmd) = cmd_rx.recv() {
+                            match cmd {
+                                SapiCommand::Speak { text, reply } => {
+                                    let res = (|| -> Result<(), String> {
+                                        let was_paused =
+                                            state.snapshot.state == TtsPlaybackState::Paused;
+                                        let char_count = text.chars().count();
+                                        let wide: Vec<u16> = text
+                                            .encode_utf16()
+                                            .chain(std::iter::once(0))
+                                            .collect();
+                                        let speak_res = {
+                                            let voice = state.ensure_voice()?;
+                                            if was_paused {
+                                                let _ = unsafe { voice.Resume() };
+                                            }
+                                            let flags =
+                                                (SPF_ASYNC.0 | SPF_PURGEBEFORESPEAK.0 | SPF_IS_NOT_XML.0)
+                                                    as u32;
+                                            unsafe {
+                                                voice.Speak(PCWSTR(wide.as_ptr()), flags, None)
+                                            }
+                                        };
+                                        if let Err(err) = speak_res {
+                                            let msg = format!(
+                                                "audio output unavailable for speech playback: {err}"
+                                            );
+                                            state.snapshot.state = TtsPlaybackState::Unavailable;
+                                            state.snapshot.active_chars = 0;
+                                            state.snapshot.last_error = Some(msg.clone());
+                                            return Err(msg);
+                                        }
+
+                                        std::thread::sleep(std::time::Duration::from_millis(20));
+                                        let mut st = SPVOICESTATUS::default();
+                                        let status_hr_err = state.voice.as_ref().and_then(|voice| {
+                                            if unsafe {
+                                                voice.GetStatus(&mut st, std::ptr::null_mut())
+                                            }
+                                            .is_ok()
+                                                && st.hrLastResult.is_err()
+                                            {
+                                                Some(st.hrLastResult)
+                                            } else {
+                                                None
+                                            }
+                                        });
+                                        if let Some(hr) = status_hr_err {
+                                            let msg = format!(
+                                                "audio playback device unavailable (HRESULT {:?})",
+                                                hr
+                                            );
+                                            state.snapshot.state = TtsPlaybackState::Unavailable;
+                                            state.snapshot.active_chars = 0;
+                                            state.snapshot.last_error = Some(msg.clone());
+                                            return Err(msg);
+                                        }
+
+                                        state.snapshot.state = TtsPlaybackState::Speaking;
+                                        state.snapshot.active_chars = char_count;
+                                        state.snapshot.last_error = None;
+                                        Ok(())
+                                    })();
+                                    *snap_ref.lock().unwrap() = state.snapshot.clone();
+                                    let _ = reply.send(res);
+                                }
+                                SapiCommand::Stop { reply } => {
+                                    let res = (|| -> Result<(), String> {
+                                        if let Some(ref voice) = state.voice {
+                                            if state.snapshot.state == TtsPlaybackState::Paused {
+                                                let _ = unsafe { voice.Resume() };
+                                            }
+                                            let flags =
+                                                (SPF_ASYNC.0 | SPF_PURGEBEFORESPEAK.0) as u32;
+                                            unsafe { voice.Speak(PCWSTR::null(), flags, None) }
+                                            .map_err(|err| {
+                                                format!("failed to stop speech playback: {err}")
+                                            })?;
+                                        }
+                                        if state.snapshot.state != TtsPlaybackState::Unavailable {
+                                            state.snapshot.state = TtsPlaybackState::Idle;
+                                        }
+                                        state.snapshot.active_chars = 0;
+                                        Ok(())
+                                    })();
+                                    *snap_ref.lock().unwrap() = state.snapshot.clone();
+                                    let _ = reply.send(res);
+                                }
+                                SapiCommand::Pause { reply } => {
+                                    let res = (|| -> Result<(), String> {
+                                        state.refresh_running_state();
+                                        if state.snapshot.state != TtsPlaybackState::Speaking {
+                                            return Err(
+                                                "nothing is currently being read aloud to pause"
+                                                    .to_string(),
+                                            );
+                                        }
+                                        let voice = state.ensure_voice()?;
+                                        unsafe { voice.Pause() }.map_err(|err| {
+                                            format!("failed to pause reading: {err}")
+                                        })?;
+                                        state.snapshot.state = TtsPlaybackState::Paused;
+                                        Ok(())
+                                    })();
+                                    *snap_ref.lock().unwrap() = state.snapshot.clone();
+                                    let _ = reply.send(res);
+                                }
+                                SapiCommand::Resume { reply } => {
+                                    let res = (|| -> Result<(), String> {
+                                        if state.snapshot.state != TtsPlaybackState::Paused {
+                                            return Err(
+                                                "reading is not currently paused".to_string(),
+                                            );
+                                        }
+                                        let voice = state.ensure_voice()?;
+                                        unsafe { voice.Resume() }.map_err(|err| {
+                                            format!("failed to resume reading: {err}")
+                                        })?;
+                                        state.snapshot.state = TtsPlaybackState::Speaking;
+                                        Ok(())
+                                    })();
+                                    *snap_ref.lock().unwrap() = state.snapshot.clone();
+                                    let _ = reply.send(res);
+                                }
+                                SapiCommand::QueryStatus { reply } => {
+                                    state.refresh_running_state();
+                                    *snap_ref.lock().unwrap() = state.snapshot.clone();
+                                    let _ = reply.send(state.snapshot.clone());
+                                }
+                                SapiCommand::Shutdown => {
+                                    if let Some(voice) = state.voice.take() {
+                                        let _ = unsafe { voice.Resume() };
+                                        let flags = (SPF_ASYNC.0 | SPF_PURGEBEFORESPEAK.0) as u32;
+                                        let _ = unsafe { voice.Speak(PCWSTR::null(), flags, None) };
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+
+                        drop(state);
+                        if com_init {
+                            unsafe { CoUninitialize() };
+                        }
+                    })
+                    .map_err(|err| format!("failed to spawn TTS worker thread: {err}"));
+
+                match join {
+                    Ok(h) => {
+                        *self.handle.lock().unwrap() = Some(h);
+                        Ok(cmd_tx)
+                    }
+                    Err(e) => Err(e),
+                }
+            });
+            res.as_ref().map_err(Clone::clone)
+        }
+    }
+
+    impl Drop for WindowsSapiBackend {
+        fn drop(&mut self) {
+            if let Some(Ok(tx)) = self.tx.get() {
+                let _ = tx.send(SapiCommand::Shutdown);
+            }
+            if let Some(h) = self.handle.lock().unwrap().take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    impl TtsBackend for WindowsSapiBackend {
+        fn speak(&self, text: &str) -> Result<(), String> {
+            let tx = self.sender()?;
+            let (reply_tx, reply_rx) = mpsc::channel();
+            tx.send(SapiCommand::Speak {
+                text: text.to_string(),
+                reply: reply_tx,
+            })
+            .map_err(|_| "TTS worker terminated".to_string())?;
+            reply_rx
+                .recv_timeout(std::time::Duration::from_secs(3))
+                .map_err(|_| "TTS speech request timed out".to_string())?
+        }
+
+        fn stop(&self) -> Result<(), String> {
+            let Some(Ok(tx)) = self.tx.get() else {
+                return Ok(());
+            };
+            let (reply_tx, reply_rx) = mpsc::channel();
+            tx.send(SapiCommand::Stop { reply: reply_tx })
+                .map_err(|_| "TTS worker terminated".to_string())?;
+            reply_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .map_err(|_| "TTS stop timed out".to_string())?
+        }
+
+        fn pause(&self) -> Result<(), String> {
+            let tx = self.sender()?;
+            let (reply_tx, reply_rx) = mpsc::channel();
+            tx.send(SapiCommand::Pause { reply: reply_tx })
+                .map_err(|_| "TTS worker terminated".to_string())?;
+            reply_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .map_err(|_| "TTS pause timed out".to_string())?
+        }
+
+        fn resume(&self) -> Result<(), String> {
+            let tx = self.sender()?;
+            let (reply_tx, reply_rx) = mpsc::channel();
+            tx.send(SapiCommand::Resume { reply: reply_tx })
+                .map_err(|_| "TTS worker terminated".to_string())?;
+            reply_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .map_err(|_| "TTS resume timed out".to_string())?
+        }
+
+        fn status(&self) -> TtsStatusSnapshot {
+            if let Some(Ok(tx)) = self.tx.get() {
+                let (reply_tx, reply_rx) = mpsc::channel();
+                if tx
+                    .send(SapiCommand::QueryStatus { reply: reply_tx })
+                    .is_ok()
+                    && let Ok(snap) = reply_rx.recv_timeout(std::time::Duration::from_millis(250))
+                {
+                    return snap;
+                }
+            }
+            self.cached_snapshot.lock().unwrap().clone()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    struct MockTtsBackend {
+        spoken: Mutex<Vec<String>>,
+        state: Mutex<TtsPlaybackState>,
+        fail_audio: Mutex<Option<String>>,
+    }
+
+    impl MockTtsBackend {
+        fn new() -> Self {
+            Self {
+                spoken: Mutex::new(Vec::new()),
+                state: Mutex::new(TtsPlaybackState::Idle),
+                fail_audio: Mutex::new(None),
+            }
+        }
+    }
+
+    impl TtsBackend for MockTtsBackend {
+        fn speak(&self, text: &str) -> Result<(), String> {
+            if let Some(err) = self.fail_audio.lock().unwrap().clone() {
+                *self.state.lock().unwrap() = TtsPlaybackState::Unavailable;
+                return Err(err);
+            }
+            self.spoken.lock().unwrap().push(text.to_string());
+            *self.state.lock().unwrap() = TtsPlaybackState::Speaking;
+            Ok(())
+        }
+
+        fn stop(&self) -> Result<(), String> {
+            *self.state.lock().unwrap() = TtsPlaybackState::Idle;
+            Ok(())
+        }
+
+        fn pause(&self) -> Result<(), String> {
+            let mut st = self.state.lock().unwrap();
+            if *st != TtsPlaybackState::Speaking {
+                return Err("nothing speaking".to_string());
+            }
+            *st = TtsPlaybackState::Paused;
+            Ok(())
+        }
+
+        fn resume(&self) -> Result<(), String> {
+            let mut st = self.state.lock().unwrap();
+            if *st != TtsPlaybackState::Paused {
+                return Err("not paused".to_string());
+            }
+            *st = TtsPlaybackState::Speaking;
+            Ok(())
+        }
+
+        fn status(&self) -> TtsStatusSnapshot {
+            let st = *self.state.lock().unwrap();
+            TtsStatusSnapshot {
+                state: st,
+                active_chars: if st == TtsPlaybackState::Speaking {
+                    self.spoken
+                        .lock()
+                        .unwrap()
+                        .last()
+                        .map_or(0, |s| s.chars().count())
+                } else {
+                    0
+                },
+                last_error: self.fail_audio.lock().unwrap().clone(),
+                backend_label: "mock TTS".to_string(),
+            }
+        }
+    }
+
+    #[test]
+    fn sanitize_for_speech_preserves_lines_and_bounds_length() {
+        let long = "Word ".repeat(800);
+        let sanitized = sanitize_for_speech(&format!("Line 1\r\nLine 2\u{0007}\n{long}"));
+        assert!(sanitized.starts_with("Line 1\nLine 2"));
+        assert!(!sanitized.contains('\u{0007}'));
+        assert!(sanitized.chars().count() <= MAX_READ_ALOUD_CHARS);
+    }
+
+    #[test]
+    fn tts_controller_lifecycle_speak_pause_resume_stop_and_unavailable_audio() {
+        let backend = Arc::new(MockTtsBackend::new());
+        let tts = LocalTtsController::with_backend(Arc::clone(&backend) as Arc<dyn TtsBackend>);
+
+        let count = tts
+            .speak_bounded("VCA is my personal desktop assistant.")
+            .unwrap();
+        assert!(count > 10);
+        assert_eq!(tts.status().state, TtsPlaybackState::Speaking);
+
+        tts.pause().unwrap();
+        assert_eq!(tts.status().state, TtsPlaybackState::Paused);
+
+        tts.resume().unwrap();
+        assert_eq!(tts.status().state, TtsPlaybackState::Speaking);
+
+        tts.stop().unwrap();
+        assert_eq!(tts.status().state, TtsPlaybackState::Idle);
+
+        *backend.fail_audio.lock().unwrap() = Some("no audio output device".to_string());
+        let err = tts.speak_bounded("Hello").unwrap_err();
+        assert!(err.contains("no audio"));
+        assert_eq!(tts.status().state, TtsPlaybackState::Unavailable);
+    }
+}

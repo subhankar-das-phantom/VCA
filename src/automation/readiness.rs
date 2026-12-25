@@ -198,11 +198,7 @@ fn matches_query_strict(win: &WindowInfo, query: &WindowQuery) -> bool {
     }
 
     if !query.process_names.is_empty() {
-        return !win.process_name.trim().is_empty()
-            && query
-                .process_names
-                .iter()
-                .any(|p| p.eq_ignore_ascii_case(&win.process_name));
+        return query.matches_process_or_uwp_frame(win);
     }
 
     if query.pid.is_some() {

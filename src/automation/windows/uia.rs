@@ -1170,15 +1170,21 @@ fn handle_inspect_text(
     queue.push_back((root, 0usize, DialogContext::default()));
 
     let mut visited = 0usize;
-    let mut total_chars = 0usize;
-    let mut snippets = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
+    let mut doc_chars = 0usize;
+    let mut doc_snippets = Vec::new();
+    let mut doc_seen: HashSet<String> = HashSet::new();
+    let mut text_chars = 0usize;
+    let mut text_snippets = Vec::new();
+    let mut text_seen: HashSet<String> = HashSet::new();
+    let mut fallback_chars = 0usize;
+    let mut fallback_snippets = Vec::new();
+    let mut fallback_seen: HashSet<String> = HashSet::new();
     let mut checked_enabled_popup = false;
 
     while let Some((elem, depth, dialog_ctx)) = queue.pop_front() {
         check_budget(token, deadline, options.timeout_ms, OP)?;
         visited += 1;
-        if visited > max_nodes || total_chars >= char_budget {
+        if visited > max_nodes || doc_chars >= char_budget {
             break;
         }
 
@@ -1188,9 +1194,23 @@ fn handle_inspect_text(
         }
 
         let raw_control_type = elem.get_control_type().ok();
+        if !is_root && is_ui_chrome_container(raw_control_type) {
+            continue;
+        }
+
         let is_password = elem.is_password().unwrap_or(false);
         let name = elem.get_name().unwrap_or_default();
+        if !is_root
+            && matches!(raw_control_type, Some(ControlType::Button))
+            && is_caption_button_name(&name)
+        {
+            continue;
+        }
         let class_name = elem.get_classname().unwrap_or_default();
+        let auto_id = elem.get_automation_id().unwrap_or_default();
+        if !is_root && is_ui_chrome_metadata_id(&auto_id, &class_name) {
+            continue;
+        }
         let uia_is_dialog = elem.is_dialog().unwrap_or(false);
         let (_, children_dialog_ctx) = next_dialog_context(
             &dialog_ctx,
@@ -1204,59 +1224,137 @@ fn handle_inspect_text(
         if is_password {
             // Never query ValuePattern or TextPattern on password controls.
             if push_dedup_text_snippet(
-                &mut snippets,
-                &mut seen,
-                &mut total_chars,
+                &mut doc_snippets,
+                &mut doc_seen,
+                &mut doc_chars,
                 char_budget,
                 "[password field redacted]",
             ) {
                 break;
             }
-        } else {
-            if !name.trim().is_empty()
-                && push_dedup_text_snippet(
-                    &mut snippets,
-                    &mut seen,
-                    &mut total_chars,
-                    char_budget,
-                    &name,
-                )
-            {
-                break;
-            }
+        } else if !is_root {
+            let is_doc_or_edit = matches!(
+                raw_control_type,
+                Some(ControlType::Document | ControlType::Edit)
+            );
+            let is_text_leaf = matches!(raw_control_type, Some(ControlType::Text));
+            if is_doc_or_edit {
+                let remaining = char_budget.saturating_sub(doc_chars);
+                if remaining > 0 {
+                    let mut extracted_text = false;
+                    if let Ok(text_pat) = elem.get_pattern::<UITextPattern>()
+                        && let Ok(range) = text_pat.get_document_range()
+                        && let Ok(text_val) = range.get_text(remaining.min(16_384) as i32)
+                        && !text_val.trim().is_empty()
+                    {
+                        extracted_text = true;
+                        if push_dedup_text_snippet(
+                            &mut doc_snippets,
+                            &mut doc_seen,
+                            &mut doc_chars,
+                            char_budget,
+                            &text_val,
+                        ) {
+                            break;
+                        }
+                    }
 
-            let remaining = char_budget.saturating_sub(total_chars);
-            if remaining > 0 {
-                let mut extracted_text = false;
-                if let Ok(text_pat) = elem.get_pattern::<UITextPattern>()
-                    && let Ok(range) = text_pat.get_document_range()
-                    && let Ok(text_val) = range.get_text(remaining.min(4096) as i32)
-                    && !text_val.trim().is_empty()
-                {
-                    extracted_text = true;
-                    if push_dedup_text_snippet(
-                        &mut snippets,
-                        &mut seen,
-                        &mut total_chars,
-                        char_budget,
-                        &text_val,
-                    ) {
-                        break;
+                    if !extracted_text
+                        && let Ok(val_pat) = elem.get_pattern::<UIValuePattern>()
+                        && let Ok(val) = val_pat.get_value()
+                        && !val.trim().is_empty()
+                    {
+                        extracted_text = true;
+                        if push_dedup_text_snippet(
+                            &mut doc_snippets,
+                            &mut doc_seen,
+                            &mut doc_chars,
+                            char_budget,
+                            &val,
+                        ) {
+                            break;
+                        }
+                    }
+
+                    if !extracted_text && !name.trim().is_empty() && fallback_chars < char_budget {
+                        let _ = push_dedup_text_snippet(
+                            &mut fallback_snippets,
+                            &mut fallback_seen,
+                            &mut fallback_chars,
+                            char_budget,
+                            &name,
+                        );
                     }
                 }
-
-                if !extracted_text
-                    && let Ok(val_pat) = elem.get_pattern::<UIValuePattern>()
-                    && let Ok(val) = val_pat.get_value()
-                    && push_dedup_text_snippet(
-                        &mut snippets,
-                        &mut seen,
-                        &mut total_chars,
+            } else if is_text_leaf && doc_snippets.is_empty() && text_chars < char_budget {
+                let remaining = char_budget.saturating_sub(text_chars);
+                if remaining > 0 {
+                    let mut got_text = false;
+                    if let Ok(text_pat) = elem.get_pattern::<UITextPattern>()
+                        && let Ok(range) = text_pat.get_document_range()
+                        && let Ok(text_val) = range.get_text(remaining.min(4096) as i32)
+                        && !text_val.trim().is_empty()
+                    {
+                        got_text = true;
+                        let _ = push_dedup_text_snippet(
+                            &mut text_snippets,
+                            &mut text_seen,
+                            &mut text_chars,
+                            char_budget,
+                            &text_val,
+                        );
+                    }
+                    if !got_text && !name.trim().is_empty() {
+                        let _ = push_dedup_text_snippet(
+                            &mut text_snippets,
+                            &mut text_seen,
+                            &mut text_chars,
+                            char_budget,
+                            &name,
+                        );
+                    }
+                }
+            } else if doc_snippets.is_empty() && fallback_chars < char_budget {
+                if !name.trim().is_empty() {
+                    let _ = push_dedup_text_snippet(
+                        &mut fallback_snippets,
+                        &mut fallback_seen,
+                        &mut fallback_chars,
                         char_budget,
-                        &val,
-                    )
-                {
-                    break;
+                        &name,
+                    );
+                }
+
+                let remaining = char_budget.saturating_sub(fallback_chars);
+                if remaining > 0 {
+                    let mut extracted_text = false;
+                    if let Ok(text_pat) = elem.get_pattern::<UITextPattern>()
+                        && let Ok(range) = text_pat.get_document_range()
+                        && let Ok(text_val) = range.get_text(remaining.min(4096) as i32)
+                        && !text_val.trim().is_empty()
+                    {
+                        extracted_text = true;
+                        let _ = push_dedup_text_snippet(
+                            &mut fallback_snippets,
+                            &mut fallback_seen,
+                            &mut fallback_chars,
+                            char_budget,
+                            &text_val,
+                        );
+                    }
+
+                    if !extracted_text
+                        && let Ok(val_pat) = elem.get_pattern::<UIValuePattern>()
+                        && let Ok(val) = val_pat.get_value()
+                    {
+                        let _ = push_dedup_text_snippet(
+                            &mut fallback_snippets,
+                            &mut fallback_seen,
+                            &mut fallback_chars,
+                            char_budget,
+                            &val,
+                        );
+                    }
                 }
             }
         }
@@ -1289,7 +1387,51 @@ fn handle_inspect_text(
         )?;
     }
 
-    Ok(snippets)
+    if !doc_snippets.is_empty() {
+        Ok(doc_snippets)
+    } else if !text_snippets.is_empty() {
+        Ok(text_snippets)
+    } else {
+        Ok(fallback_snippets)
+    }
+}
+
+fn is_ui_chrome_metadata_id(auto_id: &str, class_name: &str) -> bool {
+    let id_l = auto_id.to_ascii_lowercase();
+    let cls_l = class_name.to_ascii_lowercase();
+    id_l.contains("statusbar")
+        || id_l.contains("titlebar")
+        || id_l.contains("tabview")
+        || id_l.contains("tabbar")
+        || cls_l.contains("statusbar")
+        || cls_l.contains("titlebar")
+        || cls_l.contains("tabview")
+}
+
+fn is_ui_chrome_container(control_type: Option<ControlType>) -> bool {
+    matches!(
+        control_type,
+        Some(
+            ControlType::TitleBar
+                | ControlType::MenuBar
+                | ControlType::Menu
+                | ControlType::MenuItem
+                | ControlType::ToolBar
+                | ControlType::ToolTip
+                | ControlType::ScrollBar
+                | ControlType::Separator
+                | ControlType::StatusBar
+                | ControlType::Thumb
+        )
+    )
+}
+
+fn is_caption_button_name(name: &str) -> bool {
+    let low = name.trim().to_ascii_lowercase();
+    matches!(
+        low.as_str(),
+        "minimize" | "maximize" | "restore" | "restore down" | "close" | "system"
+    )
 }
 
 fn push_dedup_text_snippet(
@@ -1299,7 +1441,12 @@ fn push_dedup_text_snippet(
     max_chars: usize,
     raw: &str,
 ) -> bool {
-    for raw_line in raw.lines() {
+    let normalized_newlines = if raw.contains('\r') {
+        std::borrow::Cow::Owned(raw.replace("\r\n", "\n").replace('\r', "\n"))
+    } else {
+        std::borrow::Cow::Borrowed(raw)
+    };
+    for raw_line in normalized_newlines.lines() {
         if *total_chars >= max_chars {
             return true;
         }
@@ -3190,5 +3337,31 @@ mod tests {
             "Ignored overflow line"
         ));
         assert_eq!(snippets.len(), 2);
+    }
+
+    #[test]
+    fn stage_d_cr_delimited_multiline_and_chrome_filters_behave_cleanly() {
+        let mut snippets = Vec::new();
+        let mut seen = HashSet::new();
+        let mut total = 0usize;
+        assert!(!push_dedup_text_snippet(
+            &mut snippets,
+            &mut seen,
+            &mut total,
+            1000,
+            "Line one.\rLine two.\r\nLine two.\rLine three."
+        ));
+        assert_eq!(snippets, vec!["Line one.", "Line two.", "Line three."]);
+
+        assert!(is_ui_chrome_container(Some(ControlType::TitleBar)));
+        assert!(is_ui_chrome_container(Some(ControlType::MenuBar)));
+        assert!(is_ui_chrome_container(Some(ControlType::ToolBar)));
+        assert!(is_ui_chrome_container(Some(ControlType::StatusBar)));
+        assert!(is_ui_chrome_container(Some(ControlType::ScrollBar)));
+        assert!(!is_ui_chrome_container(Some(ControlType::Document)));
+        assert!(!is_ui_chrome_container(Some(ControlType::Edit)));
+        assert!(is_caption_button_name("Minimize"));
+        assert!(is_caption_button_name(" close "));
+        assert!(!is_caption_button_name("Save"));
     }
 }

@@ -1414,6 +1414,7 @@ async fn unified_browser_search_bar_trigger_button_clicks_and_reveals_input_alon
             "DOM.getContentQuads" => serde_json::json!({
                 "quads": [[20.0, 20.0, 220.0, 20.0, 220.0, 52.0, 20.0, 52.0]]
             }),
+            "Page.bringToFront" => serde_json::json!({}),
             "DOM.scrollIntoViewIfNeeded" => serde_json::json!({}),
             "Input.dispatchMouseEvent" => {
                 if params.get("type").and_then(|v| v.as_str()) == Some("mouseReleased") {

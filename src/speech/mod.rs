@@ -1,5 +1,6 @@
 pub mod engine;
 pub mod model_manager;
+pub mod tts;
 pub mod vad;
 pub mod worker;
 
@@ -9,6 +10,7 @@ pub use engine::{
 pub use model_manager::{
     ModelPaths, ModelStatus, download_default_models, inspect_models, resolve_ort_dll_path,
 };
+pub use tts::{LocalTtsController, TtsBackend, TtsPlaybackState, TtsStatusSnapshot};
 pub use vad::{
     EnergyVad, SileroVadBackend, SpeechVad, VadTrimConfig, VadTrimResult, trim_with_vad,
 };

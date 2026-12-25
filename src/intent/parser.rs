@@ -24,6 +24,8 @@ pub enum ReferenceKind {
     },
     /// E.g., "Summarize it", "Summarize that"
     SummarizeLast,
+    /// E.g., "Summarize this", "Summarize this document"
+    SummarizeActiveDocument,
     /// E.g., "Make it shorter", "Shorten the summary", "Brief summary"
     ShortenSummary,
     /// E.g., "Read that", "Read it", "Read this"
@@ -34,6 +36,8 @@ pub enum ReferenceKind {
     CopyCommands,
     /// E.g., "Find the installation instructions", "Find Rust steps on this page"
     FindInContent { query: String },
+    /// E.g., "Write this in Notepad" -> check ambiguity / extracted text in VcaSession.
+    PrepareWriteInApp { app_id: String },
 }
 
 /// Structured output from the deterministic command router (Layer 1 & Layer 2).
@@ -175,9 +179,13 @@ impl DeterministicParser {
             };
         }
 
-        // Follow-up Save-As in the active editor ("Save it as installation-notes.txt").
+        // Follow-up Save-As in the active editor ("Save it as installation-notes.txt" / "Save it as VCA-test.txt in my VCA Testing folder").
+        let active_save_app = context
+            .active_app
+            .as_deref()
+            .or_else(|| context.effective_live_app());
         if let Some(intent) =
-            parse_standalone_save_as_intent(&cmd_norm, cmd_raw, context.active_app.as_deref())
+            parse_standalone_save_as_intent(&cmd_norm, cmd_raw, active_save_app, registry)
         {
             return intent;
         }
@@ -389,18 +397,46 @@ fn parse_single_clause(
     // Browser history & page lifecycle ("go back", "go forward", "reload", "refresh page", "read the page").
     if matches!(
         norm.as_str(),
-        "go back" | "back" | "navigate back" | "previous page"
+        "go back"
+            | "back"
+            | "navigate back"
+            | "previous page"
+            | "go back a page"
+            | "go back one page"
+            | "take me back"
+            | "go back in chrome"
+            | "go back in edge"
     ) {
+        let browser = if norm.ends_with(" chrome") {
+            "chrome"
+        } else if norm.ends_with(" edge") {
+            "edge"
+        } else {
+            active_browser
+        };
         return Some(vec![ActionKind::BrowserNavigateBack {
-            browser_id: active_browser.to_string(),
+            browser_id: browser.to_string(),
         }]);
     }
     if matches!(
         norm.as_str(),
-        "go forward" | "forward" | "navigate forward" | "next page"
+        "go forward"
+            | "forward"
+            | "navigate forward"
+            | "next page"
+            | "go forward a page"
+            | "go forward in chrome"
+            | "go forward in edge"
     ) {
+        let browser = if norm.ends_with(" chrome") {
+            "chrome"
+        } else if norm.ends_with(" edge") {
+            "edge"
+        } else {
+            active_browser
+        };
         return Some(vec![ActionKind::BrowserNavigateForward {
-            browser_id: active_browser.to_string(),
+            browser_id: browser.to_string(),
         }]);
     }
     if matches!(
@@ -414,6 +450,62 @@ fn parse_single_clause(
     ) {
         return Some(vec![ActionKind::BrowserReload {
             browser_id: active_browser.to_string(),
+        }]);
+    }
+    if matches!(
+        norm.as_str(),
+        "read aloud"
+            | "read this aloud"
+            | "read it aloud"
+            | "read that aloud"
+            | "read out loud"
+            | "read this out loud"
+            | "read it out loud"
+            | "read that out loud"
+            | "read active window aloud"
+            | "read the active window aloud"
+            | "read this window aloud"
+            | "read page aloud"
+            | "read this page aloud"
+            | "read the page aloud"
+            | "speak this"
+            | "speak it"
+            | "read this to me"
+            | "read it to me"
+    ) {
+        return Some(vec![ActionKind::ReadAloud { max_chars: 2500 }]);
+    }
+    if matches!(
+        norm.as_str(),
+        "stop reading"
+            | "stop reading aloud"
+            | "stop speaking"
+            | "stop read aloud"
+            | "cancel reading"
+    ) {
+        return Some(vec![ActionKind::ControlReadAloud {
+            op: crate::execution::action::TtsControlOp::Stop,
+        }]);
+    }
+    if matches!(
+        norm.as_str(),
+        "pause reading" | "pause reading aloud" | "pause speaking" | "pause read aloud"
+    ) {
+        return Some(vec![ActionKind::ControlReadAloud {
+            op: crate::execution::action::TtsControlOp::Pause,
+        }]);
+    }
+    if matches!(
+        norm.as_str(),
+        "continue reading"
+            | "continue reading aloud"
+            | "resume reading"
+            | "resume reading aloud"
+            | "resume speaking"
+            | "keep reading"
+    ) {
+        return Some(vec![ActionKind::ControlReadAloud {
+            op: crate::execution::action::TtsControlOp::Resume,
         }]);
     }
     if matches!(
@@ -478,6 +570,35 @@ fn parse_single_clause(
             max_chars: 4000,
             focus_query: None,
         }]);
+    }
+
+    if matches!(
+        norm.as_str(),
+        "what is currently open"
+            | "what's currently open"
+            | "whats currently open"
+            | "what is open"
+            | "what's open"
+            | "whats open"
+            | "what is open right now"
+            | "what's open right now"
+            | "whats open right now"
+            | "what window is open"
+            | "what windows are open"
+            | "what app is open"
+            | "what app is currently open"
+            | "what application is open"
+            | "what application is currently open"
+            | "what is currently active"
+            | "what's currently active"
+            | "whats currently active"
+            | "what is active"
+            | "what's active"
+            | "whats active"
+            | "which window is active"
+            | "which app is active"
+    ) {
+        return Some(vec![ActionKind::InspectOpenContext]);
     }
 
     if matches!(
@@ -592,10 +713,29 @@ fn parse_single_clause(
         }
     }
 
-    // Browser tab operations ("open a new tab", "open new tab to X", "switch to the X tab", "close tab").
-    if matches!(norm.as_str(), "open a new tab" | "open new tab" | "new tab") {
+    // Browser tab operations ("open a new tab", "open another tab", "open new tab to X", "switch to the X tab", "close tab").
+    if matches!(
+        norm.as_str(),
+        "open a new tab" | "open new tab" | "new tab" | "open another tab" | "another tab"
+    ) {
         return Some(vec![ActionKind::BrowserNewTab {
             browser_id: active_browser.to_string(),
+            url: None,
+        }]);
+    }
+    if let Some(browser_target) = strip_any_prefix(
+        &norm,
+        &[
+            "open another tab in ",
+            "open a new tab in ",
+            "open new tab in ",
+            "new tab in ",
+        ],
+    ) && let Some(app) = resolve_app_target(browser_target, active_browser, registry)
+        && is_browser_id(&app.id)
+    {
+        return Some(vec![ActionKind::BrowserNewTab {
+            browser_id: app.id.clone(),
             url: None,
         }]);
     }
@@ -701,10 +841,19 @@ fn parse_single_clause(
             }]);
         }
     }
-    if let Some(tab_query) =
-        strip_any_prefix(&norm, &["switch to the ", "switch to ", "go to the "])
-        && let Some(stripped) = tab_query.strip_suffix(" tab")
+    if let Some(tab_query) = strip_any_prefix(
+        &norm,
+        &[
+            "switch to the ",
+            "switch to ",
+            "go to the ",
+            "open the ",
+            "activate the ",
+            "focus the ",
+        ],
+    ) && let Some(stripped) = tab_query.strip_suffix(" tab")
         && !stripped.trim().is_empty()
+        && !matches!(stripped.trim(), "new" | "another" | "other")
     {
         return Some(vec![ActionKind::BrowserSwitchTab {
             browser_id: active_browser.to_string(),
@@ -950,6 +1099,20 @@ fn parse_single_clause(
         }
     }
 
+    // Append new line / second line ("write a second line saying ...", "add a line saying ...").
+    if let Some(append_actions) =
+        parse_append_line_clause(clean_raw, active_browser, active_app, context, registry)
+    {
+        return Some(append_actions);
+    }
+
+    // Explicit desktop write ("write in Notepad, <text>", "write in it, <text>", or bare "write <text>" when a text editor is active).
+    if let Some(intent_actions) =
+        parse_desktop_write_clause(clean_raw, active_browser, active_app, context, registry)
+    {
+        return Some(intent_actions);
+    }
+
     // Explicit keyboard shortcuts ("press ctrl+l", "hit enter").
     if let Some(key_spec) = strip_any_prefix(&norm, &["press ", "hit "])
         && let Ok(chord) = KeyChord::parse(key_spec)
@@ -1105,7 +1268,15 @@ fn parse_single_clause(
     // - Standalone Turn 2: "ask it ...", "tell it ...", or "ask <prompt>" / "write <prompt>" while on ChatGPT/Gemini.
     let browser_context_available =
         active_app.is_some_and(is_browser_id) || is_browser_id(active_browser);
-    if browser_context_available {
+    let desktop_non_browser_active = if in_chain {
+        active_app.is_some_and(|id| !is_browser_id(id))
+    } else {
+        active_app.is_some_and(|id| !is_browser_id(id))
+            || context
+                .effective_live_app()
+                .is_some_and(|id| !is_browser_id(id))
+    };
+    if browser_context_available && !desktop_non_browser_active {
         if in_chain {
             let bare = clean_target_phrase(&norm);
             if let Some(dest) = parse_ai_destination_name(&bare) {
@@ -1191,6 +1362,282 @@ fn parse_single_clause(
     None
 }
 
+fn is_desktop_editor_app_id(id: &str) -> bool {
+    matches!(
+        id.to_ascii_lowercase().as_str(),
+        "notepad" | "wordpad" | "notepad++" | "vscode" | "cursor" | "windsurf" | "antigravity"
+    )
+}
+
+fn clean_literal_write_payload(rest: &str) -> String {
+    let trimmed = rest.trim().trim_start_matches([',', ':', ';', '-']).trim();
+    let without_saying = strip_any_prefix(trimmed, &["saying ", "saying:", "saying,"])
+        .unwrap_or(trimmed)
+        .trim();
+    without_saying.trim_matches(['"', '\'']).trim().to_string()
+}
+
+fn parse_pronoun_write_body(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let rest = strip_any_prefix(
+        trimmed,
+        &[
+            "write in it ",
+            "write in it,",
+            "write in it:",
+            "write into it ",
+            "write into it,",
+            "write into it:",
+            "write here ",
+            "write here,",
+            "write here:",
+            "write in here ",
+            "write in here,",
+            "write in here:",
+            "write in this window ",
+            "write in this window,",
+            "write in this window:",
+            "write in that window ",
+            "write in that window,",
+            "write in that window:",
+            "write in the window ",
+            "write in the window,",
+            "write in the window:",
+            "write in this ",
+            "write in this,",
+            "write in this:",
+            "write in that ",
+            "write in that,",
+            "write in that:",
+            "type in it ",
+            "type in it,",
+            "type in it:",
+            "type into it ",
+            "type into it,",
+            "type into it:",
+            "type here ",
+            "type here,",
+            "type here:",
+            "type in this window ",
+            "type in this window,",
+            "type in that window ",
+            "type in that window,",
+        ],
+    )?;
+    let text = clean_literal_write_payload(rest);
+    (!text.is_empty()).then_some(text)
+}
+
+fn parse_append_line_clause(
+    clean_raw: &str,
+    active_browser: &str,
+    active_app: Option<&str>,
+    context: &TaskContext,
+    registry: &ApplicationRegistry,
+) -> Option<Vec<ActionKind>> {
+    use crate::execution::action::{KeyCode, Modifier};
+
+    let trimmed = clean_raw.trim();
+    const APPEND_PREFIXES: &[&str] = &[
+        "write a second line saying ",
+        "write the second line saying ",
+        "write second line saying ",
+        "write a new line saying ",
+        "write new line saying ",
+        "write a next line saying ",
+        "write another line saying ",
+        "add a second line saying ",
+        "add the second line saying ",
+        "add second line saying ",
+        "add a new line saying ",
+        "add new line saying ",
+        "add another line saying ",
+        "add a line saying ",
+        "append a second line saying ",
+        "append a new line saying ",
+        "append a line saying ",
+        "append line saying ",
+        "append saying ",
+        "write a second line:",
+        "write a second line,",
+        "write second line:",
+        "write second line,",
+        "write a new line:",
+        "write a new line,",
+        "write another line:",
+        "write another line,",
+        "add a second line:",
+        "add a second line,",
+        "add a new line:",
+        "add a new line,",
+        "add a line:",
+        "add a line,",
+        "new line saying ",
+    ];
+
+    let mut rest = strip_any_prefix(trimmed, APPEND_PREFIXES)?;
+    let mut explicit_app: Option<String> = None;
+
+    // Handle optional "in <app> saying ..." / "to <app> saying ...".
+    if let Some(after_in) = strip_any_prefix(rest.trim(), &["in ", "to ", "into "]) {
+        let lower_in = after_in.to_ascii_lowercase();
+        for sep in [" saying ", ", ", ": "] {
+            if let Some(idx) = lower_in.find(sep) {
+                let candidate = normalize_command(&after_in[..idx]);
+                if let Some(app) = resolve_app_target(&candidate, active_browser, registry) {
+                    explicit_app = Some(app.id.clone());
+                    rest = &after_in[idx + sep.len()..];
+                    break;
+                }
+            }
+        }
+    }
+
+    let text = clean_literal_write_payload(rest);
+    if text.is_empty() {
+        return None;
+    }
+
+    let target = explicit_app
+        .or_else(|| active_app.map(str::to_string))
+        .or_else(|| {
+            context
+                .active_input_target
+                .as_ref()
+                .map(|t| t.app_id.clone())
+        })
+        .or_else(|| {
+            context
+                .effective_live_app()
+                .filter(|id| is_desktop_editor_app_id(id))
+                .map(str::to_string)
+        })?;
+
+    Some(vec![
+        ActionKind::FocusApplication {
+            app_id: target.clone(),
+        },
+        ActionKind::PressKey {
+            chord: KeyChord {
+                modifiers: vec![Modifier::Ctrl],
+                key: KeyCode::End,
+            },
+            expected_app_id: Some(target.clone()),
+        },
+        ActionKind::PressKey {
+            chord: KeyChord {
+                modifiers: Vec::new(),
+                key: KeyCode::Enter,
+            },
+            expected_app_id: Some(target.clone()),
+        },
+        ActionKind::TypeText {
+            text,
+            expected_app_id: Some(target),
+        },
+    ])
+}
+
+fn parse_desktop_write_clause(
+    clean_raw: &str,
+    active_browser: &str,
+    active_app: Option<&str>,
+    context: &TaskContext,
+    registry: &ApplicationRegistry,
+) -> Option<Vec<ActionKind>> {
+    let trimmed = clean_raw.trim();
+    if let Some(text) = parse_pronoun_write_body(trimmed) {
+        let target = active_app
+            .map(str::to_string)
+            .or_else(|| {
+                context
+                    .active_input_target
+                    .as_ref()
+                    .map(|t| t.app_id.clone())
+            })
+            .or_else(|| {
+                context
+                    .effective_live_app()
+                    .filter(|id| is_desktop_editor_app_id(id))
+                    .map(str::to_string)
+            })?;
+        return Some(vec![ActionKind::TypeText {
+            text,
+            expected_app_id: Some(target),
+        }]);
+    }
+
+    // Explicit target app before text: "write in notepad, hello..." / "write into notepad: hello..."
+    if let Some(after_verb) = strip_any_prefix(
+        trimmed,
+        &["write in ", "write into ", "type in ", "type into "],
+    ) {
+        for delim in [",", ":", ";"] {
+            if let Some(idx) = after_verb.find(delim) {
+                let candidate_app = normalize_command(&after_verb[..idx]);
+                if let Some(app) = resolve_app_target(&candidate_app, active_browser, registry) {
+                    let text = clean_literal_write_payload(&after_verb[idx + delim.len()..]);
+                    if !text.is_empty() {
+                        return Some(vec![ActionKind::TypeText {
+                            text,
+                            expected_app_id: Some(app.id.clone()),
+                        }]);
+                    }
+                }
+            }
+        }
+        // Space-separated "write in notepad saying <text>" or "write in notepad <text>"
+        let lower_after = after_verb.to_ascii_lowercase();
+        for sep in [" saying ", " "] {
+            if let Some(pos) = lower_after.find(sep) {
+                let candidate_app = normalize_command(&after_verb[..pos]);
+                if let Some(app) = resolve_app_target(&candidate_app, active_browser, registry) {
+                    let rest = &after_verb[pos + sep.len()..];
+                    let text = clean_literal_write_payload(rest);
+                    if !text.is_empty() {
+                        return Some(vec![ActionKind::TypeText {
+                            text,
+                            expected_app_id: Some(app.id.clone()),
+                        }]);
+                    }
+                }
+            }
+        }
+    }
+
+    // Bare "write <literal text>" ONLY when a known desktop text editor is already active
+    // and the request is not a creative LLM composition prompt ("write a short sentence about...").
+    let bare_editor = active_app
+        .filter(|id| is_desktop_editor_app_id(id))
+        .or_else(|| {
+            context
+                .effective_live_app()
+                .filter(|id| is_desktop_editor_app_id(id))
+        })?;
+    let after_write = strip_any_prefix(trimmed, &["write ", "write,"])?;
+    let text = clean_literal_write_payload(after_write);
+    if text.is_empty() {
+        return None;
+    }
+    let lower_text = text.to_ascii_lowercase();
+    let looks_like_llm_composition = lower_text.starts_with("a short ")
+        || lower_text.starts_with("a sentence ")
+        || lower_text.starts_with("a note about ")
+        || lower_text.starts_with("a paragraph ")
+        || lower_text.starts_with("an email ")
+        || lower_text.starts_with("a summary ")
+        || lower_text.starts_with("a second line")
+        || lower_text.starts_with("another line")
+        || lower_text.starts_with("second line");
+    if looks_like_llm_composition {
+        return None;
+    }
+    Some(vec![ActionKind::TypeText {
+        text,
+        expected_app_id: Some(bare_editor.to_string()),
+    }])
+}
+
 fn try_parse_context_or_reference(
     raw: &str,
     cmd_raw: &str,
@@ -1199,6 +1646,124 @@ fn try_parse_context_or_reference(
     registry: &ApplicationRegistry,
     default_browser: &str,
 ) -> Option<ParsedIntent> {
+    // 0. Context-aware browser new tab vs non-browser active foreground ("Open another tab").
+    if matches!(
+        cmd_norm,
+        "open another tab"
+            | "another tab"
+            | "open a new tab"
+            | "open new tab"
+            | "new tab"
+            | "open a tab"
+    ) {
+        if let Some(live_app) = context.live_foreground_app.as_deref() {
+            if is_browser_id(live_app) {
+                return Some(ParsedIntent::Actions {
+                    actions: vec![ActionKind::BrowserNewTab {
+                        browser_id: live_app.to_string(),
+                        url: None,
+                    }],
+                    supersedes_active: false,
+                });
+            }
+            let live_label = registry
+                .resolve_app(live_app)
+                .map(|a| a.display_name.as_str())
+                .unwrap_or(live_app);
+            return Some(ParsedIntent::NeedsClarification {
+                message: format!(
+                    "{live_label} is currently active rather than a browser. Which browser should I open another tab in?"
+                ),
+            });
+        }
+        if context.live_foreground_is_vca {
+            if let Some(fb) = context.live_fallback_window.as_ref() {
+                if is_browser_id(&fb.app_id) {
+                    return Some(ParsedIntent::Actions {
+                        actions: vec![ActionKind::BrowserNewTab {
+                            browser_id: fb.app_id.clone(),
+                            url: None,
+                        }],
+                        supersedes_active: false,
+                    });
+                }
+                let fb_label = registry
+                    .resolve_app(&fb.app_id)
+                    .map(|a| a.display_name.as_str())
+                    .unwrap_or(&fb.app_id);
+                return Some(ParsedIntent::NeedsClarification {
+                    message: format!(
+                        "{fb_label} is currently active rather than a browser. Which browser should I open another tab in?"
+                    ),
+                });
+            }
+        } else if let Some(active) = context.active_app.as_deref()
+            && !is_browser_id(active)
+        {
+            let active_label = registry
+                .resolve_app(active)
+                .map(|a| a.display_name.as_str())
+                .unwrap_or(active);
+            return Some(ParsedIntent::NeedsClarification {
+                message: format!(
+                    "{active_label} is currently targeted rather than a browser. Which browser should I open another tab in?"
+                ),
+            });
+        }
+        let target_browser = context.preferred_browser(default_browser).to_string();
+        return Some(ParsedIntent::Actions {
+            actions: vec![ActionKind::BrowserNewTab {
+                browser_id: target_browser,
+                url: None,
+            }],
+            supersedes_active: false,
+        });
+    }
+
+    // 0b. Pronoun write or append-line when no target exists at all ("Write in it, ...", "Write a second line saying ...").
+    if (parse_pronoun_write_body(cmd_raw).is_some()
+        || parse_append_line_clause(
+            cmd_raw,
+            default_browser,
+            context.active_app.as_deref(),
+            context,
+            registry,
+        )
+        .is_some())
+        && context.active_input_target.is_none()
+        && context.active_app.is_none()
+        && !context
+            .effective_live_app()
+            .is_some_and(is_desktop_editor_app_id)
+    {
+        return Some(ParsedIntent::NeedsClarification {
+            message: "Which application should I write in?".to_string(),
+        });
+    }
+
+    // 0c. Referential write into a named app ("Write this in Notepad." / "Write that in Notepad.").
+    if let Some(target_app_raw) = strip_any_prefix(
+        cmd_norm,
+        &[
+            "write this in ",
+            "write that in ",
+            "write this into ",
+            "write that into ",
+            "type this in ",
+            "type that in ",
+        ],
+    ) {
+        let app_phrase = clean_target_phrase(target_app_raw);
+        if let Some(app) = resolve_app_target(&app_phrase, default_browser, registry) {
+            return Some(ParsedIntent::ReferenceRequest {
+                kind: ReferenceKind::PrepareWriteInApp {
+                    app_id: app.id.clone(),
+                },
+                raw: raw.to_string(),
+            });
+        }
+    }
+
     // 1. Explicit "use the other browser" / "switch browser".
     let corr_stripped_norm = strip_correction_leadin_norm(cmd_norm);
     if matches!(
@@ -1375,6 +1940,20 @@ fn try_parse_context_or_reference(
     ) {
         return Some(ParsedIntent::ReferenceRequest {
             kind: ReferenceKind::SummarizeLast,
+            raw: raw.to_string(),
+        });
+    }
+    if matches!(
+        cmd_norm,
+        "summarize this"
+            | "summarize this document"
+            | "summarize the document"
+            | "summarize active document"
+            | "summarize my document"
+            | "summarize the text"
+    ) {
+        return Some(ParsedIntent::ReferenceRequest {
+            kind: ReferenceKind::SummarizeActiveDocument,
             raw: raw.to_string(),
         });
     }
@@ -2096,10 +2675,110 @@ fn parse_create_and_save_note_command(norm: &str, raw: &str) -> Option<Vec<Actio
     ])
 }
 
+fn resolve_safe_user_folder(
+    folder_raw: &str,
+    registry: &ApplicationRegistry,
+) -> Option<std::path::PathBuf> {
+    let trimmed = folder_raw
+        .trim()
+        .trim_matches(['"', '\''])
+        .trim_end_matches(['.', '!', '?', ';', ','])
+        .trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let cleaned = lower
+        .strip_prefix("my ")
+        .or_else(|| lower.strip_prefix("the "))
+        .unwrap_or(&lower)
+        .trim();
+    let cleaned = cleaned
+        .strip_suffix(" folder")
+        .or_else(|| cleaned.strip_suffix(" directory"))
+        .unwrap_or(cleaned)
+        .trim();
+    if cleaned.is_empty()
+        || cleaned.contains("..")
+        || cleaned.contains('\\')
+        || cleaned.contains('/')
+        || cleaned.contains(':')
+        || cleaned.chars().any(char::is_control)
+    {
+        return None;
+    }
+
+    if let Some(reg_folder) = registry.resolve_folder(cleaned)
+        && reg_folder.path.is_dir()
+    {
+        return Some(reg_folder.path.clone());
+    }
+
+    let user_profile = std::env::var_os("USERPROFILE")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    if matches!(cleaned, "desktop" | "my desktop") {
+        return Some(user_profile.join("Desktop"));
+    }
+    if matches!(cleaned, "documents" | "document" | "my documents") {
+        return Some(user_profile.join("Documents"));
+    }
+    if matches!(cleaned, "downloads" | "download" | "my downloads") {
+        return Some(user_profile.join("Downloads"));
+    }
+
+    for base in [
+        user_profile.clone(),
+        user_profile.join("Desktop"),
+        user_profile.join("Documents"),
+        user_profile.join("Downloads"),
+    ] {
+        let Ok(entries) = std::fs::read_dir(&base) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir()
+                && let Some(name) = path.file_name().and_then(|n| n.to_str())
+                && name.eq_ignore_ascii_case(cleaned)
+            {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
+fn split_save_filename_and_folder(tail_raw: &str) -> Option<(&str, &str)> {
+    let lower = tail_raw.to_ascii_lowercase();
+    for sep in [
+        " in my ",
+        " in the ",
+        " into my ",
+        " into the ",
+        " to my ",
+        " to the ",
+    ] {
+        if let Some(idx) = lower.rfind(sep) {
+            let file = tail_raw[..idx].trim();
+            let folder = tail_raw[idx + sep.len()..].trim();
+            if !file.is_empty() && !folder.is_empty() {
+                return Some((file, folder));
+            }
+        }
+    }
+    if let Some(idx) = lower.rfind(" in ") {
+        let file = tail_raw[..idx].trim();
+        let folder = tail_raw[idx + 4..].trim();
+        if !file.is_empty() && !folder.is_empty() {
+            return Some((file, folder));
+        }
+    }
+    None
+}
+
 fn parse_standalone_save_as_intent(
     norm: &str,
     raw: &str,
     active_app: Option<&str>,
+    registry: &ApplicationRegistry,
 ) -> Option<ParsedIntent> {
     use crate::execution::action::{KeyCode, Modifier};
 
@@ -2132,7 +2811,8 @@ fn parse_standalone_save_as_intent(
         .trim_matches(['"', '\''])
         .trim();
 
-    let wants_desktop = raw_lower.contains("desktop");
+    let wants_desktop =
+        raw_lower.contains("desktop") && split_save_filename_and_folder(tail_raw).is_none();
     if tail_raw.is_empty()
         || tail_raw.contains("..")
         || tail_raw.chars().any(char::is_control)
@@ -2145,7 +2825,25 @@ fn parse_standalone_save_as_intent(
         });
     }
 
-    let lower_tail = tail_raw.to_ascii_lowercase();
+    let (file_or_path_raw, resolved_folder) = if let Some((file_part, folder_part)) =
+        split_save_filename_and_folder(tail_raw)
+    {
+        let folder_clean = folder_part.trim().trim_matches(['"', '\'']).trim();
+        match resolve_safe_user_folder(folder_clean, registry) {
+            Some(dir) => (file_part.trim(), Some(dir)),
+            None => {
+                return Some(ParsedIntent::NeedsClarification {
+                    message: format!(
+                        "Could not find folder '{folder_clean}' in registered folders or under your Desktop/Documents/Home directory. Provide a full folder path or create the folder first."
+                    ),
+                });
+            }
+        }
+    } else {
+        (tail_raw, None)
+    };
+
+    let lower_tail = file_or_path_raw.to_ascii_lowercase();
     if lower_tail.contains("\\windows")
         || lower_tail.contains("\\system32")
         || lower_tail.contains("\\program files")
@@ -2157,30 +2855,47 @@ fn parse_standalone_save_as_intent(
     {
         return Some(ParsedIntent::NeedsClarification {
             message: format!(
-                "Blocked unsafe save target '{tail_raw}'. Specify a text or document filename such as 'notes.txt'."
+                "Blocked unsafe save target '{file_or_path_raw}'. Specify a text or document filename such as 'notes.txt'."
             ),
         });
     }
 
-    let candidate_path = std::path::PathBuf::from(tail_raw);
-    let save_path = if candidate_path.is_absolute() && !wants_desktop {
+    let candidate_path = std::path::PathBuf::from(file_or_path_raw);
+    let save_path = if let Some(dir) = resolved_folder {
+        if file_or_path_raw.contains('\\')
+            || file_or_path_raw.contains('/')
+            || file_or_path_raw.contains(':')
+        {
+            return Some(ParsedIntent::NeedsClarification {
+                message: format!(
+                    "Please provide a clean filename instead of '{file_or_path_raw}' when specifying a folder."
+                ),
+            });
+        }
+        let filename = if file_or_path_raw.contains('.') {
+            file_or_path_raw.to_string()
+        } else {
+            format!("{file_or_path_raw}.txt")
+        };
+        dir.join(filename)
+    } else if candidate_path.is_absolute() && !wants_desktop {
         if candidate_path.file_name().is_none() {
             return Some(ParsedIntent::NeedsClarification {
                 message: "Please include a filename in the save path.".to_string(),
             });
         }
         candidate_path
-    } else if tail_raw.contains('\\') || tail_raw.contains('/') {
+    } else if file_or_path_raw.contains('\\') || file_or_path_raw.contains('/') {
         return Some(ParsedIntent::NeedsClarification {
             message: format!(
-                "For safety, relative folders aren't guessed ('{tail_raw}'). Provide just a filename (saved to Desktop) or an explicit full path."
+                "For safety, relative folders aren't guessed ('{file_or_path_raw}'). Provide just a filename (saved to Desktop) or an explicit full path."
             ),
         });
     } else {
-        let filename = if tail_raw.contains('.') {
-            tail_raw.to_string()
+        let filename = if file_or_path_raw.contains('.') {
+            file_or_path_raw.to_string()
         } else {
-            format!("{tail_raw}.txt")
+            format!("{file_or_path_raw}.txt")
         };
         let desktop_dir = std::env::var_os("USERPROFILE")
             .map(std::path::PathBuf::from)
@@ -5292,5 +6007,303 @@ mod tests {
         assert_eq!(actions.len(), 8);
         assert!(matches!(actions[3], ActionKind::TypeText { .. }));
         assert!(matches!(actions[7], ActionKind::VerifyFileSaved { .. }));
+    }
+
+    #[test]
+    fn stage_a_write_in_it_and_context_queries_respect_desktop_context() {
+        let reg = test_registry();
+        let mut ctx = TaskContext::default();
+        ctx.active_app = Some("notepad".to_string());
+        ctx.active_browser = Some("chrome".to_string());
+        ctx.active_destination = Some(AiDestination::ChatGpt);
+
+        // Even with an earlier ChatGPT destination in history, active Notepad prevents browser hijack.
+        assert_eq!(
+            DeterministicParser::parse(
+                "Write in it, hello, this is Vishay.",
+                false,
+                &ctx,
+                &reg,
+                "chrome",
+            ),
+            ParsedIntent::Actions {
+                actions: vec![ActionKind::TypeText {
+                    text: "hello, this is Vishay.".to_string(),
+                    expected_app_id: Some("notepad".to_string()),
+                }],
+                supersedes_active: false,
+            }
+        );
+
+        assert_eq!(
+            DeterministicParser::parse("What's currently open?", false, &ctx, &reg, "chrome"),
+            ParsedIntent::Actions {
+                actions: vec![ActionKind::InspectOpenContext],
+                supersedes_active: false,
+            }
+        );
+
+        assert!(matches!(
+            DeterministicParser::parse("Summarize this.", false, &ctx, &reg, "chrome"),
+            ParsedIntent::ReferenceRequest {
+                kind: ReferenceKind::SummarizeActiveDocument,
+                ..
+            }
+        ));
+
+        // On cold context without any target app, pronoun write asks clarification rather than guessing.
+        assert!(matches!(
+            DeterministicParser::parse(
+                "Write in it, hello, this is Vishay.",
+                false,
+                &TaskContext::default(),
+                &reg,
+                "chrome",
+            ),
+            ParsedIntent::NeedsClarification { .. }
+        ));
+    }
+
+    #[test]
+    fn stage_a_open_another_tab_checks_live_foreground_app() {
+        let reg = test_registry();
+        let mut chrome_ctx = TaskContext::default();
+        chrome_ctx.active_browser = Some("chrome".to_string());
+        chrome_ctx.live_foreground_app = Some("chrome".to_string());
+
+        assert_eq!(
+            DeterministicParser::parse("Open another tab.", false, &chrome_ctx, &reg, "chrome"),
+            ParsedIntent::Actions {
+                actions: vec![ActionKind::BrowserNewTab {
+                    browser_id: "chrome".to_string(),
+                    url: None,
+                }],
+                supersedes_active: false,
+            }
+        );
+
+        // User opened Chrome earlier, then manually switched to Notepad: never assume Chrome is active.
+        let mut switched_ctx = TaskContext::default();
+        switched_ctx.active_browser = Some("chrome".to_string());
+        switched_ctx.live_foreground_app = Some("notepad".to_string());
+
+        assert!(matches!(
+            DeterministicParser::parse("Open another tab.", false, &switched_ctx, &reg, "chrome"),
+            ParsedIntent::NeedsClarification { .. }
+        ));
+
+        // Explicit browser naming still works even when Notepad is foreground.
+        assert_eq!(
+            DeterministicParser::parse(
+                "Open another tab in Chrome.",
+                false,
+                &switched_ctx,
+                &reg,
+                "chrome",
+            ),
+            ParsedIntent::Actions {
+                actions: vec![ActionKind::BrowserNewTab {
+                    browser_id: "chrome".to_string(),
+                    url: None,
+                }],
+                supersedes_active: false,
+            }
+        );
+    }
+
+    #[test]
+    fn stage_b_notepad_write_append_line_and_folder_save_parse_deterministically() {
+        use crate::config::{ApplicationsConfig, FolderConfigEntry};
+        use std::collections::BTreeMap;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let vca_testing = tmp.path().join("VCA Testing");
+        std::fs::create_dir_all(&vca_testing).unwrap();
+
+        let mut cfg = ApplicationsConfig {
+            applications: crate::config::built_in_app_defaults(),
+            folders: BTreeMap::new(),
+        };
+        cfg.folders.insert(
+            "vca testing".to_string(),
+            FolderConfigEntry {
+                display_name: "VCA Testing".to_string(),
+                path: vca_testing.clone(),
+                aliases: vec!["vca testing folder".to_string()],
+            },
+        );
+        let reg = ApplicationRegistry::from_config(&cfg, &BTreeMap::new());
+        let mut ctx = TaskContext::default();
+        ctx.active_app = Some("notepad".to_string());
+
+        // Sequence A: Write hello, this is Vishay.
+        assert_eq!(
+            DeterministicParser::parse("Write hello, this is Vishay.", false, &ctx, &reg, "chrome"),
+            ParsedIntent::Actions {
+                actions: vec![ActionKind::TypeText {
+                    text: "hello, this is Vishay.".to_string(),
+                    expected_app_id: Some("notepad".to_string()),
+                }],
+                supersedes_active: false,
+            }
+        );
+
+        // Sequence B: Write a second line saying VCA is my personal desktop assistant.
+        let ParsedIntent::Actions { actions, .. } = DeterministicParser::parse(
+            "Write a second line saying VCA is my personal desktop assistant.",
+            false,
+            &ctx,
+            &reg,
+            "chrome",
+        ) else {
+            panic!("expected deterministic append-line actions");
+        };
+        assert_eq!(actions.len(), 4);
+        assert!(matches!(actions[0], ActionKind::FocusApplication { .. }));
+        assert_eq!(
+            actions[1],
+            ActionKind::PressKey {
+                chord: KeyChord::parse("Ctrl+End").unwrap(),
+                expected_app_id: Some("notepad".to_string()),
+            }
+        );
+        assert_eq!(
+            actions[2],
+            ActionKind::PressKey {
+                chord: KeyChord::parse("Enter").unwrap(),
+                expected_app_id: Some("notepad".to_string()),
+            }
+        );
+        assert_eq!(
+            actions[3],
+            ActionKind::TypeText {
+                text: "VCA is my personal desktop assistant.".to_string(),
+                expected_app_id: Some("notepad".to_string()),
+            }
+        );
+
+        // Sequence C: Save it as VCA-test.txt in my VCA Testing folder.
+        let ParsedIntent::Actions {
+            actions: save_actions,
+            ..
+        } = DeterministicParser::parse(
+            "Save it as VCA-test.txt in my VCA Testing folder.",
+            false,
+            &ctx,
+            &reg,
+            "chrome",
+        )
+        else {
+            panic!("expected deterministic Save-As actions");
+        };
+        assert_eq!(
+            save_actions.last(),
+            Some(&ActionKind::VerifyFileSaved {
+                path: vca_testing.join("VCA-test.txt"),
+                timeout_ms: 4000,
+            })
+        );
+
+        // Unknown folder never invents fake directories.
+        assert!(matches!(
+            DeterministicParser::parse(
+                "Save it as VCA-test.txt in my NonExistent FolderXYZ folder.",
+                false,
+                &ctx,
+                &reg,
+                "chrome",
+            ),
+            ParsedIntent::NeedsClarification { .. }
+        ));
+    }
+
+    #[test]
+    fn stage_d_read_aloud_and_tts_controls_parse_deterministically() {
+        let reg = ApplicationRegistry::default();
+        let mut ctx = TaskContext::default();
+        ctx.active_app = Some("notepad".to_string());
+
+        assert_eq!(
+            DeterministicParser::parse("Read this aloud.", false, &ctx, &reg, "chrome"),
+            ParsedIntent::Actions {
+                actions: vec![ActionKind::ReadAloud { max_chars: 2500 }],
+                supersedes_active: false,
+            }
+        );
+        assert_eq!(
+            DeterministicParser::parse("Stop reading.", false, &ctx, &reg, "chrome"),
+            ParsedIntent::Actions {
+                actions: vec![ActionKind::ControlReadAloud {
+                    op: crate::execution::action::TtsControlOp::Stop,
+                }],
+                supersedes_active: false,
+            }
+        );
+        assert_eq!(
+            DeterministicParser::parse("Pause reading.", false, &ctx, &reg, "chrome"),
+            ParsedIntent::Actions {
+                actions: vec![ActionKind::ControlReadAloud {
+                    op: crate::execution::action::TtsControlOp::Pause,
+                }],
+                supersedes_active: false,
+            }
+        );
+        assert_eq!(
+            DeterministicParser::parse("Continue reading.", false, &ctx, &reg, "chrome"),
+            ParsedIntent::Actions {
+                actions: vec![ActionKind::ControlReadAloud {
+                    op: crate::execution::action::TtsControlOp::Resume,
+                }],
+                supersedes_active: false,
+            }
+        );
+    }
+
+    #[test]
+    fn stage_e_calculator_and_windows_settings_open_and_close_parse_deterministically() {
+        let cfg = crate::config::ApplicationsConfig {
+            applications: crate::config::built_in_app_defaults(),
+            folders: std::collections::BTreeMap::new(),
+        };
+        let reg = ApplicationRegistry::from_config(&cfg, &std::collections::BTreeMap::new());
+        let ctx = TaskContext::default();
+
+        for (phrase, expected) in [
+            (
+                "Open Calculator.",
+                ActionKind::OpenApplication {
+                    app_id: "calculator".to_string(),
+                    args: Vec::new(),
+                },
+            ),
+            (
+                "Close Calculator.",
+                ActionKind::CloseApplication {
+                    app_id: "calculator".to_string(),
+                },
+            ),
+            (
+                "Open Settings.",
+                ActionKind::OpenApplication {
+                    app_id: "settings".to_string(),
+                    args: Vec::new(),
+                },
+            ),
+            (
+                "Close Settings.",
+                ActionKind::CloseApplication {
+                    app_id: "settings".to_string(),
+                },
+            ),
+        ] {
+            assert_eq!(
+                DeterministicParser::parse(phrase, false, &ctx, &reg, "chrome"),
+                ParsedIntent::Actions {
+                    actions: vec![expected],
+                    supersedes_active: false,
+                },
+                "failed phrase={phrase}"
+            );
+        }
     }
 }

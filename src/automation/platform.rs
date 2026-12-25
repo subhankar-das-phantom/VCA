@@ -30,6 +30,40 @@ pub struct WindowQuery {
 }
 
 impl WindowQuery {
+    /// Returns `true` when `win` matches `self.process_names` (or is a Windows 10/11
+    /// `ApplicationFrameHost.exe` UWP container whose title matches `self.title_contains`).
+    pub fn matches_process_or_uwp_frame(&self, win: &WindowInfo) -> bool {
+        if !self.process_names.is_empty() {
+            if !win.process_name.trim().is_empty()
+                && self
+                    .process_names
+                    .iter()
+                    .any(|p| p.eq_ignore_ascii_case(&win.process_name))
+            {
+                return true;
+            }
+            if win
+                .process_name
+                .eq_ignore_ascii_case("ApplicationFrameHost.exe")
+                && !self.title_contains.is_empty()
+                && !win.title.trim().is_empty()
+            {
+                let title_lower = win.title.to_ascii_lowercase();
+                return self
+                    .title_contains
+                    .iter()
+                    .any(|t| title_lower.contains(&t.to_ascii_lowercase()));
+            }
+            return false;
+        }
+        let title_lower = win.title.to_ascii_lowercase();
+        !win.title.trim().is_empty()
+            && self
+                .title_contains
+                .iter()
+                .any(|t| title_lower.contains(&t.to_ascii_lowercase()))
+    }
+
     pub fn matches(&self, win: &WindowInfo) -> bool {
         if !win.is_visible {
             return false;
@@ -39,24 +73,7 @@ impl WindowQuery {
         {
             return true;
         }
-        let proc_lower = win.process_name.to_ascii_lowercase();
-        let proc_matched = self
-            .process_names
-            .iter()
-            .any(|p| p.eq_ignore_ascii_case(&proc_lower));
-
-        let title_lower = win.title.to_ascii_lowercase();
-        let title_matched = !win.title.trim().is_empty()
-            && self
-                .title_contains
-                .iter()
-                .any(|t| title_lower.contains(&t.to_ascii_lowercase()));
-
-        if !self.process_names.is_empty() {
-            proc_matched
-        } else {
-            title_matched
-        }
+        self.matches_process_or_uwp_frame(win)
     }
 }
 

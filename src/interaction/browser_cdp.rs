@@ -981,6 +981,17 @@ async fn click_backend_node(
     element: &BrowserElement,
     token: &TaskToken,
 ) -> Result<(f64, f64), InteractionError> {
+    check_interaction_token(token, "before CDP Page.bringToFront")?;
+    let _ = binding
+        .transport
+        .send_command(
+            Some(&binding.session_id),
+            "Page.bringToFront",
+            json!({}),
+            Some(token),
+            binding.timeout.min(std::time::Duration::from_millis(800)),
+        )
+        .await;
     scroll_into_view_best_effort(binding, element, token).await?;
     let (x, y) = compute_element_center(binding, element, token).await?;
 

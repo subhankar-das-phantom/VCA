@@ -52,6 +52,20 @@ executable = "notepad.exe"
 process_names = ["notepad.exe"]
 window_title_contains = ["Notepad"]
 
+[applications.calculator]
+display_name = "Calculator"
+aliases = ["calculator", "calc", "windows calculator"]
+executable = "calc.exe"
+process_names = ["CalculatorApp.exe", "calc.exe", "win32calc.exe"]
+window_title_contains = ["Calculator"]
+
+[applications.settings]
+display_name = "Windows Settings"
+aliases = ["settings", "windows settings", "system settings", "pc settings"]
+executable = "ms-settings:"
+process_names = ["SystemSettings.exe"]
+window_title_contains = ["Settings"]
+
 # Example user project folder registrations (update paths to match your machine):
 # [folders.bharat_billing]
 # display_name = "Bharat Billing"
