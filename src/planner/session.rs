@@ -79,6 +79,7 @@ pub struct VcaSession<P: PlatformAutomation> {
     pre_turn_target_snapshot: Option<(Option<String>, Option<InputTargetHint>, Option<String>)>,
     reasoning: Option<Arc<dyn ReasoningProvider>>,
     last_reasoning_telemetry: Option<ReasoningTelemetry>,
+    last_turn_was_incognito: bool,
     next_task_id: AtomicU64,
 }
 
@@ -100,6 +101,7 @@ impl<P: PlatformAutomation> VcaSession<P> {
             pre_turn_target_snapshot: None,
             reasoning: None,
             last_reasoning_telemetry: None,
+            last_turn_was_incognito: false,
             next_task_id: AtomicU64::new(1),
         }
     }
@@ -131,6 +133,7 @@ impl<P: PlatformAutomation> VcaSession<P> {
             pre_turn_target_snapshot: None,
             reasoning: None,
             last_reasoning_telemetry: None,
+            last_turn_was_incognito: false,
             next_task_id: AtomicU64::new(1),
         }
     }
@@ -196,6 +199,7 @@ impl<P: PlatformAutomation> VcaSession<P> {
         self.pending_confirmation = None;
         self.pending_target_clarification = None;
         self.last_authorized_workflow = None;
+        self.last_turn_was_incognito = false;
         self.workflows.clear_task_state();
         let _ = self.engine.take_last_extracted_content();
         self.context.clear_task_and_extracted_context();
@@ -703,14 +707,28 @@ impl<P: PlatformAutomation> VcaSession<P> {
                         titles.join(", ")
                     ));
                 }
-                let is_summarize_request = matches!(
+                let is_summarize_request =
+                    matches!(
+                        other,
+                        ParsedIntent::ReferenceRequest {
+                            kind: crate::intent::ReferenceKind::SummarizeLast
+                                | crate::intent::ReferenceKind::SummarizeActiveDocument
+                                | crate::intent::ReferenceKind::ShortenSummary,
+                            ..
+                        }
+                    ) || crate::intent::parser::is_summarize_utterance(effective_utterance);
+                let is_concise_summary = matches!(
                     other,
                     ParsedIntent::ReferenceRequest {
-                        kind: crate::intent::ReferenceKind::SummarizeLast
-                            | crate::intent::ReferenceKind::SummarizeActiveDocument,
+                        kind: crate::intent::ReferenceKind::ShortenSummary,
                         ..
                     }
-                );
+                ) || (is_summarize_request && {
+                    let lower = effective_utterance.trim().to_ascii_lowercase();
+                    lower.contains("shorter")
+                        || lower.contains("brief")
+                        || lower.contains("concise")
+                });
                 match ReferenceResolver::resolve_intent(
                     &other,
                     &self.context,
@@ -744,6 +762,9 @@ impl<P: PlatformAutomation> VcaSession<P> {
                             Err(early_result) => return early_result,
                         };
 
+                        if is_summarize_request {
+                            self.engine.set_suppress_read_tts(true);
+                        }
                         let mut report = self
                             .execute_planned_workflow_with_pinned(
                                 task_id,
@@ -753,8 +774,14 @@ impl<P: PlatformAutomation> VcaSession<P> {
                                 initial_pinned,
                             )
                             .await;
+                        self.engine.set_suppress_read_tts(false);
                         if is_summarize_request {
-                            self.append_local_summary_outcome_if_needed(&mut report, task_id);
+                            self.finalize_summary_outcome_if_needed(
+                                &mut report,
+                                task_id,
+                                is_concise_summary,
+                            )
+                            .await;
                         }
                         Ok(report)
                     }
@@ -1144,25 +1171,10 @@ impl<P: PlatformAutomation> VcaSession<P> {
             self.pending_target_clarification = None;
             self.pending_confirmation = None;
             if self.engine.take_last_read_was_incognito() {
+                self.last_turn_was_incognito = true;
                 self.context.last_extracted_content = None;
             } else if let Some(snapshot) = self.engine.take_last_extracted_content() {
                 self.context.last_extracted_content = Some(snapshot);
-            } else if let Some(short) = report.outcomes.iter().rev().find_map(|o| {
-                if o.is_completed()
-                    && let ActionKind::ReportContextSummary {
-                        source_label,
-                        summary,
-                    } = &o.record.kind
-                    && source_label.starts_with("concise ")
-                {
-                    Some(summary.clone())
-                } else {
-                    None
-                }
-            }) && let Some(ref mut snap) = self.context.last_extracted_content
-            {
-                snap.summary = short.clone();
-                snap.important_points = vec![short];
             }
             self.sync_verified_input_target_after_completion(&report);
             self.context
@@ -1235,6 +1247,7 @@ impl<P: PlatformAutomation> VcaSession<P> {
         initial_pinned: Option<PinnedWindowTarget>,
     ) -> TaskReport {
         self.last_authorized_workflow = None;
+        self.last_turn_was_incognito = false;
         let (mut plan, token) = self.workflows.begin_workflow(
             utterance,
             actions.clone(),
@@ -3060,20 +3073,51 @@ impl<P: PlatformAutomation> VcaSession<P> {
         {
             exact.clone()
         } else if windows.len() > 1 {
+            let selection_items: Vec<SelectionCandidate> = windows
+                .iter()
+                .take(8)
+                .enumerate()
+                .map(|(i, w)| {
+                    let label = if w.title.trim().is_empty() {
+                        w.process_name.clone()
+                    } else {
+                        w.title.trim().to_string()
+                    };
+                    SelectionCandidate {
+                        index: i + 1,
+                        label,
+                        hwnd: Some(w.hwnd),
+                        pid: Some(w.pid),
+                        app_id: Some(target_app.clone()),
+                        tab_id: None,
+                        url: None,
+                        result_index: None,
+                    }
+                })
+                .collect();
+            self.context.active_selection = Some(NumberedSelectionList {
+                kind: SelectionKind::Window,
+                items: selection_items,
+                created_at: Instant::now(),
+                ttl: Duration::from_secs(120),
+                generation: self.cancellation.current_generation(),
+            });
+            self.context.last_target_verification_failed = true;
             let titles: Vec<String> = windows
                 .iter()
                 .take(4)
-                .map(|w| {
+                .enumerate()
+                .map(|(i, w)| {
                     let t = w.title.trim();
                     if t.is_empty() {
-                        w.process_name.clone()
+                        format!("{}. {}", i + 1, w.process_name)
                     } else {
-                        format!("'{t}'")
+                        format!("{}. '{t}'", i + 1)
                     }
                 })
                 .collect();
             let msg = format!(
-                "Multiple {display_name} windows are open ({}); which window should I write in?",
+                "Multiple {display_name} windows are open ({}); say 'select 1', 'select 2', etc. to choose which window to write in.",
                 titles.join(", ")
             );
             self.state_machine
@@ -3226,7 +3270,12 @@ impl<P: PlatformAutomation> VcaSession<P> {
         None
     }
 
-    fn append_local_summary_outcome_if_needed(&self, report: &mut TaskReport, task_id: TaskId) {
+    async fn finalize_summary_outcome_if_needed(
+        &mut self,
+        report: &mut TaskReport,
+        task_id: TaskId,
+        concise: bool,
+    ) {
         if report.cancelled
             || report.blocked_reason.is_some()
             || report.confirmation_prompt.is_some()
@@ -3234,61 +3283,198 @@ impl<P: PlatformAutomation> VcaSession<P> {
         {
             return;
         }
-        let already_summarized = report
-            .outcomes
-            .iter()
-            .any(|o| matches!(o.record.kind, ActionKind::ReportContextSummary { .. }));
-        if already_summarized {
+
+        // Incognito privacy guard: NEVER send incognito text to Ollama or speak it aloud.
+        if self.last_turn_was_incognito {
+            let refusal = "Cannot summarize incognito window or tab content because incognito privacy protection is active.";
+            let source_label = "incognito tab".to_string();
+            if let Some(last) = report.outcomes.last_mut()
+                && matches!(last.record.kind, ActionKind::ReportContextSummary { .. })
+            {
+                last.record.kind = ActionKind::ReportContextSummary {
+                    source_label,
+                    summary: refusal.to_string(),
+                };
+                last.record.verification = crate::execution::action::VerificationStatus::Verified {
+                    detail: "incognito privacy protection prevented summarization".to_string(),
+                };
+                last.message = refusal.to_string();
+            } else {
+                let next_idx = report.outcomes.len() as u64 + 1;
+                let mut rec = crate::execution::action::ActionRecord::new(
+                    crate::execution::action::ActionId(next_idx),
+                    task_id,
+                    report.generation,
+                    ActionKind::ReportContextSummary {
+                        source_label,
+                        summary: refusal.to_string(),
+                    },
+                );
+                rec.transition(crate::execution::action::ExecutionLifecycle::Completed);
+                rec.verification = crate::execution::action::VerificationStatus::Verified {
+                    detail: "incognito privacy protection prevented summarization".to_string(),
+                };
+                report
+                    .outcomes
+                    .push(crate::execution::result::ActionOutcome {
+                        latencies: rec.timestamps.breakdown(),
+                        record: rec,
+                        message: refusal.to_string(),
+                    });
+            }
+            self.context
+                .record_action_outcome(refusal.to_string(), TaskHistoryStatus::Succeeded);
             return;
         }
-        let Some(ref snap) = self.context.last_extracted_content else {
+
+        let Some(snap) = self.context.last_extracted_content.clone() else {
             return;
         };
-        let summary_text =
-            if snap.sanitized_body.trim().is_empty() || snap.summary.trim().is_empty() {
+
+        let existing_report_summary = report.outcomes.last().and_then(|o| match &o.record.kind {
+            ActionKind::ReportContextSummary { summary, .. } if !summary.trim().is_empty() => {
+                Some(summary.trim().to_string())
+            }
+            _ => None,
+        });
+
+        let (final_summary, used_llm) = if snap.sanitized_body.trim().is_empty() {
+            (
                 format!(
                     "{} does not currently contain readable text to summarize.",
                     snap.source_label
-                )
-            } else if snap.important_points.len() > 1 {
-                let pts: Vec<&str> = snap
-                    .important_points
-                    .iter()
-                    .take(3)
-                    .map(|s| s.trim())
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                if pts.is_empty() {
-                    snap.summary.clone()
-                } else {
-                    pts.join("; ")
+                ),
+                false,
+            )
+        } else {
+            let mut llm_chosen: Option<String> = None;
+            if let Some(provider) = self.reasoning.clone()
+                && provider.is_enabled()
+            {
+                let tok = self.cancellation.begin_task(None);
+                let cfg = provider.config();
+                let timeout = Duration::from_millis(
+                    cfg.startup_timeout_ms
+                        .max(cfg.request_timeout_ms)
+                        .max(12_000),
+                );
+                if let Ok(llm_summary) = provider
+                    .summarize_text(
+                        &snap.source_label,
+                        &snap.sanitized_body,
+                        concise,
+                        &tok,
+                        timeout,
+                    )
+                    .await
+                {
+                    let llm_clean = llm_summary.trim().to_string();
+                    if !llm_clean.is_empty() {
+                        let chosen = if concise
+                            && !snap.summary.trim().is_empty()
+                            && llm_clean.len() > snap.summary.trim().len()
+                        {
+                            let fallback_short = existing_report_summary
+                                .as_deref()
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or(snap.summary.trim());
+                            if fallback_short.len() < llm_clean.len() {
+                                fallback_short.to_string()
+                            } else {
+                                llm_clean
+                            }
+                        } else {
+                            llm_clean
+                        };
+                        if let Some(ref mut stored) = self.context.last_extracted_content {
+                            stored.summary = chosen.clone();
+                        }
+                        llm_chosen = Some(chosen);
+                    }
                 }
-            } else {
-                snap.summary.clone()
-            };
+            }
 
-        let next_idx = report.outcomes.len() as u64 + 1;
-        let mut rec = crate::execution::action::ActionRecord::new(
-            crate::execution::action::ActionId(next_idx),
-            task_id,
-            report.generation,
-            ActionKind::ReportContextSummary {
-                source_label: snap.source_label.clone(),
-                summary: summary_text.clone(),
-            },
-        );
-        rec.transition(crate::execution::action::ExecutionLifecycle::Completed);
-        rec.verification = crate::execution::action::VerificationStatus::Verified {
-            detail: format!("local summary generated for {}", snap.source_label),
+            if let Some(chosen) = llm_chosen {
+                (chosen, true)
+            } else {
+                let fallback = if let Some(existing) = existing_report_summary {
+                    if concise && let Some(ref mut stored) = self.context.last_extracted_content {
+                        stored.summary = existing.clone();
+                    }
+                    existing
+                } else if snap.summary.trim().is_empty() {
+                    format!(
+                        "{} does not currently contain readable text to summarize.",
+                        snap.source_label
+                    )
+                } else if snap.important_points.len() > 1 {
+                    let pts: Vec<&str> = snap
+                        .important_points
+                        .iter()
+                        .take(3)
+                        .map(|s| s.trim())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    if pts.is_empty() {
+                        snap.summary.clone()
+                    } else {
+                        pts.join("; ")
+                    }
+                } else {
+                    snap.summary.clone()
+                };
+                (fallback, false)
+            }
         };
-        let msg = format!("Summary of {}: {}", snap.source_label, summary_text);
-        report
-            .outcomes
-            .push(crate::execution::result::ActionOutcome {
-                latencies: rec.timestamps.breakdown(),
-                record: rec,
-                message: msg,
-            });
+
+        let detail = if used_llm {
+            format!("local LLM summary generated for {}", snap.source_label)
+        } else {
+            format!("local summary generated for {}", snap.source_label)
+        };
+
+        let msg = if let Some(last) = report.outcomes.last_mut()
+            && let ActionKind::ReportContextSummary {
+                ref source_label,
+                ref mut summary,
+            } = last.record.kind
+        {
+            *summary = final_summary.clone();
+            let updated_msg = format!("Summary of {source_label}: {final_summary}");
+            last.message = updated_msg.clone();
+            last.record.verification =
+                crate::execution::action::VerificationStatus::Verified { detail };
+            updated_msg
+        } else {
+            let next_idx = report.outcomes.len() as u64 + 1;
+            let mut rec = crate::execution::action::ActionRecord::new(
+                crate::execution::action::ActionId(next_idx),
+                task_id,
+                report.generation,
+                ActionKind::ReportContextSummary {
+                    source_label: snap.source_label.clone(),
+                    summary: final_summary.clone(),
+                },
+            );
+            rec.transition(crate::execution::action::ExecutionLifecycle::Completed);
+            rec.verification = crate::execution::action::VerificationStatus::Verified { detail };
+            let new_msg = format!("Summary of {}: {}", snap.source_label, final_summary);
+            report
+                .outcomes
+                .push(crate::execution::result::ActionOutcome {
+                    latencies: rec.timestamps.breakdown(),
+                    record: rec,
+                    message: new_msg.clone(),
+                });
+            new_msg
+        };
+
+        self.context
+            .record_action_outcome(msg, TaskHistoryStatus::Succeeded);
+        if self.preferences.response_style != ResponseStyle::Silent && !self.last_turn_was_incognito
+        {
+            let _ = self.engine.speak_summary_text(&final_summary);
+        }
     }
 }
 

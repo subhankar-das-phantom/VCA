@@ -29,12 +29,17 @@ use vca::execution::cancellation::TaskToken;
 use vca::intent::parser::built_in_command_catalog;
 use vca::intent::{DeterministicParser, ParsedIntent};
 use vca::planner::VcaSession;
+use vca::reasoning::{
+    ReasoningConfig, ReasoningError, ReasoningFuture, ReasoningHealth, ReasoningProvider,
+    ReasoningRequest, ReasoningResponse,
+};
 use vca::speech::{LocalTtsController, TtsBackend, TtsPlaybackState, TtsStatusSnapshot};
 
 #[derive(Debug, Default)]
 struct NextGenUiaState {
     editable_hwnds: Vec<isize>,
     focus_hwnd: Option<isize>,
+    window_texts: BTreeMap<isize, Vec<String>>,
 }
 
 struct NextGenUia {
@@ -124,6 +129,23 @@ impl UiAutomationBackend for NextGenUia {
             })
             .collect())
     }
+
+    fn inspect_window_text(
+        &self,
+        hwnd: isize,
+        _max_chars: usize,
+        _options: &UiaSearchOptions,
+        _token: Option<&TaskToken>,
+    ) -> Result<Vec<String>, AutomationError> {
+        Ok(self
+            .state
+            .lock()
+            .unwrap()
+            .window_texts
+            .get(&hwnd)
+            .cloned()
+            .unwrap_or_default())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -210,6 +232,14 @@ impl NextGenPlatform {
     fn set_foreground(&self, hwnd: Option<isize>) {
         *self.foreground.lock().unwrap() = hwnd;
         self.uia_state.lock().unwrap().focus_hwnd = hwnd;
+    }
+
+    fn set_window_text(&self, hwnd: isize, lines: Vec<String>) {
+        self.uia_state
+            .lock()
+            .unwrap()
+            .window_texts
+            .insert(hwnd, lines);
     }
 
     fn remove_window(&self, hwnd: isize) {
@@ -1519,5 +1549,315 @@ fn build_identifier_is_populated_and_formatted() {
             build_profile(),
             build_date()
         )
+    );
+}
+
+struct MockSummarizingProvider {
+    config: ReasoningConfig,
+    calls: Mutex<Vec<(String, String, bool)>>,
+    normal_summary: String,
+    concise_summary: String,
+}
+
+impl MockSummarizingProvider {
+    fn new(normal_summary: &str, concise_summary: &str) -> Self {
+        Self {
+            config: ReasoningConfig {
+                enabled: true,
+                ..ReasoningConfig::default()
+            },
+            calls: Mutex::new(Vec::new()),
+            normal_summary: normal_summary.to_string(),
+            concise_summary: concise_summary.to_string(),
+        }
+    }
+}
+
+impl ReasoningProvider for MockSummarizingProvider {
+    fn config(&self) -> &ReasoningConfig {
+        &self.config
+    }
+
+    fn health(&self) -> ReasoningFuture<'_, ReasoningHealth> {
+        Box::pin(async {
+            ReasoningHealth {
+                available: true,
+                ready: true,
+                endpoint: Some("http://127.0.0.1:11434".to_string()),
+                model_path: None,
+                pid: None,
+                last_error: None,
+            }
+        })
+    }
+
+    fn warm_up<'a>(
+        &'a self,
+        _token: &'a TaskToken,
+    ) -> ReasoningFuture<'a, Result<(), ReasoningError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn propose_actions(
+        &self,
+        _request: ReasoningRequest,
+    ) -> ReasoningFuture<'_, Result<ReasoningResponse, ReasoningError>> {
+        Box::pin(async {
+            Err(ReasoningError::Disabled(
+                "action planning unused in summarize test".to_string(),
+            ))
+        })
+    }
+
+    fn summarize_text<'a>(
+        &'a self,
+        source_label: &'a str,
+        sanitized_text: &'a str,
+        concise: bool,
+        _token: &'a TaskToken,
+        _timeout: Duration,
+    ) -> ReasoningFuture<'a, Result<String, ReasoningError>> {
+        self.calls.lock().unwrap().push((
+            source_label.to_string(),
+            sanitized_text.to_string(),
+            concise,
+        ));
+        let out = if concise {
+            self.concise_summary.clone()
+        } else {
+            self.normal_summary.clone()
+        };
+        Box::pin(async move { Ok(out) })
+    }
+
+    fn shutdown(&self) -> ReasoningFuture<'_, Result<(), ReasoningError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+#[tokio::test]
+async fn summarize_window_and_page_uses_local_llm_without_raw_read_aloud() {
+    let platform = NextGenPlatform::new();
+    let note_hwnd = 701;
+    platform.add_window(
+        notepad_window(note_hwnd, 7701, "sprint-plan.txt - Notepad"),
+        true,
+        (100, 100, 900, 700),
+    );
+    platform.set_window_text(
+        note_hwnd,
+        vec![
+            "RAW LINE ONE: Quarterly migration checklist for the desktop voice agent.".to_string(),
+            "RAW LINE TWO: Audio latency dropped below 120ms after switching ring buffers."
+                .to_string(),
+            "RAW LINE THREE: UIA focus verification now blocks writes into wrong windows."
+                .to_string(),
+        ],
+    );
+    platform.set_foreground(Some(note_hwnd));
+
+    let tts_backend = Arc::new(MockTtsBackend::default());
+    let tts = Arc::new(LocalTtsController::with_backend(
+        Arc::clone(&tts_backend) as Arc<dyn TtsBackend>
+    ));
+
+    let llm_normal = "This note tracks the voice agent migration, noting lower audio latency and stricter UIA focus checks.";
+    let llm_concise = "Tracks voice agent migration, audio latency gains, and UIA focus checks.";
+    let provider = Arc::new(MockSummarizingProvider::new(llm_normal, llm_concise));
+
+    let mut session = VcaSession::new(
+        Arc::clone(&platform),
+        VcaConfig::default(),
+        build_registry(),
+    )
+    .with_reasoning(Arc::clone(&provider) as Arc<dyn ReasoningProvider>);
+    session.engine.set_tts(Some(tts));
+
+    // 1. "Summarize this window." uses local LLM without speaking raw text aloud.
+    let rep = session
+        .handle_utterance("Summarize this window.")
+        .await
+        .expect("summarize window should succeed");
+    assert!(rep.outcomes.iter().all(|o| o.is_completed()));
+
+    {
+        let calls = provider.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1, "summarize_text must be called once");
+        assert!(
+            calls[0].0.contains("sprint-plan.txt"),
+            "source_label should identify window: {}",
+            calls[0].0
+        );
+        assert!(calls[0].1.contains("Quarterly migration checklist"));
+        assert!(!calls[0].2, "initial summary must pass concise=false");
+    }
+
+    let last_outcome = rep.outcomes.last().expect("expected summary outcome");
+    assert!(
+        last_outcome.message.starts_with("Summary of "),
+        "last outcome must be a summary, got: {}",
+        last_outcome.message
+    );
+    assert!(
+        last_outcome.message.contains(llm_normal),
+        "last outcome must contain LLM summary, got: {}",
+        last_outcome.message
+    );
+    assert!(
+        !last_outcome.message.starts_with("Read "),
+        "last outcome must not be raw Read N chars, got: {}",
+        last_outcome.message
+    );
+
+    let snap = session
+        .context
+        .last_extracted_content
+        .as_ref()
+        .expect("last_extracted_content must be stored");
+    assert_eq!(snap.summary, llm_normal);
+    assert!(
+        !snap.important_points.is_empty(),
+        "important_points must be preserved for Copy the important points"
+    );
+
+    {
+        let spoken = tts_backend.spoken.lock().unwrap();
+        assert_eq!(
+            spoken.len(),
+            1,
+            "only the concise LLM summary should be spoken aloud, got: {spoken:?}"
+        );
+        assert_eq!(spoken[0], llm_normal);
+        assert!(
+            !spoken[0].contains("RAW LINE ONE"),
+            "raw window text must NOT be spoken during summarization"
+        );
+    }
+
+    // 2. "Make it shorter." calls summarize_text with concise=true and returns shorter summary.
+    let short_rep = session
+        .handle_utterance("Make it shorter.")
+        .await
+        .expect("shorten summary should succeed");
+    assert!(short_rep.outcomes.iter().all(|o| o.is_completed()));
+    {
+        let calls = provider.calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert!(calls[1].2, "Make it shorter must pass concise=true");
+    }
+    let short_last = short_rep.outcomes.last().expect("expected short outcome");
+    assert!(
+        short_last.message.contains(llm_concise),
+        "short outcome must contain concise LLM summary, got: {}",
+        short_last.message
+    );
+    assert!(
+        llm_concise.len() < llm_normal.len(),
+        "test invariant: concise summary shorter than normal summary"
+    );
+    assert_eq!(
+        session
+            .context
+            .last_extracted_content
+            .as_ref()
+            .unwrap()
+            .summary,
+        llm_concise
+    );
+    {
+        let spoken = tts_backend.spoken.lock().unwrap();
+        assert_eq!(spoken.len(), 2);
+        assert_eq!(spoken[1], llm_concise);
+    }
+
+    // 3. "Read the active window." still reads raw window text aloud as before!
+    let read_rep = session
+        .handle_utterance("Read the active window.")
+        .await
+        .expect("read active window should succeed");
+    assert!(read_rep.outcomes.iter().all(|o| o.is_completed()));
+    assert_eq!(
+        provider.calls.lock().unwrap().len(),
+        2,
+        "Read the active window must not call summarize_text"
+    );
+    {
+        let spoken = tts_backend.spoken.lock().unwrap();
+        assert_eq!(spoken.len(), 3, "expected raw read-aloud TTS entry");
+        assert!(
+            spoken[2].contains("RAW LINE ONE"),
+            "Read the active window must still speak raw window text, got: {}",
+            spoken[2]
+        );
+    }
+}
+
+#[tokio::test]
+async fn multi_window_write_populates_numbered_selection_for_select_two() {
+    let platform = NextGenPlatform::new();
+    platform.add_window(
+        notepad_window(801, 8801, "Untitled - Notepad"),
+        true,
+        (0, 0, 600, 500),
+    );
+    platform.add_window(
+        notepad_window(802, 8802, "*VCA notes - Notepad"),
+        true,
+        (100, 100, 700, 600),
+    );
+    platform.add_window(
+        notepad_window(803, 8803, "Scratch - Notepad"),
+        true,
+        (200, 200, 800, 700),
+    );
+    platform.set_foreground(Some(801));
+
+    let mut session = VcaSession::new(
+        Arc::clone(&platform),
+        VcaConfig::default(),
+        build_registry(),
+    );
+    session.context.active_app = Some("notepad".to_string());
+
+    let err = session
+        .handle_utterance("Write in it, hello from test")
+        .await
+        .expect_err("3 open Notepad windows without pinned hwnd must ask numbered clarification");
+    assert!(
+        err.contains("1. ") && err.contains("2. ") && err.contains("3. "),
+        "clarification must number all windows, got: {err}"
+    );
+    assert!(
+        err.contains("select 1"),
+        "clarification must instruct 'select 1', got: {err}"
+    );
+
+    let sel = session
+        .context
+        .active_selection
+        .as_ref()
+        .expect("active_selection must be populated");
+    assert_eq!(sel.kind, SelectionKind::Window);
+    assert_eq!(sel.items.len(), 3);
+    assert_eq!(sel.items[1].hwnd, Some(802));
+    assert!(session.context.last_target_verification_failed);
+    assert!(
+        platform.typed_texts().is_empty(),
+        "must not type into any window while ambiguous"
+    );
+
+    // "Select two." immediately focuses window #2 cleanly.
+    let sel_rep = session
+        .handle_utterance("Select two.")
+        .await
+        .expect("Select two. should succeed");
+    assert!(
+        sel_rep.outcomes.iter().all(|o| o.is_completed()),
+        "Select two. outcomes should complete: {sel_rep:#?}"
+    );
+    assert_eq!(
+        platform.foreground_window().unwrap().unwrap().hwnd,
+        802,
+        "Select two. must focus window #2"
     );
 }

@@ -594,8 +594,6 @@ fn parse_single_clause(
             | "what does this window show"
             | "explain what this window is showing"
             | "explain what this application is showing"
-            | "summarize this window"
-            | "summarize active window"
     ) {
         return Some(vec![ActionKind::ReadActiveWindow {
             max_chars: 4000,
@@ -2004,6 +2002,22 @@ fn try_parse_context_or_reference(
             | "summarize active document"
             | "summarize my document"
             | "summarize the text"
+            | "summarize this window"
+            | "summarize active window"
+            | "summarize the window"
+            | "summarize the active window"
+            | "summarize current window"
+            | "summarize what is in this window"
+            | "summarize what's in this window"
+            | "summarize whats in this window"
+            | "summarize my screen"
+            | "summarize the screen"
+            | "summarize what is on my screen"
+            | "summarize what's on my screen"
+            | "summarize whats on my screen"
+            | "give me a summary of this window"
+            | "give me a summary of the window"
+            | "give me a summary of this document"
     ) {
         return Some(ParsedIntent::ReferenceRequest {
             kind: ReferenceKind::SummarizeActiveDocument,
@@ -4000,6 +4014,61 @@ fn normalize_command(raw: &str) -> String {
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// Returns true if the normalized utterance asks to summarize the active page/window/document
+/// (even when fast-path parsed directly into `ReadPage` or `ReadActiveWindow`).
+pub fn is_summarize_utterance(raw: &str) -> bool {
+    let stripped = strip_polite_prefixes(raw.trim());
+    let norm = normalize_command(stripped);
+    if norm.is_empty() {
+        return false;
+    }
+    if norm.starts_with("summarize it in ") || norm.starts_with("summarize this in ") {
+        return false;
+    }
+    if matches!(
+        norm.as_str(),
+        "summarize page"
+            | "summarize the page"
+            | "summarize this page"
+            | "summarize current page"
+            | "summarize this window"
+            | "summarize active window"
+            | "summarize the window"
+            | "summarize the active window"
+            | "summarize current window"
+            | "summarize it"
+            | "summarize that"
+            | "summarize this"
+            | "summarize the content"
+            | "summarize this document"
+            | "summarize the document"
+            | "summarize active document"
+            | "summarize my document"
+            | "summarize the text"
+            | "summarize my screen"
+            | "summarize the screen"
+            | "summarize what is on my screen"
+            | "summarize what's on my screen"
+            | "summarize whats on my screen"
+            | "summarize what is in this window"
+            | "summarize what's in this window"
+            | "summarize whats in this window"
+            | "give me a summary"
+            | "give me a summary of this window"
+            | "give me a summary of the window"
+            | "give me a summary of this document"
+            | "give me a summary of the document"
+            | "give me a summary of this page"
+            | "give me a summary of the page"
+            | "what is the summary"
+            | "whats the summary"
+            | "what's the summary"
+    ) {
+        return true;
+    }
+    norm.starts_with("summarize ")
 }
 
 /// Normalizes common local-STT phonetic mishearings of AI destination names
@@ -7592,5 +7661,52 @@ mod tests {
         assert!(format_command_catalog(Some("dictation")).contains("Delete last word"));
         assert!(!format_command_catalog(Some("window")).contains("Browser:"));
         assert!(format_command_catalog(Some("nonexistent")).contains("Available categories:"));
+    }
+
+    #[test]
+    fn summarize_window_and_screen_phrases_route_to_summarize_active_document_and_helper() {
+        let reg = test_registry();
+        let ctx = TaskContext::default();
+
+        for phrase in [
+            "Summarize this window",
+            "Summarize active window",
+            "Summarize the active window",
+            "Summarize what is on my screen",
+            "Summarize what's in this window",
+            "Give me a summary of this window",
+            "Give me a summary of this document",
+        ] {
+            assert!(
+                matches!(
+                    DeterministicParser::parse(phrase, false, &ctx, &reg, "chrome"),
+                    ParsedIntent::ReferenceRequest {
+                        kind: ReferenceKind::SummarizeActiveDocument,
+                        ..
+                    }
+                ),
+                "expected SummarizeActiveDocument for phrase='{phrase}'"
+            );
+            assert!(
+                is_summarize_utterance(phrase),
+                "expected is_summarize_utterance=true for phrase='{phrase}'"
+            );
+        }
+
+        // Fast-path page summarization stays ReadPage while helper flags summarize intent.
+        assert_eq!(
+            DeterministicParser::parse("Summarize this page", false, &ctx, &reg, "chrome"),
+            ParsedIntent::Actions {
+                actions: vec![ActionKind::ReadPage { max_chars: 4000 }],
+                supersedes_active: false,
+            }
+        );
+        assert!(is_summarize_utterance("Summarize this page"));
+        assert!(is_summarize_utterance("Please summarize this window."));
+
+        // Non-summarize commands and summarize-in-app commands return false.
+        assert!(!is_summarize_utterance("Read the active window"));
+        assert!(!is_summarize_utterance("Summarize it in Notepad"));
+        assert!(!is_summarize_utterance("Summarize this in Notepad"));
     }
 }

@@ -149,5 +149,23 @@ pub trait ReasoningProvider: Send + Sync {
         request: ReasoningRequest,
     ) -> ReasoningFuture<'_, Result<ReasoningResponse, ReasoningError>>;
 
+    /// Generates a concise plain-text local summary of already-sanitized, untrusted passive text.
+    /// Never executes actions or returns tool proposals. Defaults to `Disabled` for providers/mocks
+    /// that only implement action planning.
+    fn summarize_text<'a>(
+        &'a self,
+        _source_label: &'a str,
+        _sanitized_text: &'a str,
+        _concise: bool,
+        _token: &'a TaskToken,
+        _timeout: Duration,
+    ) -> ReasoningFuture<'a, Result<String, ReasoningError>> {
+        Box::pin(async {
+            Err(ReasoningError::Disabled(
+                "local summarization is not implemented by this reasoning provider".to_string(),
+            ))
+        })
+    }
+
     fn shutdown(&self) -> ReasoningFuture<'_, Result<(), ReasoningError>>;
 }
