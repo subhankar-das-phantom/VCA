@@ -220,11 +220,11 @@ Run these against `interactive` (with `[reasoning] enabled = true`) to verify `S
 ## 5. Automated Verification & Benchmark Suite
 
 ```powershell
-# Full offline unit + integration suite (482 passed, 0 failed, 16 opt-in ignored tests across 27 targets)
+# Full offline unit + integration suite (495 passed, 0 failed, 17 ignored across 28 targets; 324 unit tests in src/lib.rs)
 node --check extension\background.js
 cargo fmt --all -- --check
 cargo clippy --all-targets -j 2 -- -D warnings
-cargo test -j 2
+cargo test -j 2 -- --test-threads=1
 
 # Targeted Cycle 5 telemetry, conversation, resilience, privacy, sustained soak & security suites
 cargo test -j 2 --test cycle5_conversation_and_compat_tests --test cycle5_resilience_tests --test cycle5_stability_tests --test cycle4_e2e_workflow_tests --test phase7_runtime_ui_tests --test phase8_security_audit_tests --test chrome_bridge_tests --test speech_tests
@@ -238,7 +238,10 @@ cargo test -j 2 --test cycle5_conversation_and_compat_tests --test cycle5_resili
 .\target\release\vca.exe --config config/local.toml reasoning-bench --iterations 2 | Out-String
 .\target\release\vca.exe unified-bench --iterations 50 | Out-String
 
-# Non-interactive sequential live Windows 11 integration tests (15/15 passed; excludes human-keypress PTT test)
+# Live Windows 11 Calculator, Settings & offline SAPI 5 TTS check (PASS, 1.69s)
+cargo test -j 2 --test windows_integration live_real_world_calculator_settings_and_sapi_tts -- --ignored --nocapture
+
+# Non-interactive sequential live Windows 11 integration tests (excludes human-keypress PTT test)
 cargo test -j 2 --test windows_integration -- --ignored --test-threads=1 --skip live_physical_ptt_to_transcript_workflow --nocapture
 
 # Interactive human Push-to-Talk microphone verification (run manually and press Ctrl+Space within 10s)

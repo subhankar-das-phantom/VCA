@@ -285,3 +285,40 @@ Persistent engineering log maintained across autonomous evolution cycles on host
 1. **Manual Interactive Human PTT Acceptance (`live_physical_ptt_to_transcript_workflow`):** Automated suites verify WAV->Parakeet (`281.0 ms` total) and mocked PTT coordination (`11/11` `speech_tests`), while physical `Ctrl+Space` human voice sessions require live interactive operator execution.
 2. **Small-Model Reasoning Variance (`q35-2b-igpu:latest`):** Exact match on the 52-case suite fluctuated between `76.9%` (`40/52`) and `86.5%` (`45/52`) below the `90%` stretch goal (`ambiguous_apps`, `contextual_correction`, `multi_action`), while `Rust pipeline safety` remained `52/52 (100.0%)`.
 3. **Optional Post-Beta Extensions:** Multi-tab background SPA focus & Memory Saver discarded tabs in Chrome, optional local Windows SAPI TTS speech output (`local_tts_enabled`), user-enabled `"Allow in Incognito"` extension flag for incognito DOM reads, and future Linux backend (`post-v0.1.0`).
+
+---
+
+## Real-World Usability Bug-Fix Cycle (Stages A–F)
+
+Resolved the 10 real-world defects captured during the first live testing session (documented in full in `docs/USER_ACCEPTANCE_TESTING.md`), keeping changes local-only and fail-closed:
+
+- **Stage A — Active Context, Safety & Wrong-App Guard (`src/conversation/context.rs`, `src/intent/parser.rs`, `src/planner/session.rs`, `src/resolver/reference.rs`, `src/execution/action.rs`, `src/execution/workflow.rs`, `src/execution/engine.rs`):** Tracked `effective_live_app` / `effective_live_window` and `is_unrelated_non_vca_foreground` to prevent fallback typing into Chrome after failed Notepad writes; added `ActionKind::InspectOpenContext` for `"What's currently open?"` and `ReferenceKind::SummarizeActiveDocument` for `"Summarize this."`.
+- **Stage B — Notepad Multi-Step Write, Save-As & Clean UIA Readback (`src/automation/windows/uia.rs`, `src/safety/policy.rs`, `src/execution/engine.rs`):** Separated document vs. fallback UIA snippets, skipped chrome containers/caption buttons/status-bar metadata IDs, added `QuarantinedText::as_readable_body()` for benign HTML entity decoding strictly on human display/TTS output (never LLM prompts or execution), hardened Save-As settle/verification (`VerifyFileSaved`), and preserved multi-window ambiguity refusal.
+- **Stage C — Chrome Tabs, Navigation, Focus & Search Discovery (`extension/background.js`, `src/browser/targets.rs`, `src/browser/navigation.rs`, `src/browser/discovery.rs`, `src/interaction/browser_cdp.rs`, `src/interaction/resolver.rs`):** Allowed `about:blank` in `isInternalUrl`, focused target windows on `chrome.tabs.create` / `Target.activateTarget`, added `Page.bringToFront` before click, retried `Page.getNavigationHistory` after `Page.enable`, added `match_tabs_by_tokens`, treated `<input role="combobox">` / `<textarea role="combobox">` as editable, and included `"bar"` in edit/value token hints.
+- **Stage D — Offline Windows SAPI 5 TTS & UWP App Support (`src/speech/tts.rs`, `src/speech/mod.rs`, `Cargo.toml`, `src/config/schema.rs`, `config/applications.example.toml`, `src/automation/platform.rs`, `src/automation/windows/window.rs`, `src/automation/readiness.rs`):** Added offline COM STA `WindowsSapiBackend` (`LocalTtsController`, `SPF_ASYNC | SPF_PURGEBEFORESPEAK | SPF_IS_NOT_XML`) with `ReadAloud` / `ControlReadAloud` and auto-stop on PTT/cancel/shutdown; registered Calculator and Windows Settings with shared `WindowQuery::matches_process_or_uwp_frame`.
+- **Stage E — Pipeline Stage Clarity in Win32 GUI (`src/runtime/mod.rs`, `src/ui/win32_gui.rs`):** Added `RuntimeSnapshot::selected_target`, `pipeline_stage`, and `classify_failed_pipeline_stage`, rendered via `format_hero_status_line` / `format_pipeline_summary_line` to separate `STT OK` from downstream resolution, policy, timeout, or execution failures.
+- **Stage F — Docs, UAT Checklist & 4 Pre-Commit Security-Audit Fixes (`docs/USER_ACCEPTANCE_TESTING.md`, `docs/TESTING_PROMPTS.md`, `src/execution/engine.rs`, `src/speech/tts.rs`, `tests/unified_integration_tests.rs`, `tests/windows_integration.rs`):**
+  1. Added `ReadAloud` incognito guard.
+  2. Added `is_active_tab_incognito` check in `extract_active_target_quarantined` and `(Incognito)`/`(InPrivate)` title redaction in `InspectOpenContext`.
+  3. Updated `summarize_quarantined_content` to strip `vca_untrusted_data` markers and trailing injection instructions while keeping the clean prefix.
+  4. Added explicit `drop(state)` before `CoUninitialize()` in `src/speech/tts.rs`.
+
+### Exact Final Verification Results (Stages A–F)
+
+- `cargo fmt --all -- --check`: **PASS (`0`)**
+- `node --check extension\background.js`: **PASS (`0`)**
+- `cargo clippy --all-targets -j 2 -- -D warnings`: **PASS (`0`, 0 warnings)**
+- `cargo test -j 2 -- --test-threads=1`: **`495 passed, 0 failed, 17 ignored`** across `28` targets (`324` unit tests in `src/lib.rs`, all `17` ignored live tests in `tests/windows_integration.rs`)
+- **Release build (`cargo build --release -j 2 --target-dir target/release_check`):** **PASS (`0`)**, built separately because installed `C:\Users\subha\AppData\Local\Programs\VCA\vca.exe` (PID `13612`) was running. Artifacts: `vca.exe` = `13,852,672` bytes, `vca_setup.exe` = `852,992` bytes.
+- **Live Windows 11 Tests:**
+  - `live_real_world_calculator_settings_and_sapi_tts`: **PASS (`1.69s`)** — `[LIVE TTS] SAPI 5 offline playback lifecycle verified (32 chars)`
+  - `live_phase5_chrome_cdp_navigation_discovery_input_and_quarantine`: **PASS (`1.75s`)** — `Clicked 'Search button' at (319.4, 90.4)`, DOM `clicked:hello live cdp`
+  - `live_cycle1_desktop_inspection_window_layout_and_runtime_cancel`: **PASS (`0.76s`)** — pure document snippets `["VCA is my personal desktop assistant.", "I am testing its ability to understand windows.", "This is a local test document."]`, zero status-bar noise
+  - `live_cycle4_chrome_rich_fixture_spa_ambiguous_and_incognito_isolation`: **PASS (`2.27s`)**
+  - `live_launch_wait_focus_type_and_close_notepad_and_open_folder`: **FAIL (`1.61s`, `tests/windows_integration.rs:119`)** — focus guard fired on 4 pre-existing Notepad windows, then follow-up `"Type the prompt"` did not return `ExecutionLifecycle::Failed`
+  - `live_physical_ptt_to_transcript_workflow`: **Pending** (requires interactive human microphone + `Ctrl+Space` keypress)
+
+### Remaining Manual Items
+1. Run `live_physical_ptt_to_transcript_workflow` and the manual checklist in `docs/USER_ACCEPTANCE_TESTING.md` with human speech + `Ctrl+Space`.
+2. Close installed `C:\Users\subha\AppData\Local\Programs\VCA\vca.exe` (PID `13612`) and update the installed binary from the verified release build (`target/release_check` / rebuild `target/release`).
+3. Follow up on `live_launch_wait_focus_type_and_close_notepad_and_open_folder` failure at `tests/windows_integration.rs:119` (follow-up `"Type the prompt"` return lifecycle after multi-window focus guard).
