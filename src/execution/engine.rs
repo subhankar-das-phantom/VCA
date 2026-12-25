@@ -9,10 +9,13 @@ use crate::automation::platform::{
 use crate::automation::readiness::WindowReadinessTracker;
 use crate::browser::{BrowserController, BrowserError, BrowserKind, validate_navigation_url};
 use crate::config::{GeneralConfig, SafetyConfig};
-use crate::conversation::{AiDestination, ExtractedContentSnapshot};
+use crate::conversation::{
+    AiDestination, ExtractedContentSnapshot, NumberedSelectionList, SelectionCandidate, UndoEntry,
+};
 use crate::execution::action::{
-    ActionId, ActionKind, ActionRecord, ExecutionLifecycle, KeyChord, KeyCode, TaskId,
-    TtsControlOp, VerificationStatus, WindowLayoutOp,
+    ActionId, ActionKind, ActionRecord, DictationEditOp, ExecutionLifecycle, KeyChord, KeyCode,
+    Modifier, MonitorDirection, SelectionKind, TaskId, TtsControlOp, VerificationStatus,
+    WindowLayoutOp,
 };
 use crate::execution::cancellation::{CancellationController, TaskToken};
 use crate::execution::result::{ActionOutcome, ExecutionError, TaskReport};
@@ -27,8 +30,8 @@ use crate::safety::{
 };
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 /// Stable window identity captured during a workflow (`WaitForWindow` / `FocusApplication`)
 /// and revalidated before any subsequent UIA or keyboard input action.
@@ -93,11 +96,17 @@ pub struct ExecutionEngine<P: PlatformAutomation> {
     tts: Option<Arc<crate::speech::LocalTtsController>>,
     next_action_id: AtomicU64,
     last_extracted_content: std::sync::Mutex<Option<ExtractedContentSnapshot>>,
-    last_read_was_incognito: std::sync::atomic::AtomicBool,
+    last_read_was_incognito: AtomicBool,
+    clipboard_history_enabled: AtomicBool,
+    last_clipboard_text: std::sync::Mutex<Option<String>>,
+    pending_undo_entries: std::sync::Mutex<Vec<UndoEntry>>,
+    pending_selection: std::sync::Mutex<Option<NumberedSelectionList>>,
+    reading_section_offset: AtomicUsize,
 }
 
 impl<P: PlatformAutomation> ExecutionEngine<P> {
     pub fn new(platform: Arc<P>, general: GeneralConfig, safety: SafetyConfig) -> Self {
+        let clip_enabled = general.clipboard_history_enabled;
         Self {
             platform,
             general,
@@ -106,7 +115,12 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
             tts: None,
             next_action_id: AtomicU64::new(1),
             last_extracted_content: std::sync::Mutex::new(None),
-            last_read_was_incognito: std::sync::atomic::AtomicBool::new(false),
+            last_read_was_incognito: AtomicBool::new(false),
+            clipboard_history_enabled: AtomicBool::new(clip_enabled),
+            last_clipboard_text: std::sync::Mutex::new(None),
+            pending_undo_entries: std::sync::Mutex::new(Vec::new()),
+            pending_selection: std::sync::Mutex::new(None),
+            reading_section_offset: AtomicUsize::new(0),
         }
     }
 
@@ -116,6 +130,7 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
         safety: SafetyConfig,
         browser: Arc<BrowserController>,
     ) -> Self {
+        let clip_enabled = general.clipboard_history_enabled;
         Self {
             platform,
             general,
@@ -124,8 +139,61 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
             tts: None,
             next_action_id: AtomicU64::new(1),
             last_extracted_content: std::sync::Mutex::new(None),
-            last_read_was_incognito: std::sync::atomic::AtomicBool::new(false),
+            last_read_was_incognito: AtomicBool::new(false),
+            clipboard_history_enabled: AtomicBool::new(clip_enabled),
+            last_clipboard_text: std::sync::Mutex::new(None),
+            pending_undo_entries: std::sync::Mutex::new(Vec::new()),
+            pending_selection: std::sync::Mutex::new(None),
+            reading_section_offset: AtomicUsize::new(0),
         }
+    }
+
+    pub fn set_clipboard_history_enabled(&self, enabled: bool) {
+        self.clipboard_history_enabled
+            .store(enabled, Ordering::Relaxed);
+        if !enabled && let Ok(mut slot) = self.last_clipboard_text.lock() {
+            *slot = None;
+        }
+    }
+
+    pub fn clipboard_history_enabled(&self) -> bool {
+        self.clipboard_history_enabled.load(Ordering::Relaxed)
+    }
+
+    pub fn take_last_clipboard_text(&self) -> Option<String> {
+        self.last_clipboard_text
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take())
+    }
+
+    pub fn drain_pending_undo_entries(&self) -> Vec<UndoEntry> {
+        self.pending_undo_entries
+            .lock()
+            .ok()
+            .map(|mut slot| std::mem::take(&mut *slot))
+            .unwrap_or_default()
+    }
+
+    pub fn push_undo_entry(&self, entry: UndoEntry) {
+        if let Ok(mut slot) = self.pending_undo_entries.lock() {
+            slot.push(entry);
+        }
+    }
+
+    pub fn take_pending_selection(&self) -> Option<NumberedSelectionList> {
+        self.pending_selection
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take())
+    }
+
+    pub fn set_reading_section_offset(&self, offset: usize) {
+        self.reading_section_offset.store(offset, Ordering::Relaxed);
+    }
+
+    pub fn reading_section_offset(&self) -> usize {
+        self.reading_section_offset.load(Ordering::Relaxed)
     }
 
     pub fn with_tts(mut self, tts: Arc<crate::speech::LocalTtsController>) -> Self {
@@ -1088,8 +1156,31 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                     }
                 };
 
+                let prev_fg = self
+                    .platform
+                    .foreground_window()
+                    .ok()
+                    .flatten()
+                    .filter(|w| {
+                        w.hwnd != found.hwnd
+                            && w.pid != std::process::id()
+                            && !crate::interaction::coordinator::is_vca_process(&w.process_name)
+                    });
                 let focused = match self.platform.focus_window(found.hwnd) {
-                    Ok(w) => w,
+                    Ok(w) => {
+                        if let Some(prev) = prev_fg {
+                            self.push_undo_entry(UndoEntry::RestoreWindowFocus {
+                                hwnd: prev.hwnd,
+                                app_id: None,
+                                title_hint: if prev.title.trim().is_empty() {
+                                    prev.process_name
+                                } else {
+                                    prev.title.trim().to_string()
+                                },
+                            });
+                        }
+                        w
+                    }
                     Err(_) if nm_browser_active => {
                         let now = Instant::now();
                         record.timestamps.native_api_returned_at = Some(now);
@@ -1408,10 +1499,24 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                     .ok_or_else(|| AutomationError::ApplicationNotFound(browser_id.clone()))?;
                 self.ensure_cdp_or_refuse_duplicate_browser(bc, kind, registry, token)
                     .await?;
+                let prev_tab = bc
+                    .active_cdp_binding()
+                    .await
+                    .ok()
+                    .map(|(_, _, target, _, _)| (target.target_id, target.title));
                 let res = bc
                     .switch_tab(kind, query, registry, token)
                     .await
                     .map_err(map_browser_err)?;
+                if let Some((tab_id, title)) = prev_tab
+                    && res.tab.as_ref().is_some_and(|t| t.tab_id != tab_id)
+                {
+                    self.push_undo_entry(UndoEntry::SwitchBackTab {
+                        browser_id: browser_id.clone(),
+                        tab_id,
+                        title,
+                    });
+                }
                 let is_nm = bc.transport_kind().await
                     == Some(crate::browser::BrowserTransportKind::NativeMessagingExtension);
                 if bc.allows_managed_launch() || is_nm {
@@ -1434,10 +1539,24 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                     .ok_or_else(|| AutomationError::ApplicationNotFound(browser_id.clone()))?;
                 self.ensure_cdp_or_refuse_duplicate_browser(bc, kind, registry, token)
                     .await?;
+                let prev_tab = bc
+                    .active_cdp_binding()
+                    .await
+                    .ok()
+                    .map(|(_, _, target, _, _)| (target.target_id, target.title));
                 let res = bc
                     .switch_to_other_tab(kind, registry, token)
                     .await
                     .map_err(map_browser_err)?;
+                if let Some((tab_id, title)) = prev_tab
+                    && res.tab.as_ref().is_some_and(|t| t.tab_id != tab_id)
+                {
+                    self.push_undo_entry(UndoEntry::SwitchBackTab {
+                        browser_id: browser_id.clone(),
+                        tab_id,
+                        title,
+                    });
+                }
                 let is_nm = bc.transport_kind().await
                     == Some(crate::browser::BrowserTransportKind::NativeMessagingExtension);
                 if bc.allows_managed_launch() || is_nm {
@@ -1867,13 +1986,39 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                 {
                     self.verify_browser_foreground_guard(bc, target_app_id.as_deref(), registry)
                         .await?;
-                } else {
-                    let expected = self.resolve_expected_query(target_app_id.as_deref(), registry);
-                    if self.general.verify_foreground_before_typing && expected.is_some() {
-                        let _ = EditableControlValidator::verify_foreground_window(
-                            self.platform.as_ref(),
-                            expected.as_ref(),
+                } else if let Some(app_id) = target_app_id.as_deref() {
+                    let pinned_ref = pinned_target.and_then(|s| s.as_mut());
+                    let has_matching_pin = pinned_ref
+                        .as_deref()
+                        .is_some_and(|p| p.matches_expected_app(Some(app_id)));
+                    if has_matching_pin {
+                        let expected = self.resolve_expected_query_with_pinned(
+                            target_app_id.as_deref(),
+                            pinned_ref,
+                            registry,
                         )?;
+                        if self.general.verify_foreground_before_typing && expected.is_some() {
+                            let _ = EditableControlValidator::verify_foreground_window(
+                                self.platform.as_ref(),
+                                expected.as_ref(),
+                            )?;
+                        }
+                    } else {
+                        if let Some(app) = registry.resolve_app(app_id) {
+                            let query = app.to_window_query(None);
+                            // CRITICAL P0 FIX: never enter dictation targeting an ambiguous window
+                            // (e.g., multiple open Notepad windows).
+                            let _ =
+                                self.find_single_or_ambiguous_window(&query, &app.display_name)?;
+                        }
+                        let expected =
+                            self.resolve_expected_query(target_app_id.as_deref(), registry);
+                        if self.general.verify_foreground_before_typing && expected.is_some() {
+                            let _ = EditableControlValidator::verify_foreground_window(
+                                self.platform.as_ref(),
+                                expected.as_ref(),
+                            )?;
+                        }
                     }
                 }
                 record.timestamps.native_api_returned_at = Some(Instant::now());
@@ -2296,6 +2441,7 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                 } else {
                     self.store_extracted_content(&page_label, &quarantined);
                 }
+                self.set_reading_section_offset(1200);
                 Ok(summarize_quarantined_content(
                     &page_label,
                     &quarantined,
@@ -2436,9 +2582,37 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                         detail: "local offline read-aloud TTS backend is unavailable".to_string(),
                     })?;
                 let (label, action_res) = match op {
-                    TtsControlOp::Stop => ("Stopped reading aloud", tts.stop()),
-                    TtsControlOp::Pause => ("Paused reading aloud", tts.pause()),
-                    TtsControlOp::Resume => ("Resumed reading aloud", tts.resume()),
+                    TtsControlOp::Stop => ("Stopped reading aloud".to_string(), tts.stop()),
+                    TtsControlOp::Pause => ("Paused reading aloud".to_string(), tts.pause()),
+                    TtsControlOp::Resume => ("Resumed reading aloud".to_string(), tts.resume()),
+                    TtsControlOp::RepeatLast => match tts.repeat_last() {
+                        Ok(n) => (format!("Repeated last response ({n} chars)"), Ok(())),
+                        Err(e) => (String::new(), Err(e)),
+                    },
+                    TtsControlOp::Slower => match tts.adjust_rate(-1) {
+                        Ok(r) => (format!("Speech rate set to {r}"), Ok(())),
+                        Err(e) => (String::new(), Err(e)),
+                    },
+                    TtsControlOp::Faster => match tts.adjust_rate(1) {
+                        Ok(r) => (format!("Speech rate set to {r}"), Ok(())),
+                        Err(e) => (String::new(), Err(e)),
+                    },
+                    TtsControlOp::VolumeUp => match tts.adjust_volume(15) {
+                        Ok(v) => (format!("Speech volume set to {v}%"), Ok(())),
+                        Err(e) => (String::new(), Err(e)),
+                    },
+                    TtsControlOp::VolumeDown => match tts.adjust_volume(-15) {
+                        Ok(v) => (format!("Speech volume set to {v}%"), Ok(())),
+                        Err(e) => (String::new(), Err(e)),
+                    },
+                    TtsControlOp::MuteResponses => {
+                        tts.set_muted(true);
+                        ("Muted spoken responses".to_string(), Ok(()))
+                    }
+                    TtsControlOp::UnmuteResponses => {
+                        tts.set_muted(false);
+                        ("Unmuted spoken responses".to_string(), Ok(()))
+                    }
                 };
                 action_res.map_err(|err| AutomationError::NativeFailure {
                     op: "local_tts",
@@ -2446,7 +2620,7 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                 })?;
                 record.timestamps.native_api_returned_at = Some(Instant::now());
                 Ok((
-                    label.to_string(),
+                    label,
                     VerificationStatus::Verified {
                         detail: format!("local TTS state: {:?}", tts.status().state),
                     },
@@ -2556,19 +2730,41 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
             }
 
             ActionKind::ManageWindow { app_id, layout } => {
+                if *layout == WindowLayoutOp::MinimizeAll {
+                    let count = self.platform.minimize_all_windows()?;
+                    record.timestamps.native_api_returned_at = Some(Instant::now());
+                    return Ok((
+                        format!("Minimized {count} open window(s)"),
+                        VerificationStatus::Verified {
+                            detail: format!("minimize_all_windows affected {count} window(s)"),
+                        },
+                    ));
+                }
                 let target_win = if let Some(id) = app_id {
                     let app = registry
                         .resolve_app(id)
                         .ok_or_else(|| AutomationError::ApplicationNotFound(id.clone()))?;
                     let query = app.to_window_query(None);
-                    self.platform
-                        .find_window(&query)?
+                    self.find_single_or_ambiguous_window(&query, &app.display_name)?
                         .ok_or_else(|| AutomationError::WindowNotFound(app.display_name.clone()))?
                 } else {
                     let pinned_ref = pinned_target.as_deref().and_then(Option::as_ref);
                     self.select_active_inspect_window(pinned_ref)?
                 };
+                let prev_placement = self
+                    .platform
+                    .window_placement(target_win.hwnd)
+                    .ok()
+                    .flatten();
                 let updated = self.platform.set_window_layout(target_win.hwnd, *layout)?;
+                if let Some(snap) = prev_placement {
+                    self.push_undo_entry(UndoEntry::RestoreWindowLayout {
+                        hwnd: snap.hwnd,
+                        was_minimized: snap.is_minimized,
+                        was_maximized: snap.is_maximized,
+                        rect: snap.rect,
+                    });
+                }
                 record.timestamps.native_api_returned_at = Some(Instant::now());
                 if *layout != WindowLayoutOp::Minimize
                     && let Some(slot) = pinned_target
@@ -2597,6 +2793,11 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                 record.timestamps.native_api_returned_at = Some(Instant::now());
                 match raw {
                     Some(text) if !text.trim().is_empty() => {
+                        if self.clipboard_history_enabled()
+                            && let Ok(mut slot) = self.last_clipboard_text.lock()
+                        {
+                            *slot = Some(text.clone());
+                        }
                         let quarantined = UntrustedDataGuard::wrap_untrusted_text(
                             UntrustedSource::Clipboard,
                             &text,
@@ -2627,6 +2828,11 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                     ));
                 }
                 self.platform.write_clipboard_text(text)?;
+                if self.clipboard_history_enabled()
+                    && let Ok(mut slot) = self.last_clipboard_text.lock()
+                {
+                    *slot = Some(text.clone());
+                }
                 record.timestamps.native_api_returned_at = Some(Instant::now());
                 let count = text.chars().count();
                 Ok((
@@ -2962,6 +3168,471 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                     },
                 ))
             }
+
+            ActionKind::BrowserCycleTab { browser_id, delta } => {
+                let bc = self.require_browser_controller()?;
+                let kind = BrowserKind::from_app_id(browser_id)
+                    .ok_or_else(|| AutomationError::ApplicationNotFound(browser_id.clone()))?;
+                self.ensure_cdp_or_refuse_duplicate_browser(bc, kind, registry, token)
+                    .await?;
+                let prev_tab = bc
+                    .active_cdp_binding()
+                    .await
+                    .ok()
+                    .map(|(_, _, target, _, _)| (target.target_id, target.title));
+                let tab = bc.cycle_tab(*delta, token).await.map_err(map_browser_err)?;
+                if let Some((tab_id, title)) = prev_tab
+                    && tab.tab_id != tab_id
+                {
+                    self.push_undo_entry(UndoEntry::SwitchBackTab {
+                        browser_id: browser_id.clone(),
+                        tab_id,
+                        title,
+                    });
+                }
+                let is_nm = bc.transport_kind().await
+                    == Some(crate::browser::BrowserTransportKind::NativeMessagingExtension);
+                if bc.allows_managed_launch() || is_nm {
+                    self.best_effort_focus_browser_window(
+                        browser_id,
+                        registry,
+                        pinned_target.as_deref_mut(),
+                    );
+                }
+                record.timestamps.native_api_returned_at = Some(Instant::now());
+                let title = if tab.title.trim().is_empty() {
+                    tab.url.as_str()
+                } else {
+                    tab.title.trim()
+                };
+                Ok((
+                    format!("Switched to tab '{title}'"),
+                    VerificationStatus::Verified {
+                        detail: format!("cycle_tab(delta={delta}) -> {}", tab.tab_id),
+                    },
+                ))
+            }
+
+            ActionKind::BrowserSwitchTabIndex { browser_id, index } => {
+                let bc = self.require_browser_controller()?;
+                let kind = BrowserKind::from_app_id(browser_id)
+                    .ok_or_else(|| AutomationError::ApplicationNotFound(browser_id.clone()))?;
+                self.ensure_cdp_or_refuse_duplicate_browser(bc, kind, registry, token)
+                    .await?;
+                let prev_tab = bc
+                    .active_cdp_binding()
+                    .await
+                    .ok()
+                    .map(|(_, _, target, _, _)| (target.target_id, target.title));
+                let tab = bc
+                    .switch_tab_index(*index, token)
+                    .await
+                    .map_err(map_browser_err)?;
+                if let Some((tab_id, title)) = prev_tab
+                    && tab.tab_id != tab_id
+                {
+                    self.push_undo_entry(UndoEntry::SwitchBackTab {
+                        browser_id: browser_id.clone(),
+                        tab_id,
+                        title,
+                    });
+                }
+                let is_nm = bc.transport_kind().await
+                    == Some(crate::browser::BrowserTransportKind::NativeMessagingExtension);
+                if bc.allows_managed_launch() || is_nm {
+                    self.best_effort_focus_browser_window(
+                        browser_id,
+                        registry,
+                        pinned_target.as_deref_mut(),
+                    );
+                }
+                record.timestamps.native_api_returned_at = Some(Instant::now());
+                let title = if tab.title.trim().is_empty() {
+                    tab.url.as_str()
+                } else {
+                    tab.title.trim()
+                };
+                Ok((
+                    format!("Switched to tab {index}: '{title}'"),
+                    VerificationStatus::Verified {
+                        detail: format!("switch_tab_index({index}) -> {}", tab.tab_id),
+                    },
+                ))
+            }
+
+            ActionKind::BrowserListTabs { browser_id } => {
+                let bc = self.require_browser_controller()?;
+                let kind = BrowserKind::from_app_id(browser_id)
+                    .ok_or_else(|| AutomationError::ApplicationNotFound(browser_id.clone()))?;
+                self.ensure_cdp_or_refuse_duplicate_browser(bc, kind, registry, token)
+                    .await?;
+                let tabs = bc
+                    .list_tabs_detailed(token)
+                    .await
+                    .map_err(map_browser_err)?;
+                let is_incog_context =
+                    bc.is_active_tab_incognito().await || incognito_flag.is_some();
+                record.timestamps.native_api_returned_at = Some(Instant::now());
+                if tabs.is_empty() {
+                    return Ok((
+                        "No open tabs found in the active browser context.".to_string(),
+                        VerificationStatus::Verified {
+                            detail: "list_tabs_detailed returned 0 tabs".to_string(),
+                        },
+                    ));
+                }
+                let mut candidates = Vec::with_capacity(tabs.len());
+                let mut lines = Vec::with_capacity(tabs.len());
+                for (i, tab) in tabs.iter().enumerate() {
+                    if !is_incog_context && tab.incognito {
+                        continue;
+                    }
+                    let idx = candidates.len() + 1;
+                    let raw_title = if tab.title.trim().is_empty() {
+                        tab.url.as_str()
+                    } else {
+                        tab.title.trim()
+                    };
+                    let marker = if tab.active { " (active)" } else { "" };
+                    let label = format!("{raw_title}{marker}");
+                    candidates.push(SelectionCandidate {
+                        index: idx,
+                        label: label.clone(),
+                        hwnd: None,
+                        pid: None,
+                        app_id: Some(browser_id.clone()),
+                        tab_id: Some(tab.tab_id.clone()),
+                        url: Some(tab.url.clone()),
+                        result_index: Some(i + 1),
+                    });
+                    lines.push(format!("{idx}. {label}"));
+                }
+                if !candidates.is_empty()
+                    && let Ok(mut slot) = self.pending_selection.lock()
+                {
+                    *slot = Some(NumberedSelectionList {
+                        kind: SelectionKind::Tab,
+                        items: candidates,
+                        created_at: Instant::now(),
+                        ttl: Duration::from_secs(120),
+                        generation: token.generation,
+                    });
+                }
+                let count = lines.len();
+                Ok((
+                    format!("Open tabs ({count}):\n{}", lines.join("\n")),
+                    VerificationStatus::Verified {
+                        detail: format!("listed {count} tab(s) scoped to active context"),
+                    },
+                ))
+            }
+
+            ActionKind::BrowserReopenClosedTab { browser_id } => {
+                let bc = self.require_browser_controller()?;
+                let kind = BrowserKind::from_app_id(browser_id)
+                    .ok_or_else(|| AutomationError::ApplicationNotFound(browser_id.clone()))?;
+                self.ensure_cdp_or_refuse_duplicate_browser(bc, kind, registry, token)
+                    .await?;
+                let detail = bc.reopen_closed_tab(token).await.map_err(map_browser_err)?;
+                record.timestamps.native_api_returned_at = Some(Instant::now());
+                Ok((detail.clone(), VerificationStatus::Verified { detail }))
+            }
+
+            ActionKind::BrowserScrollEdge {
+                browser_id,
+                to_bottom,
+            } => {
+                let bc = self.require_browser_controller()?;
+                let kind = BrowserKind::from_app_id(browser_id)
+                    .ok_or_else(|| AutomationError::ApplicationNotFound(browser_id.clone()))?;
+                self.ensure_cdp_or_refuse_duplicate_browser(bc, kind, registry, token)
+                    .await?;
+                let detail = bc
+                    .scroll_to_edge(*to_bottom, token)
+                    .await
+                    .map_err(map_browser_err)?;
+                record.timestamps.native_api_returned_at = Some(Instant::now());
+                Ok((detail.clone(), VerificationStatus::Verified { detail }))
+            }
+
+            ActionKind::BrowserStopScrolling { browser_id } => {
+                let _ = browser_id;
+                if let Some(ref bc) = self.browser {
+                    bc.request_stop_scrolling();
+                }
+                record.timestamps.native_api_returned_at = Some(Instant::now());
+                Ok((
+                    "Stopped scrolling.".to_string(),
+                    VerificationStatus::Verified {
+                        detail: "stop_scroll_flag asserted".to_string(),
+                    },
+                ))
+            }
+
+            ActionKind::ReadNextSection => {
+                let bc = self.require_browser_controller()?;
+                let _ = self
+                    .try_auto_connect_browser_for_action(
+                        bc,
+                        Some("chrome"),
+                        registry,
+                        incognito_flag,
+                        token,
+                    )
+                    .await;
+                let offset = self.reading_section_offset();
+                let (res, quarantined, next_offset, total_chars) = bc
+                    .read_page_section(offset, 1200, token)
+                    .await
+                    .map_err(map_browser_err)?;
+                self.set_reading_section_offset(next_offset);
+                record.timestamps.native_api_returned_at = Some(Instant::now());
+                let page_label = res
+                    .tab
+                    .as_ref()
+                    .filter(|t| !t.title.trim().is_empty())
+                    .map(|t| format!("next section of '{}'", t.title.trim()))
+                    .unwrap_or_else(|| "next page section".to_string());
+                let controller_incognito = bc.is_active_tab_incognito().await;
+                if incognito_flag.is_some()
+                    || res.tab.as_ref().is_some_and(|t| t.incognito)
+                    || controller_incognito
+                {
+                    self.clear_extracted_content();
+                } else {
+                    self.store_extracted_content(&page_label, &quarantined);
+                }
+                if total_chars > 0 && offset >= total_chars {
+                    return Ok((
+                        "Reached the end of this page.".to_string(),
+                        VerificationStatus::Verified {
+                            detail: format!("offset={offset} total_chars={total_chars}"),
+                        },
+                    ));
+                }
+                Ok(summarize_quarantined_content(
+                    &page_label,
+                    &quarantined,
+                    None,
+                    1200,
+                ))
+            }
+
+            ActionKind::CycleWindow { forward } => {
+                let own_pid = std::process::id();
+                let fg = self.platform.foreground_window().ok().flatten();
+                let windows: Vec<WindowInfo> = self
+                    .platform
+                    .enumerate_windows()?
+                    .into_iter()
+                    .filter(|w| {
+                        w.is_visible
+                            && !w.is_minimized
+                            && !w.title.trim().is_empty()
+                            && w.pid != own_pid
+                            && !crate::interaction::coordinator::is_vca_process(&w.process_name)
+                    })
+                    .collect();
+                if windows.is_empty() {
+                    return Err(AutomationError::WindowNotFound("open window".to_string()).into());
+                }
+                let current_idx = fg
+                    .as_ref()
+                    .and_then(|cur| windows.iter().position(|w| w.hwnd == cur.hwnd))
+                    .unwrap_or(0);
+                let next_idx = if windows.len() == 1 {
+                    0
+                } else if *forward {
+                    (current_idx + 1) % windows.len()
+                } else {
+                    (current_idx + windows.len() - 1) % windows.len()
+                };
+                let target = &windows[next_idx];
+                if let Some(prev) = fg.filter(|w| {
+                    w.hwnd != target.hwnd
+                        && w.pid != own_pid
+                        && !crate::interaction::coordinator::is_vca_process(&w.process_name)
+                }) {
+                    self.push_undo_entry(UndoEntry::RestoreWindowFocus {
+                        hwnd: prev.hwnd,
+                        app_id: None,
+                        title_hint: if prev.title.trim().is_empty() {
+                            prev.process_name
+                        } else {
+                            prev.title.trim().to_string()
+                        },
+                    });
+                }
+                let focused = self.platform.focus_window(target.hwnd)?;
+                record.timestamps.native_api_returned_at = Some(Instant::now());
+                let label = if focused.title.trim().is_empty() {
+                    focused.process_name.as_str()
+                } else {
+                    focused.title.trim()
+                };
+                Ok((
+                    format!("Switched to '{label}'"),
+                    VerificationStatus::Verified {
+                        detail: format!("cycle_window(forward={forward}) -> HWND {}", focused.hwnd),
+                    },
+                ))
+            }
+
+            ActionKind::MoveWindowToMonitor { app_id, direction } => {
+                let target_win = if let Some(id) = app_id {
+                    let app = registry
+                        .resolve_app(id)
+                        .ok_or_else(|| AutomationError::ApplicationNotFound(id.clone()))?;
+                    let query = app.to_window_query(None);
+                    self.find_single_or_ambiguous_window(&query, &app.display_name)?
+                        .ok_or_else(|| AutomationError::WindowNotFound(app.display_name.clone()))?
+                } else {
+                    let pinned_ref = pinned_target.as_deref().and_then(Option::as_ref);
+                    self.select_active_inspect_window(pinned_ref)?
+                };
+                let dir_code: i8 = match direction {
+                    MonitorDirection::Next => 0,
+                    MonitorDirection::Left => -1,
+                    MonitorDirection::Right => 1,
+                };
+                let prev_placement = self
+                    .platform
+                    .window_placement(target_win.hwnd)
+                    .ok()
+                    .flatten();
+                let updated = self
+                    .platform
+                    .move_window_to_monitor(target_win.hwnd, dir_code)?;
+                if let Some(snap) = prev_placement {
+                    self.push_undo_entry(UndoEntry::RestoreWindowLayout {
+                        hwnd: snap.hwnd,
+                        was_minimized: snap.is_minimized,
+                        was_maximized: snap.is_maximized,
+                        rect: snap.rect,
+                    });
+                }
+                record.timestamps.native_api_returned_at = Some(Instant::now());
+                let label = if updated.title.trim().is_empty() {
+                    updated.process_name.as_str()
+                } else {
+                    updated.title.trim()
+                };
+                let dir_label = match direction {
+                    MonitorDirection::Next => "next monitor",
+                    MonitorDirection::Left => "left monitor",
+                    MonitorDirection::Right => "right monitor",
+                };
+                Ok((
+                    format!("Moved '{label}' to the {dir_label}"),
+                    VerificationStatus::Verified {
+                        detail: format!(
+                            "move_window_to_monitor({dir_code}) -> HWND {}",
+                            updated.hwnd
+                        ),
+                    },
+                ))
+            }
+
+            ActionKind::DictationEdit { op } => {
+                let pinned_ref = pinned_target.as_deref().and_then(Option::as_ref);
+                let target_app = pinned_ref.and_then(|p| p.app_id.as_deref());
+                match op {
+                    DictationEditOp::Pause => {
+                        record.timestamps.native_api_returned_at = Some(Instant::now());
+                        Ok((
+                            "Dictation paused.".to_string(),
+                            VerificationStatus::Verified {
+                                detail: "dictation edit op Pause".to_string(),
+                            },
+                        ))
+                    }
+                    DictationEditOp::Resume => {
+                        record.timestamps.native_api_returned_at = Some(Instant::now());
+                        Ok((
+                            "Dictation resumed.".to_string(),
+                            VerificationStatus::Verified {
+                                detail: "dictation edit op Resume".to_string(),
+                            },
+                        ))
+                    }
+                    DictationEditOp::NewLine => {
+                        let expected = self.resolve_expected_query(target_app, registry);
+                        let chord = KeyChord {
+                            modifiers: Vec::new(),
+                            key: KeyCode::Enter,
+                        };
+                        self.platform.press_key(&chord, expected.as_ref())?;
+                        record.timestamps.native_api_returned_at = Some(Instant::now());
+                        Ok((
+                            "Inserted new line.".to_string(),
+                            VerificationStatus::Verified {
+                                detail: "pressed Enter in verified target".to_string(),
+                            },
+                        ))
+                    }
+                    DictationEditOp::NewParagraph => {
+                        let expected = self.resolve_expected_query(target_app, registry);
+                        let chord = KeyChord {
+                            modifiers: Vec::new(),
+                            key: KeyCode::Enter,
+                        };
+                        self.platform.press_key(&chord, expected.as_ref())?;
+                        self.platform.press_key(&chord, expected.as_ref())?;
+                        record.timestamps.native_api_returned_at = Some(Instant::now());
+                        Ok((
+                            "Inserted new paragraph.".to_string(),
+                            VerificationStatus::Verified {
+                                detail: "pressed Enter twice in verified target".to_string(),
+                            },
+                        ))
+                    }
+                    DictationEditOp::DeleteLastWord => {
+                        let expected = self.resolve_expected_query(target_app, registry);
+                        let chord = KeyChord {
+                            modifiers: vec![Modifier::Ctrl],
+                            key: KeyCode::Backspace,
+                        };
+                        self.platform.press_key(&chord, expected.as_ref())?;
+                        record.timestamps.native_api_returned_at = Some(Instant::now());
+                        Ok((
+                            "Deleted the last word.".to_string(),
+                            VerificationStatus::Verified {
+                                detail: "pressed Ctrl+Backspace in verified target".to_string(),
+                            },
+                        ))
+                    }
+                    DictationEditOp::DeleteLastSentence => Err(ExecutionError::Validation(
+                        "Deleting the last sentence automatically is not safely supported in this window; say 'delete last word' or press Backspace directly."
+                            .to_string(),
+                    )),
+                }
+            }
+
+            ActionKind::ShowHelp { category } => {
+                let text = crate::intent::parser::format_command_catalog(category.as_deref());
+                record.timestamps.native_api_returned_at = Some(Instant::now());
+                Ok((
+                    text,
+                    VerificationStatus::Verified {
+                        detail: "formatted built-in command catalog".to_string(),
+                    },
+                ))
+            }
+
+            ActionKind::SelectNumberedTarget { .. }
+            | ActionKind::CancelSelection
+            | ActionKind::ShowSelectionOptions
+            | ActionKind::RestoreWorkspace
+            | ActionKind::ClipboardHistory { .. }
+            | ActionKind::QueryHistory
+            | ActionKind::RetryLastFailed
+            | ActionKind::UndoLastAction
+            | ActionKind::ListRoutines
+            | ActionKind::ShowRoutineSteps { .. }
+            | ActionKind::RunRoutine { .. }
+            | ActionKind::SetResponseStyle { .. } => Err(ExecutionError::Validation(
+                "This command must be handled by the active VCA session coordinator.".to_string(),
+            )),
 
             ActionKind::DeletePath { .. }
             | ActionKind::OverwriteFile { .. }
@@ -3976,7 +4647,13 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
             | ActionKind::BrowserSwitchOtherTab { browser_id }
             | ActionKind::BrowserNavigateBack { browser_id }
             | ActionKind::BrowserNavigateForward { browser_id }
-            | ActionKind::BrowserReload { browser_id } => Some(browser_id.as_str()),
+            | ActionKind::BrowserReload { browser_id }
+            | ActionKind::BrowserCycleTab { browser_id, .. }
+            | ActionKind::BrowserSwitchTabIndex { browser_id, .. }
+            | ActionKind::BrowserListTabs { browser_id }
+            | ActionKind::BrowserReopenClosedTab { browser_id }
+            | ActionKind::BrowserScrollEdge { browser_id, .. }
+            | ActionKind::BrowserStopScrolling { browser_id } => Some(browser_id.as_str()),
             _ => return Ok(()),
         };
         self.ensure_incognito_cdp_or_error(browser_id, incognito_flag, token)
@@ -4041,16 +4718,48 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                 .count()
                 > 1;
         if check_multi {
-            let titles: Vec<String> = candidates
+            let titled: Vec<&WindowInfo> = candidates
                 .iter()
                 .filter(|w| !w.title.trim().is_empty())
+                .take(8)
+                .collect();
+            let selection_items: Vec<SelectionCandidate> = titled
+                .iter()
+                .enumerate()
+                .map(|(i, w)| SelectionCandidate {
+                    index: i + 1,
+                    label: w.title.trim().to_string(),
+                    hwnd: Some(w.hwnd),
+                    pid: Some(w.pid),
+                    app_id: if query.app_id.is_empty() {
+                        None
+                    } else {
+                        Some(query.app_id.clone())
+                    },
+                    tab_id: None,
+                    url: None,
+                    result_index: None,
+                })
+                .collect();
+            if let Ok(mut slot) = self.pending_selection.lock() {
+                *slot = Some(NumberedSelectionList {
+                    kind: SelectionKind::Window,
+                    items: selection_items,
+                    created_at: Instant::now(),
+                    ttl: Duration::from_secs(120),
+                    generation: 0,
+                });
+            }
+            let titles: Vec<String> = titled
+                .iter()
+                .enumerate()
                 .take(4)
-                .map(|w| format!("'{}'", w.title.trim()))
+                .map(|(i, w)| format!("{}. '{}'", i + 1, w.title.trim()))
                 .collect();
             return Err(AutomationError::AmbiguousTarget {
                 app: display_name.to_string(),
                 detail: format!(
-                    "multiple {display_name} windows are open ({}); please specify which window",
+                    "multiple {display_name} windows are open ({}); say 'select 1', 'select 2', etc. to choose which window",
                     titles.join(", ")
                 ),
             });
@@ -6401,6 +7110,7 @@ mod tests {
                         active_chars: 0,
                         last_error: None,
                         backend_label: "MockTts".to_string(),
+                        ..Default::default()
                     }),
                     spoken: StdMutex::new(Vec::new()),
                     ops: StdMutex::new(Vec::new()),
@@ -6951,6 +7661,7 @@ mod tests {
                     active_chars: 0,
                     last_error: None,
                     backend_label: "mock".to_string(),
+                    ..Default::default()
                 }
             }
         }

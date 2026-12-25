@@ -1713,6 +1713,7 @@ where
                         let _ = old_provider.shutdown().await;
                     }
                     c.session.config = new_cfg.clone();
+                    c.session.sync_runtime_preferences();
                     if new_cfg.reasoning.enabled {
                         let p = build_reasoning_provider(new_cfg.reasoning.clone());
                         c.session.set_reasoning_provider(Some(Arc::clone(&p)));
@@ -2676,6 +2677,55 @@ pub fn format_action_brief(action: &ActionKind) -> String {
         ActionKind::PressKey { chord, .. } => format!("PressKey({chord:?})"),
         ActionKind::SubmitPrompt { .. } => "SubmitPrompt".to_string(),
         ActionKind::CancelTask { reason } => format!("CancelTask({reason})"),
+        ActionKind::SelectNumberedTarget { index } => format!("SelectNumberedTarget({index})"),
+        ActionKind::CancelSelection => "CancelSelection".to_string(),
+        ActionKind::ShowSelectionOptions => "ShowSelectionOptions".to_string(),
+        ActionKind::BrowserCycleTab { browser_id, delta } => {
+            format!("BrowserCycleTab({browser_id}, delta={delta})")
+        }
+        ActionKind::BrowserSwitchTabIndex { browser_id, index } => {
+            format!("BrowserSwitchTabIndex({browser_id}, index={index})")
+        }
+        ActionKind::BrowserListTabs { browser_id } => format!("BrowserListTabs({browser_id})"),
+        ActionKind::BrowserReopenClosedTab { browser_id } => {
+            format!("BrowserReopenClosedTab({browser_id})")
+        }
+        ActionKind::BrowserScrollEdge {
+            browser_id,
+            to_bottom,
+        } => {
+            let edge = if *to_bottom { "bottom" } else { "top" };
+            format!("BrowserScrollEdge({browser_id}, {edge})")
+        }
+        ActionKind::BrowserStopScrolling { browser_id } => {
+            format!("BrowserStopScrolling({browser_id})")
+        }
+        ActionKind::ReadNextSection => "ReadNextSection".to_string(),
+        ActionKind::CycleWindow { forward } => {
+            let dir = if *forward { "next" } else { "prev" };
+            format!("CycleWindow({dir})")
+        }
+        ActionKind::MoveWindowToMonitor { app_id, direction } => match app_id {
+            Some(app) => format!("MoveWindowToMonitor({app}, {direction:?})"),
+            None => format!("MoveWindowToMonitor(active, {direction:?})"),
+        },
+        ActionKind::RestoreWorkspace => "RestoreWorkspace".to_string(),
+        ActionKind::ClipboardHistory { op } => format!("ClipboardHistory({op:?})"),
+        ActionKind::DictationEdit { op } => format!("DictationEdit({op:?})"),
+        ActionKind::QueryHistory => "QueryHistory".to_string(),
+        ActionKind::RetryLastFailed => "RetryLastFailed".to_string(),
+        ActionKind::UndoLastAction => "UndoLastAction".to_string(),
+        ActionKind::ShowHelp { category } => match category {
+            Some(cat) => format!("ShowHelp({cat})"),
+            None => "ShowHelp(all)".to_string(),
+        },
+        ActionKind::ListRoutines => "ListRoutines".to_string(),
+        ActionKind::ShowRoutineSteps { name } => format!("ShowRoutineSteps({name})"),
+        ActionKind::RunRoutine { name } => format!("RunRoutine({name})"),
+        ActionKind::SetResponseStyle { style } => format!("SetResponseStyle({style:?})"),
+        ActionKind::ReportContextSummary { source_label, .. } => {
+            format!("ReportContextSummary({source_label})")
+        }
         other => format!("{other:?}"),
     }
 }

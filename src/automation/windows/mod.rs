@@ -8,8 +8,8 @@ pub mod uia;
 pub mod window;
 
 use crate::automation::platform::{
-    AutomationError, LaunchResult, PlatformAutomation, PlatformCapabilities, UiAutomationBackend,
-    WindowInfo, WindowQuery,
+    AutomationError, LaunchResult, MonitorInfo, PlatformAutomation, PlatformCapabilities,
+    UiAutomationBackend, WindowInfo, WindowPlacementSnapshot, WindowQuery,
 };
 use crate::execution::action::{KeyChord, WindowLayoutOp};
 use crate::execution::cancellation::TaskToken;
@@ -160,6 +160,36 @@ impl PlatformAutomation for WindowsPlatform {
         layout: WindowLayoutOp,
     ) -> Result<WindowInfo, AutomationError> {
         window::set_window_layout(hwnd, layout)
+    }
+
+    fn enumerate_monitors(&self) -> Result<Vec<MonitorInfo>, AutomationError> {
+        window::enumerate_monitors()
+    }
+
+    fn window_placement(
+        &self,
+        hwnd: isize,
+    ) -> Result<Option<WindowPlacementSnapshot>, AutomationError> {
+        window::window_placement(hwnd)
+    }
+
+    fn restore_window_placement(
+        &self,
+        snap: &WindowPlacementSnapshot,
+    ) -> Result<WindowInfo, AutomationError> {
+        window::restore_window_placement(snap)
+    }
+
+    fn move_window_to_monitor(
+        &self,
+        hwnd: isize,
+        direction: i8,
+    ) -> Result<WindowInfo, AutomationError> {
+        window::move_window_to_monitor(hwnd, direction)
+    }
+
+    fn minimize_all_windows(&self) -> Result<usize, AutomationError> {
+        window::minimize_all_windows()
     }
 
     fn read_clipboard_text(&self, max_chars: usize) -> Result<Option<String>, AutomationError> {

@@ -1,7 +1,17 @@
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 const MAX_READ_ALOUD_CHARS: usize = 2_400;
+const MIN_SPEECH_RATE: i32 = -5;
+const MAX_SPEECH_RATE: i32 = 5;
+const MIN_SAPI_RATE: i32 = -10;
+const MAX_SAPI_RATE: i32 = 10;
+const DEFAULT_SPEECH_VOLUME: u32 = 100;
+
+fn default_speech_volume() -> u32 {
+    DEFAULT_SPEECH_VOLUME
+}
 
 /// Current local text-to-speech playback lifecycle state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -19,6 +29,14 @@ pub struct TtsStatusSnapshot {
     pub active_chars: usize,
     pub last_error: Option<String>,
     pub backend_label: String,
+    #[serde(default)]
+    pub rate: i32,
+    #[serde(default = "default_speech_volume")]
+    pub volume: u32,
+    #[serde(default)]
+    pub muted: bool,
+    #[serde(default)]
+    pub has_last_spoken: bool,
 }
 
 impl Default for TtsStatusSnapshot {
@@ -28,6 +46,10 @@ impl Default for TtsStatusSnapshot {
             active_chars: 0,
             last_error: None,
             backend_label: "local offline TTS".to_string(),
+            rate: 0,
+            volume: DEFAULT_SPEECH_VOLUME,
+            muted: false,
+            has_last_spoken: false,
         }
     }
 }
@@ -40,11 +62,22 @@ pub trait TtsBackend: Send + Sync {
     fn pause(&self) -> Result<(), String>;
     fn resume(&self) -> Result<(), String>;
     fn status(&self) -> TtsStatusSnapshot;
+    fn set_rate(&self, _rate: i32) -> Result<(), String> {
+        Ok(())
+    }
+    fn set_volume(&self, _volume: u32) -> Result<(), String> {
+        Ok(())
+    }
+    fn set_muted(&self, _muted: bool) {}
 }
 
 /// Thread-safe controller managing bounded, offline-only speech synthesis playback.
 pub struct LocalTtsController {
     backend: Arc<dyn TtsBackend>,
+    last_spoken: Mutex<Option<String>>,
+    rate: AtomicI32,
+    volume: AtomicU32,
+    muted: AtomicBool,
 }
 
 impl LocalTtsController {
@@ -52,24 +85,28 @@ impl LocalTtsController {
     pub fn new_system() -> Self {
         #[cfg(target_os = "windows")]
         {
-            Self {
-                backend: Arc::new(windows_sapi::WindowsSapiBackend::new()),
-            }
+            Self::with_backend(Arc::new(windows_sapi::WindowsSapiBackend::new()))
         }
         #[cfg(not(target_os = "windows"))]
         {
-            Self {
-                backend: Arc::new(UnavailableTtsBackend::new(
-                    "native Windows SAPI speech synthesis is only available on Windows",
-                )),
-            }
+            Self::with_backend(Arc::new(UnavailableTtsBackend::new(
+                "native Windows SAPI speech synthesis is only available on Windows",
+            )))
         }
     }
 
     pub fn with_backend(backend: Arc<dyn TtsBackend>) -> Self {
-        Self { backend }
+        Self {
+            backend,
+            last_spoken: Mutex::new(None),
+            rate: AtomicI32::new(0),
+            volume: AtomicU32::new(DEFAULT_SPEECH_VOLUME),
+            muted: AtomicBool::new(false),
+        }
     }
 
+    /// Speaks sanitized, bounded text aloud even if passive feedback is muted.
+    /// Stores the spoken text in memory for session `repeat_last` without logging it.
     pub fn speak_bounded(&self, raw_text: &str) -> Result<usize, String> {
         let cleaned = sanitize_for_speech(raw_text);
         if cleaned.is_empty() {
@@ -77,7 +114,72 @@ impl LocalTtsController {
         }
         let char_count = cleaned.chars().count();
         self.backend.speak(&cleaned)?;
+        *self.last_spoken.lock().unwrap() = Some(cleaned);
         Ok(char_count)
+    }
+
+    /// Speaks brief status/feedback text aloud unless the controller is muted.
+    pub fn speak_feedback(&self, raw_text: &str) -> Result<usize, String> {
+        if self.is_muted() {
+            return Ok(0);
+        }
+        self.speak_bounded(raw_text)
+    }
+
+    /// Re-speaks the most recently spoken text from this session.
+    pub fn repeat_last(&self) -> Result<usize, String> {
+        let last = self.last_spoken.lock().unwrap().clone();
+        let Some(text) = last else {
+            return Err("nothing has been spoken yet to repeat".to_string());
+        };
+        let char_count = text.chars().count();
+        self.backend.speak(&text)?;
+        Ok(char_count)
+    }
+
+    /// Sets speech rate clamped to the user-facing range `-5..=5`.
+    pub fn set_rate(&self, rate: i32) -> Result<i32, String> {
+        let clamped = rate.clamp(MIN_SPEECH_RATE, MAX_SPEECH_RATE);
+        self.backend.set_rate(clamped)?;
+        self.rate.store(clamped, Ordering::Relaxed);
+        Ok(clamped)
+    }
+
+    /// Adjusts the current speech rate by `delta`, clamped to `-5..=5`.
+    pub fn adjust_rate(&self, delta: i32) -> Result<i32, String> {
+        let current = self.rate.load(Ordering::Relaxed);
+        let target = current
+            .saturating_add(delta)
+            .clamp(MIN_SPEECH_RATE, MAX_SPEECH_RATE);
+        self.set_rate(target)
+    }
+
+    /// Sets speech volume clamped to `0..=100`.
+    pub fn set_volume(&self, volume: u32) -> Result<u32, String> {
+        let clamped = volume.clamp(0, 100);
+        self.backend.set_volume(clamped)?;
+        self.volume.store(clamped, Ordering::Relaxed);
+        Ok(clamped)
+    }
+
+    /// Adjusts the current speech volume by `delta`, clamped to `0..=100`.
+    pub fn adjust_volume(&self, delta: i32) -> Result<u32, String> {
+        let current = self.volume.load(Ordering::Relaxed) as i32;
+        let target = current.saturating_add(delta).clamp(0, 100) as u32;
+        self.set_volume(target)
+    }
+
+    pub fn set_muted(&self, muted: bool) {
+        self.muted.store(muted, Ordering::Relaxed);
+        self.backend.set_muted(muted);
+    }
+
+    pub fn is_muted(&self) -> bool {
+        self.muted.load(Ordering::Relaxed)
+    }
+
+    pub fn clear_last_spoken(&self) {
+        *self.last_spoken.lock().unwrap() = None;
     }
 
     pub fn stop(&self) -> Result<(), String> {
@@ -93,7 +195,12 @@ impl LocalTtsController {
     }
 
     pub fn status(&self) -> TtsStatusSnapshot {
-        self.backend.status()
+        let mut snap = self.backend.status();
+        snap.rate = self.rate.load(Ordering::Relaxed);
+        snap.volume = self.volume.load(Ordering::Relaxed);
+        snap.muted = self.muted.load(Ordering::Relaxed);
+        snap.has_last_spoken = self.last_spoken.lock().unwrap().is_some();
+        snap
     }
 }
 
@@ -130,12 +237,14 @@ pub fn sanitize_for_speech(raw: &str) -> String {
 
 pub struct UnavailableTtsBackend {
     reason: Mutex<String>,
+    muted: AtomicBool,
 }
 
 impl UnavailableTtsBackend {
     pub fn new(reason: impl Into<String>) -> Self {
         Self {
             reason: Mutex::new(reason.into()),
+            muted: AtomicBool::new(false),
         }
     }
 }
@@ -157,6 +266,18 @@ impl TtsBackend for UnavailableTtsBackend {
         Err(self.reason.lock().unwrap().clone())
     }
 
+    fn set_rate(&self, _rate: i32) -> Result<(), String> {
+        Err(self.reason.lock().unwrap().clone())
+    }
+
+    fn set_volume(&self, _volume: u32) -> Result<(), String> {
+        Err(self.reason.lock().unwrap().clone())
+    }
+
+    fn set_muted(&self, muted: bool) {
+        self.muted.store(muted, Ordering::Relaxed);
+    }
+
     fn status(&self) -> TtsStatusSnapshot {
         let err = self.reason.lock().unwrap().clone();
         TtsStatusSnapshot {
@@ -164,6 +285,10 @@ impl TtsBackend for UnavailableTtsBackend {
             active_chars: 0,
             last_error: Some(err.clone()),
             backend_label: format!("unavailable: {err}"),
+            rate: 0,
+            volume: DEFAULT_SPEECH_VOLUME,
+            muted: self.muted.load(Ordering::Relaxed),
+            has_last_spoken: false,
         }
     }
 }
@@ -194,6 +319,14 @@ mod windows_sapi {
         Resume {
             reply: mpsc::Sender<Result<(), String>>,
         },
+        SetRate {
+            rate: i32,
+            reply: mpsc::Sender<Result<(), String>>,
+        },
+        SetVolume {
+            volume: u32,
+            reply: mpsc::Sender<Result<(), String>>,
+        },
         QueryStatus {
             reply: mpsc::Sender<TtsStatusSnapshot>,
         },
@@ -214,6 +347,10 @@ mod windows_sapi {
                     active_chars: 0,
                     last_error: None,
                     backend_label: "Windows SAPI 5 (offline)".to_string(),
+                    rate: 0,
+                    volume: DEFAULT_SPEECH_VOLUME,
+                    muted: false,
+                    has_last_spoken: false,
                 },
             }
         }
@@ -262,6 +399,7 @@ mod windows_sapi {
         tx: OnceLock<Result<mpsc::Sender<SapiCommand>, String>>,
         cached_snapshot: Arc<Mutex<TtsStatusSnapshot>>,
         handle: Mutex<Option<std::thread::JoinHandle<()>>>,
+        muted: AtomicBool,
     }
 
     impl WindowsSapiBackend {
@@ -273,8 +411,13 @@ mod windows_sapi {
                     active_chars: 0,
                     last_error: None,
                     backend_label: "Windows SAPI 5 (offline)".to_string(),
+                    rate: 0,
+                    volume: DEFAULT_SPEECH_VOLUME,
+                    muted: false,
+                    has_last_spoken: false,
                 })),
                 handle: Mutex::new(None),
+                muted: AtomicBool::new(false),
             }
         }
 
@@ -417,6 +560,32 @@ mod windows_sapi {
                                     *snap_ref.lock().unwrap() = state.snapshot.clone();
                                     let _ = reply.send(res);
                                 }
+                                SapiCommand::SetRate { rate, reply } => {
+                                    let res = (|| -> Result<(), String> {
+                                        let clamped = rate.clamp(MIN_SAPI_RATE, MAX_SAPI_RATE);
+                                        let voice = state.ensure_voice()?;
+                                        unsafe { voice.SetRate(clamped) }.map_err(|err| {
+                                            format!("failed to set speech rate: {err}")
+                                        })?;
+                                        state.snapshot.rate = clamped;
+                                        Ok(())
+                                    })();
+                                    *snap_ref.lock().unwrap() = state.snapshot.clone();
+                                    let _ = reply.send(res);
+                                }
+                                SapiCommand::SetVolume { volume, reply } => {
+                                    let res = (|| -> Result<(), String> {
+                                        let clamped = volume.clamp(0, 100);
+                                        let voice = state.ensure_voice()?;
+                                        unsafe { voice.SetVolume(clamped as u16) }.map_err(
+                                            |err| format!("failed to set speech volume: {err}"),
+                                        )?;
+                                        state.snapshot.volume = clamped;
+                                        Ok(())
+                                    })();
+                                    *snap_ref.lock().unwrap() = state.snapshot.clone();
+                                    let _ = reply.send(res);
+                                }
                                 SapiCommand::QueryStatus { reply } => {
                                     state.refresh_running_state();
                                     *snap_ref.lock().unwrap() = state.snapshot.clone();
@@ -509,18 +678,54 @@ mod windows_sapi {
                 .map_err(|_| "TTS resume timed out".to_string())?
         }
 
+        fn set_rate(&self, rate: i32) -> Result<(), String> {
+            let tx = self.sender()?;
+            let (reply_tx, reply_rx) = mpsc::channel();
+            tx.send(SapiCommand::SetRate {
+                rate,
+                reply: reply_tx,
+            })
+            .map_err(|_| "TTS worker terminated".to_string())?;
+            reply_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .map_err(|_| "TTS set_rate timed out".to_string())?
+        }
+
+        fn set_volume(&self, volume: u32) -> Result<(), String> {
+            let tx = self.sender()?;
+            let (reply_tx, reply_rx) = mpsc::channel();
+            tx.send(SapiCommand::SetVolume {
+                volume,
+                reply: reply_tx,
+            })
+            .map_err(|_| "TTS worker terminated".to_string())?;
+            reply_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .map_err(|_| "TTS set_volume timed out".to_string())?
+        }
+
+        fn set_muted(&self, muted: bool) {
+            self.muted.store(muted, Ordering::Relaxed);
+            self.cached_snapshot.lock().unwrap().muted = muted;
+        }
+
         fn status(&self) -> TtsStatusSnapshot {
-            if let Some(Ok(tx)) = self.tx.get() {
+            let mut snap = if let Some(Ok(tx)) = self.tx.get() {
                 let (reply_tx, reply_rx) = mpsc::channel();
                 if tx
                     .send(SapiCommand::QueryStatus { reply: reply_tx })
                     .is_ok()
                     && let Ok(snap) = reply_rx.recv_timeout(std::time::Duration::from_millis(250))
                 {
-                    return snap;
+                    snap
+                } else {
+                    self.cached_snapshot.lock().unwrap().clone()
                 }
-            }
-            self.cached_snapshot.lock().unwrap().clone()
+            } else {
+                self.cached_snapshot.lock().unwrap().clone()
+            };
+            snap.muted = self.muted.load(Ordering::Relaxed);
+            snap
         }
     }
 }
@@ -534,6 +739,9 @@ mod tests {
         spoken: Mutex<Vec<String>>,
         state: Mutex<TtsPlaybackState>,
         fail_audio: Mutex<Option<String>>,
+        rate: Mutex<i32>,
+        volume: Mutex<u32>,
+        muted: Mutex<bool>,
     }
 
     impl MockTtsBackend {
@@ -542,6 +750,9 @@ mod tests {
                 spoken: Mutex::new(Vec::new()),
                 state: Mutex::new(TtsPlaybackState::Idle),
                 fail_audio: Mutex::new(None),
+                rate: Mutex::new(0),
+                volume: Mutex::new(DEFAULT_SPEECH_VOLUME),
+                muted: Mutex::new(false),
             }
         }
     }
@@ -580,6 +791,20 @@ mod tests {
             Ok(())
         }
 
+        fn set_rate(&self, rate: i32) -> Result<(), String> {
+            *self.rate.lock().unwrap() = rate;
+            Ok(())
+        }
+
+        fn set_volume(&self, volume: u32) -> Result<(), String> {
+            *self.volume.lock().unwrap() = volume;
+            Ok(())
+        }
+
+        fn set_muted(&self, muted: bool) {
+            *self.muted.lock().unwrap() = muted;
+        }
+
         fn status(&self) -> TtsStatusSnapshot {
             let st = *self.state.lock().unwrap();
             TtsStatusSnapshot {
@@ -595,6 +820,10 @@ mod tests {
                 },
                 last_error: self.fail_audio.lock().unwrap().clone(),
                 backend_label: "mock TTS".to_string(),
+                rate: *self.rate.lock().unwrap(),
+                volume: *self.volume.lock().unwrap(),
+                muted: *self.muted.lock().unwrap(),
+                has_last_spoken: false,
             }
         }
     }
@@ -632,5 +861,101 @@ mod tests {
         let err = tts.speak_bounded("Hello").unwrap_err();
         assert!(err.contains("no audio"));
         assert_eq!(tts.status().state, TtsPlaybackState::Unavailable);
+    }
+
+    #[test]
+    fn tts_controller_rate_and_volume_clamping() {
+        let backend = Arc::new(MockTtsBackend::new());
+        let tts = LocalTtsController::with_backend(Arc::clone(&backend) as Arc<dyn TtsBackend>);
+
+        assert_eq!(tts.status().rate, 0);
+        assert_eq!(tts.status().volume, 100);
+
+        assert_eq!(tts.set_rate(99).unwrap(), 5);
+        assert_eq!(*backend.rate.lock().unwrap(), 5);
+        assert_eq!(tts.status().rate, 5);
+
+        assert_eq!(tts.set_rate(-99).unwrap(), -5);
+        assert_eq!(*backend.rate.lock().unwrap(), -5);
+        assert_eq!(tts.adjust_rate(2).unwrap(), -3);
+        assert_eq!(tts.adjust_rate(i32::MAX).unwrap(), 5);
+        assert_eq!(tts.adjust_rate(i32::MIN).unwrap(), -5);
+
+        assert_eq!(tts.set_volume(250).unwrap(), 100);
+        assert_eq!(*backend.volume.lock().unwrap(), 100);
+        assert_eq!(tts.adjust_volume(-35).unwrap(), 65);
+        assert_eq!(*backend.volume.lock().unwrap(), 65);
+        assert_eq!(tts.status().volume, 65);
+        assert_eq!(tts.adjust_volume(-200).unwrap(), 0);
+        assert_eq!(tts.adjust_volume(i32::MAX).unwrap(), 100);
+        assert_eq!(tts.adjust_volume(i32::MIN).unwrap(), 0);
+    }
+
+    #[test]
+    fn tts_controller_repeat_last_and_clear() {
+        let backend = Arc::new(MockTtsBackend::new());
+        let tts = LocalTtsController::with_backend(Arc::clone(&backend) as Arc<dyn TtsBackend>);
+
+        assert!(!tts.status().has_last_spoken);
+        let empty_err = tts.repeat_last().unwrap_err();
+        assert!(empty_err.contains("nothing"));
+
+        let count = tts.speak_bounded("Hello   world.").unwrap();
+        assert_eq!(count, "Hello world.".chars().count());
+        assert!(tts.status().has_last_spoken);
+
+        let repeated = tts.repeat_last().unwrap();
+        assert_eq!(repeated, count);
+        let spoken = backend.spoken.lock().unwrap();
+        assert_eq!(spoken.as_slice(), &["Hello world.", "Hello world."]);
+        drop(spoken);
+
+        tts.clear_last_spoken();
+        assert!(!tts.status().has_last_spoken);
+        assert!(tts.repeat_last().is_err());
+    }
+
+    #[test]
+    fn tts_controller_muted_skips_feedback_but_allows_explicit_speak() {
+        let backend = Arc::new(MockTtsBackend::new());
+        let tts = LocalTtsController::with_backend(Arc::clone(&backend) as Arc<dyn TtsBackend>);
+
+        assert!(!tts.is_muted());
+        tts.set_muted(true);
+        assert!(tts.is_muted());
+        assert!(*backend.muted.lock().unwrap());
+        assert!(tts.status().muted);
+
+        let skipped = tts.speak_feedback("Done.").unwrap();
+        assert_eq!(skipped, 0);
+        assert!(backend.spoken.lock().unwrap().is_empty());
+        assert!(!tts.status().has_last_spoken);
+
+        let explicit = tts.speak_bounded("Read this explicitly.").unwrap();
+        assert!(explicit > 0);
+        assert!(tts.status().has_last_spoken);
+        assert_eq!(backend.spoken.lock().unwrap().len(), 1);
+
+        tts.set_muted(false);
+        assert!(!tts.is_muted());
+        assert!(!*backend.muted.lock().unwrap());
+        let unmuted = tts.speak_feedback("Now speaking feedback.").unwrap();
+        assert!(unmuted > 0);
+        assert_eq!(backend.spoken.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn unavailable_tts_backend_rejects_rate_and_volume_changes() {
+        let tts =
+            LocalTtsController::with_backend(Arc::new(UnavailableTtsBackend::new("no audio")));
+
+        assert!(tts.set_rate(3).is_err());
+        assert_eq!(tts.status().rate, 0);
+        assert!(tts.set_volume(40).is_err());
+        assert_eq!(tts.status().volume, 100);
+
+        tts.set_muted(true);
+        assert!(tts.status().muted);
+        assert_eq!(tts.speak_feedback("ignored").unwrap(), 0);
     }
 }

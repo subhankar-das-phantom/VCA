@@ -75,7 +75,7 @@ let stabilityTimer = null;
 
 /**
  * Attached tab metadata keyed by numeric Chrome tab ID.
- * @type {Map<number, { tabId: number, attachedAt: number, url: string, title: string }>}
+ * @type {Map<number, { tabId: number, attachedAt: number, url: string, title: string, incognito: boolean }>}
  */
 const attachedTabs = new Map();
 
@@ -427,8 +427,9 @@ function buildStatusSnapshot() {
     attached_tabs: Array.from(attachedTabs.values()).map((entry) => ({
       tab_id: String(entry.tabId),
       attached_at: entry.attachedAt,
-      title: entry.title,
-      url: entry.url,
+      title: entry.incognito ? "" : entry.title,
+      url: entry.incognito ? "" : entry.url,
+      incognito: Boolean(entry.incognito),
     })),
   };
 }
@@ -512,6 +513,7 @@ async function handleAttachTab(rawTabId, entry) {
       attachedAt: attachedTabs.get(tabId).attachedAt,
       url,
       title: typeof tab.title === "string" ? tab.title : "",
+      incognito: Boolean(tab.incognito),
     });
     return {
       ok: true,
@@ -552,6 +554,7 @@ async function handleAttachTab(rawTabId, entry) {
     attachedAt: Date.now(),
     url,
     title: typeof tab.title === "string" ? tab.title : "",
+    incognito: Boolean(tab.incognito),
   });
 
   return {
@@ -759,6 +762,7 @@ async function handleSendCdpCommand(cmd) {
 
   existing.url = url;
   existing.title = typeof tab.title === "string" ? tab.title : "";
+  existing.incognito = Boolean(tab.incognito);
 
   try {
     const cdpParams = isPlainObject(cmd.params) ? cmd.params : {};
@@ -1027,6 +1031,7 @@ chrome.tabs.onUpdated.addListener((tabId, _changeInfo, tab) => {
   }
   entry.url = url;
   entry.title = typeof tab.title === "string" ? tab.title : entry.title;
+  entry.incognito = Boolean(tab.incognito);
 });
 
 // Popup control messages (restricted strictly to this extension's own ID).

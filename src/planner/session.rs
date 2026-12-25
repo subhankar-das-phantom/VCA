@@ -1,23 +1,27 @@
 use crate::automation::application::ApplicationRegistry;
 use crate::automation::controls::EditableControlValidator;
-use crate::automation::platform::PlatformAutomation;
-use crate::browser::BrowserController;
+use crate::automation::platform::{PlatformAutomation, WindowPlacementSnapshot};
+use crate::browser::{BrowserController, BrowserKind};
 use crate::config::{
-    LoadedPreferences, UserPreferences, VcaConfig, clear_preferences_at,
-    load_or_recover_preferences_from, resolve_user_preferences_path, save_preferences_atomically,
+    LoadedPreferences, ResponseStyle, RoutineConfig, RoutineStepConfig, UserPreferences, VcaConfig,
+    clear_preferences_at, load_or_recover_preferences_from, resolve_user_preferences_path,
+    save_preferences_atomically,
 };
 use crate::conversation::{
-    AiDestination, ConversationState, ConversationStateMachine, InputTargetHint, TaskContext,
-    TaskHistoryEntry,
+    AiDestination, ConversationState, ConversationStateMachine, DEFAULT_CONTEXT_TTL_SECS,
+    InputTargetHint, NumberedSelectionList, SelectionCandidate, TaskContext, TaskHistoryEntry,
+    TaskHistoryStatus, UndoEntry,
 };
-use crate::execution::action::{ActionKind, TaskId};
+use crate::execution::action::{
+    ActionKind, ClipboardHistoryOp, DictationEditOp, KeyChord, KeyCode, Modifier, SelectionKind,
+    TaskId, WindowLayoutOp,
+};
 use crate::execution::cancellation::{CancellationController, TaskToken};
 use crate::execution::engine::{ExecutionEngine, PinnedWindowTarget, WorkflowExecutionAuth};
 use crate::execution::result::TaskReport;
-#[cfg(test)]
-use crate::execution::workflow::WorkflowStepState;
 use crate::execution::workflow::{
     WorkflowCoordinator, WorkflowDispatchEnv, WorkflowId, WorkflowPlan, WorkflowReport,
+    WorkflowStepState,
 };
 use crate::intent::{DeterministicParser, ParsedIntent};
 use crate::reasoning::{
@@ -28,7 +32,7 @@ use crate::resolver::{ReferenceResolver, ResolutionResult};
 use crate::safety::{SafetyPolicy, SafetyVerdict};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
 pub struct PendingConfirmation {
@@ -72,6 +76,7 @@ pub struct VcaSession<P: PlatformAutomation> {
     pending_target_clarification: Option<PendingTargetClarification>,
     pending_confirmation: Option<PendingConfirmation>,
     last_authorized_workflow: Option<(WorkflowId, u64, String)>,
+    pre_turn_target_snapshot: Option<(Option<String>, Option<InputTargetHint>, Option<String>)>,
     reasoning: Option<Arc<dyn ReasoningProvider>>,
     last_reasoning_telemetry: Option<ReasoningTelemetry>,
     next_task_id: AtomicU64,
@@ -84,7 +89,7 @@ impl<P: PlatformAutomation> VcaSession<P> {
             config,
             registry,
             state_machine: ConversationStateMachine::new(),
-            context: TaskContext::default(),
+            context: TaskContext::default().with_ttl(Duration::from_secs(DEFAULT_CONTEXT_TTL_SECS)),
             cancellation: CancellationController::new(),
             engine,
             workflows: WorkflowCoordinator::new(),
@@ -92,6 +97,7 @@ impl<P: PlatformAutomation> VcaSession<P> {
             pending_target_clarification: None,
             pending_confirmation: None,
             last_authorized_workflow: None,
+            pre_turn_target_snapshot: None,
             reasoning: None,
             last_reasoning_telemetry: None,
             next_task_id: AtomicU64::new(1),
@@ -114,7 +120,7 @@ impl<P: PlatformAutomation> VcaSession<P> {
             config,
             registry,
             state_machine: ConversationStateMachine::new(),
-            context: TaskContext::default(),
+            context: TaskContext::default().with_ttl(Duration::from_secs(DEFAULT_CONTEXT_TTL_SECS)),
             cancellation: CancellationController::new(),
             engine,
             workflows: WorkflowCoordinator::new(),
@@ -122,9 +128,25 @@ impl<P: PlatformAutomation> VcaSession<P> {
             pending_target_clarification: None,
             pending_confirmation: None,
             last_authorized_workflow: None,
+            pre_turn_target_snapshot: None,
             reasoning: None,
             last_reasoning_telemetry: None,
             next_task_id: AtomicU64::new(1),
+        }
+    }
+
+    /// Syncs runtime preferences into the execution engine and local TTS controller.
+    pub fn sync_runtime_preferences(&mut self) {
+        let clip_enabled = self.config.general.clipboard_history_enabled
+            || self.preferences.clipboard_history_enabled;
+        self.engine.set_clipboard_history_enabled(clip_enabled);
+        if !clip_enabled {
+            self.context.clipboard_history.clear();
+        }
+        if let Some(tts) = self.engine.tts() {
+            let _ = tts.set_rate(self.preferences.tts_rate);
+            let _ = tts.set_volume(self.preferences.tts_volume);
+            tts.set_muted(self.preferences.response_style == ResponseStyle::Silent);
         }
     }
 
@@ -136,6 +158,7 @@ impl<P: PlatformAutomation> VcaSession<P> {
         let path = resolve_user_preferences_path(explicit_path);
         let loaded = load_or_recover_preferences_from(&path);
         self.preferences = loaded.preferences.clone();
+        self.sync_runtime_preferences();
         loaded
     }
 
@@ -143,6 +166,7 @@ impl<P: PlatformAutomation> VcaSession<P> {
     pub fn set_user_preferences(&mut self, prefs: UserPreferences) -> anyhow::Result<()> {
         let normalized = prefs.normalized()?;
         self.preferences = normalized;
+        self.sync_runtime_preferences();
         Ok(())
     }
 
@@ -472,6 +496,13 @@ impl<P: PlatformAutomation> VcaSession<P> {
 
         match parsed {
             ParsedIntent::DictationText(text) => {
+                // CRITICAL P0 FIX: refuse blind dictation when previous target verification failed.
+                if self.context.last_target_verification_failed {
+                    let msg = self.format_unverified_target_refusal("dictate text");
+                    self.state_machine
+                        .transition(ConversationState::WaitingForUser);
+                    return Err(msg);
+                }
                 let target_app = self
                     .context
                     .active_input_target
@@ -580,7 +611,36 @@ impl<P: PlatformAutomation> VcaSession<P> {
                 }
             }
 
+            ParsedIntent::Actions { ref actions, .. }
+                if actions.len() == 1 && is_session_handled_action(&actions[0]) =>
+            {
+                let action = actions[0].clone();
+                self.handle_session_action(task_id, utterance, action).await
+            }
+
             other => {
+                // Guard EnterDictation when last target verification failed and no explicit focus
+                // action precedes it in this turn.
+                if let ParsedIntent::Actions { ref actions, .. } = other
+                    && self.context.last_target_verification_failed
+                    && actions
+                        .iter()
+                        .any(|a| matches!(a, ActionKind::EnterDictation { .. }))
+                    && !actions.iter().any(|a| {
+                        matches!(
+                            a,
+                            ActionKind::FocusApplication { .. }
+                                | ActionKind::OpenApplication { .. }
+                        )
+                    })
+                {
+                    let msg = self.format_unverified_target_refusal("start dictation");
+                    self.state_machine
+                        .transition(ConversationState::WaitingForUser);
+                    return Err(msg);
+                }
+                self.engine
+                    .set_reading_section_offset(self.context.reading_section_offset);
                 if let ParsedIntent::ReferenceRequest {
                     kind: crate::intent::ReferenceKind::PrepareWriteInApp { ref app_id },
                     ..
@@ -593,22 +653,53 @@ impl<P: PlatformAutomation> VcaSession<P> {
                         .resolve_app(app_id)
                         .map(|a| a.display_name.as_str())
                         .unwrap_or(app_id);
+                    let selection_items: Vec<SelectionCandidate> = windows
+                        .iter()
+                        .take(8)
+                        .enumerate()
+                        .map(|(i, w)| {
+                            let label = if w.title.trim().is_empty() {
+                                w.process_name.clone()
+                            } else {
+                                w.title.trim().to_string()
+                            };
+                            SelectionCandidate {
+                                index: i + 1,
+                                label,
+                                hwnd: Some(w.hwnd),
+                                pid: Some(w.pid),
+                                app_id: Some(app_id.clone()),
+                                tab_id: None,
+                                url: None,
+                                result_index: None,
+                            }
+                        })
+                        .collect();
+                    self.context.active_selection = Some(NumberedSelectionList {
+                        kind: SelectionKind::Window,
+                        items: selection_items,
+                        created_at: Instant::now(),
+                        ttl: Duration::from_secs(120),
+                        generation: self.cancellation.current_generation(),
+                    });
+                    self.context.last_target_verification_failed = true;
                     let titles: Vec<String> = windows
                         .iter()
                         .take(4)
-                        .map(|w| {
+                        .enumerate()
+                        .map(|(i, w)| {
                             let t = w.title.trim();
                             if t.is_empty() {
-                                w.process_name.clone()
+                                format!("{}. {}", i + 1, w.process_name)
                             } else {
-                                format!("'{t}'")
+                                format!("{}. '{t}'", i + 1)
                             }
                         })
                         .collect();
                     self.state_machine
                         .transition(ConversationState::WaitingForUser);
                     return Err(format!(
-                        "Multiple {display} windows are open ({}); which window should I write in?",
+                        "Multiple {display} windows are open ({}); say 'select 1', 'select 2', etc. to choose which window.",
                         titles.join(", ")
                     ));
                 }
@@ -964,9 +1055,46 @@ impl<P: PlatformAutomation> VcaSession<P> {
         token: Option<TaskToken>,
     ) -> TaskReport {
         let report = wf_report.task_report;
+        let pre_snapshot = self.pre_turn_target_snapshot.take();
+
+        // Drain side-channel results from ExecutionEngine into bounded TaskContext.
+        for undo in self.engine.drain_pending_undo_entries() {
+            self.context.push_undo(undo);
+        }
+        if let Some(mut sel) = self.engine.take_pending_selection() {
+            sel.generation = report.generation;
+            self.context.active_selection = Some(sel);
+        }
+        if let Some(clip_text) = self.engine.take_last_clipboard_text() {
+            let clip_enabled = self.config.general.clipboard_history_enabled
+                || self.preferences.clipboard_history_enabled;
+            self.context.clipboard_history.push(clip_text, clip_enabled);
+        }
+        self.context.reading_section_offset = self.engine.reading_section_offset();
+
+        let rollback_target_context =
+            |ctx: &mut TaskContext,
+             snap: Option<(Option<String>, Option<InputTargetHint>, Option<String>)>| {
+                if let Some((prev_app, prev_input, prev_browser)) = snap {
+                    ctx.active_app = prev_app;
+                    ctx.active_input_target = prev_input;
+                    ctx.active_browser = prev_browser;
+                }
+            };
+
         if report.cancelled {
+            rollback_target_context(&mut self.context, pre_snapshot);
             self.pending_target_clarification = None;
             self.pending_confirmation = None;
+            self.context
+                .mark_task_status(report.task_id.0, TaskHistoryStatus::Cancelled);
+            let msg = report
+                .outcomes
+                .last()
+                .map(|o| o.message.clone())
+                .unwrap_or_else(|| "Cancelled".to_string());
+            self.context
+                .record_action_outcome(format!("Cancelled: {msg}"), TaskHistoryStatus::Cancelled);
             self.state_machine.cancel();
         } else if let Some(ref prompt) = report.confirmation_prompt {
             self.pending_target_clarification = None;
@@ -976,16 +1104,41 @@ impl<P: PlatformAutomation> VcaSession<P> {
             self.state_machine
                 .transition(ConversationState::WaitingForUser);
         } else if let Some(ref blocked) = report.blocked_reason {
+            rollback_target_context(&mut self.context, pre_snapshot);
             self.pending_target_clarification = None;
             self.pending_confirmation = None;
+            self.context
+                .mark_task_status(report.task_id.0, TaskHistoryStatus::Failed);
+            self.context
+                .record_action_outcome(blocked.clone(), TaskHistoryStatus::Failed);
             self.state_machine.fail(blocked.clone());
         } else if exits_dictation && report.outcomes.iter().all(|o| o.is_completed()) {
             self.pending_target_clarification = None;
             self.pending_confirmation = None;
+            self.context
+                .mark_task_status(report.task_id.0, TaskHistoryStatus::Succeeded);
+            let msg = report
+                .outcomes
+                .last()
+                .map(|o| o.message.clone())
+                .unwrap_or_else(|| "Exited dictation mode.".to_string());
+            self.context
+                .record_action_outcome(msg, TaskHistoryStatus::Succeeded);
+            self.context.last_target_verification_failed = false;
             self.state_machine.exit_dictation();
         } else if wants_dictation && report.outcomes.iter().all(|o| o.is_completed()) {
             self.pending_target_clarification = None;
             self.pending_confirmation = None;
+            self.context
+                .mark_task_status(report.task_id.0, TaskHistoryStatus::Succeeded);
+            let msg = report
+                .outcomes
+                .last()
+                .map(|o| o.message.clone())
+                .unwrap_or_else(|| "Entered dictation mode.".to_string());
+            self.context
+                .record_action_outcome(msg, TaskHistoryStatus::Succeeded);
+            self.context.last_target_verification_failed = false;
             self.state_machine.enter_dictation();
         } else if report.outcomes.iter().all(|o| o.is_completed()) {
             self.pending_target_clarification = None;
@@ -1012,14 +1165,48 @@ impl<P: PlatformAutomation> VcaSession<P> {
                 snap.important_points = vec![short];
             }
             self.sync_verified_input_target_after_completion(&report);
+            self.context
+                .mark_task_status(report.task_id.0, TaskHistoryStatus::Succeeded);
+            let msg = report
+                .outcomes
+                .last()
+                .map(|o| o.message.clone())
+                .unwrap_or_else(|| "Completed.".to_string());
+            self.context
+                .record_action_outcome(msg, TaskHistoryStatus::Succeeded);
+            self.context.last_target_verification_failed = false;
             self.state_machine.transition(ConversationState::Idle);
         } else if let Some(last) = report.outcomes.last() {
+            // CRITICAL P0 FIX: never leave active_app / active_input_target / active_browser
+            // polluted after a failed or ambiguous target action!
+            rollback_target_context(&mut self.context, pre_snapshot);
             self.pending_confirmation = None;
-            let is_unified_control_ambiguity = last.message.contains("multiple plausible controls");
-            let is_uia_ambiguity = last
-                .message
-                .contains("multiple plausible editable controls");
-            let is_browser_ambiguity = last.message.contains("multiple plausible browser controls");
+            self.context
+                .mark_task_status(report.task_id.0, TaskHistoryStatus::Failed);
+            self.context
+                .record_action_outcome(last.message.clone(), TaskHistoryStatus::Failed);
+            let msg_lower = last.message.to_ascii_lowercase();
+            let is_target_failure = msg_lower.contains("multiple ")
+                || msg_lower.contains("no matching visible window")
+                || msg_lower.contains("wrong foreground")
+                || msg_lower.contains("foreground window mismatch")
+                || msg_lower.contains("focus verification")
+                || msg_lower.contains("no enabled editable control")
+                || msg_lower.contains("elevated")
+                || msg_lower.contains("not ready");
+            if is_target_failure {
+                self.context.last_target_verification_failed = true;
+            }
+            let is_window_selection_ambiguity =
+                msg_lower.contains("windows are open") && self.context.active_selection.is_some();
+            let is_unified_control_ambiguity = !is_window_selection_ambiguity
+                && last.message.contains("multiple plausible controls");
+            let is_uia_ambiguity = !is_window_selection_ambiguity
+                && last
+                    .message
+                    .contains("multiple plausible editable controls");
+            let is_browser_ambiguity = !is_window_selection_ambiguity
+                && last.message.contains("multiple plausible browser controls");
             if is_unified_control_ambiguity || is_uia_ambiguity || is_browser_ambiguity {
                 if let Some(tok) = token {
                     self.capture_pending_target_clarification(tok, is_browser_ambiguity);
@@ -1028,7 +1215,12 @@ impl<P: PlatformAutomation> VcaSession<P> {
                     .transition(ConversationState::WaitingForUser);
             } else {
                 self.pending_target_clarification = None;
-                self.state_machine.fail(last.message.clone());
+                if msg_lower.contains("multiple ") && self.context.active_selection.is_some() {
+                    self.state_machine
+                        .transition(ConversationState::WaitingForUser);
+                } else {
+                    self.state_machine.fail(last.message.clone());
+                }
             }
         }
         report
@@ -1053,14 +1245,18 @@ impl<P: PlatformAutomation> VcaSession<P> {
             plan = plan.with_sequential_dependencies();
         }
         self.context.set_active_workflow(plan.id.0);
+        self.pre_turn_target_snapshot = Some((
+            self.context.active_app.clone(),
+            self.context.active_input_target.clone(),
+            self.context.active_browser.clone(),
+        ));
         self.record_context_from_actions(task_id, utterance, &actions);
 
-        let wants_dictation = actions
-            .iter()
-            .any(|a| matches!(a, ActionKind::EnterDictation { .. }));
-        let exits_dictation = actions
-            .iter()
-            .any(|a| matches!(a, ActionKind::ExitDictation));
+        let was_dictating = self.state_machine.is_dictating();
+        let (wants_dictation, exits_dictation) =
+            dictation_flags_for_actions(&actions, was_dictating);
+        let initial_pinned =
+            initial_pinned.or_else(|| self.resolve_verified_dictation_pin(&actions));
 
         self.state_machine.transition(ConversationState::Executing);
         let mut options = self.workflows.execution_options();
@@ -1084,6 +1280,692 @@ impl<P: PlatformAutomation> VcaSession<P> {
             self.context.mark_task_cancelled(task_id.0);
         }
         self.finalize_workflow_report(wf_report, wants_dictation, exits_dictation, Some(token))
+    }
+
+    fn format_unverified_target_refusal(&self, attempted: &str) -> String {
+        if let Some(ref sel) = self.context.active_selection
+            && !sel.is_expired()
+            && !sel.items.is_empty()
+        {
+            return format!(
+                "Cannot {attempted} because the target window is not verified. Multiple options are available:\n{}\nSay 'select 1', 'select 2', etc. first.",
+                sel.format_numbered()
+            );
+        }
+        format!(
+            "Cannot {attempted} because the previous target verification failed. Please focus or select a single window first."
+        )
+    }
+
+    fn make_session_report(
+        &mut self,
+        task_id: TaskId,
+        action: ActionKind,
+        msg: String,
+        status: TaskHistoryStatus,
+    ) -> TaskReport {
+        let tok = self.cancellation.begin_task(None);
+        let mut rec = crate::execution::action::ActionRecord::new(
+            crate::execution::action::ActionId(1),
+            task_id,
+            tok.generation,
+            action,
+        );
+        match status {
+            TaskHistoryStatus::Succeeded => {
+                rec.transition(crate::execution::action::ExecutionLifecycle::Completed);
+                rec.verification = crate::execution::action::VerificationStatus::Verified {
+                    detail: msg.clone(),
+                };
+            }
+            TaskHistoryStatus::Failed => {
+                rec.transition(crate::execution::action::ExecutionLifecycle::Failed {
+                    error: msg.clone(),
+                });
+                rec.verification = crate::execution::action::VerificationStatus::Failed {
+                    reason: msg.clone(),
+                };
+            }
+            TaskHistoryStatus::Cancelled => {
+                rec.transition(crate::execution::action::ExecutionLifecycle::Cancelled {
+                    reason: msg.clone(),
+                });
+                rec.verification = crate::execution::action::VerificationStatus::Skipped {
+                    reason: msg.clone(),
+                };
+            }
+        }
+        self.context.record_action_outcome(msg.clone(), status);
+        let outcome = crate::execution::result::ActionOutcome {
+            latencies: rec.timestamps.breakdown(),
+            record: rec,
+            message: msg,
+        };
+        if status == TaskHistoryStatus::Succeeded {
+            self.state_machine.transition(ConversationState::Idle);
+        }
+        TaskReport {
+            task_id,
+            generation: tok.generation,
+            outcomes: vec![outcome],
+            cancelled: status == TaskHistoryStatus::Cancelled,
+            blocked_reason: None,
+            confirmation_prompt: None,
+        }
+    }
+
+    fn resolve_routine_by_name(&self, name: &str) -> Option<(String, &RoutineConfig)> {
+        let needle = name.trim().to_ascii_lowercase();
+        if needle.is_empty() {
+            return None;
+        }
+        self.config
+            .routines
+            .iter()
+            .find(|(key, cfg)| {
+                key.eq_ignore_ascii_case(&needle)
+                    || cfg.display_name.eq_ignore_ascii_case(&needle)
+                    || cfg.aliases.iter().any(|a| a.eq_ignore_ascii_case(&needle))
+            })
+            .map(|(k, v)| (k.clone(), v))
+    }
+
+    fn routine_steps_to_actions(&self, routine: &RoutineConfig) -> Result<Vec<ActionKind>, String> {
+        routine.validate().map_err(|e| e.to_string())?;
+        let default_browser = self.effective_default_browser().to_string();
+        let mut actions = Vec::with_capacity(routine.steps.len());
+        for step in &routine.steps {
+            match step {
+                RoutineStepConfig::OpenApp { app_id } => {
+                    actions.push(ActionKind::OpenApplication {
+                        app_id: app_id.clone(),
+                        args: Vec::new(),
+                    });
+                }
+                RoutineStepConfig::FocusApp { app_id } => {
+                    actions.push(ActionKind::FocusApplication {
+                        app_id: app_id.clone(),
+                    });
+                }
+                RoutineStepConfig::OpenFolder { folder } => {
+                    actions.push(ActionKind::OpenFolder {
+                        target: folder.clone(),
+                    });
+                }
+                RoutineStepConfig::Navigate { url, browser_id } => {
+                    actions.push(ActionKind::NavigateBrowser {
+                        browser_id: browser_id
+                            .clone()
+                            .unwrap_or_else(|| default_browser.clone()),
+                        url: url.clone(),
+                    });
+                }
+                RoutineStepConfig::WindowLayout { app_id, layout } => {
+                    let op = match layout.trim().to_ascii_lowercase().as_str() {
+                        "maximize" => WindowLayoutOp::Maximize,
+                        "minimize" => WindowLayoutOp::Minimize,
+                        "restore" => WindowLayoutOp::Restore,
+                        "snap_left" | "snap left" => WindowLayoutOp::SnapLeft,
+                        "snap_right" | "snap right" => WindowLayoutOp::SnapRight,
+                        "minimize_all" | "minimize all" => WindowLayoutOp::MinimizeAll,
+                        other => {
+                            return Err(format!("Unsupported routine window layout '{other}'"));
+                        }
+                    };
+                    actions.push(ActionKind::ManageWindow {
+                        app_id: app_id.clone(),
+                        layout: op,
+                    });
+                }
+                RoutineStepConfig::Note { text } => {
+                    actions.push(ActionKind::ReportContextSummary {
+                        source_label: "routine note".to_string(),
+                        summary: text.clone(),
+                    });
+                }
+            }
+        }
+        Ok(actions)
+    }
+
+    async fn handle_session_action(
+        &mut self,
+        task_id: TaskId,
+        utterance: &str,
+        action: ActionKind,
+    ) -> Result<TaskReport, String> {
+        match action.clone() {
+            ActionKind::CancelSelection => {
+                self.context.active_selection = None;
+                Ok(self.make_session_report(
+                    task_id,
+                    action,
+                    "Selection cancelled.".to_string(),
+                    TaskHistoryStatus::Succeeded,
+                ))
+            }
+            ActionKind::ShowSelectionOptions => {
+                let msg = match self.context.active_selection.as_ref() {
+                    Some(sel) if !sel.is_expired() && !sel.items.is_empty() => {
+                        format!("Available options:\n{}", sel.format_numbered())
+                    }
+                    _ => "No active selection options.".to_string(),
+                };
+                Ok(self.make_session_report(task_id, action, msg, TaskHistoryStatus::Succeeded))
+            }
+            ActionKind::SelectNumberedTarget { index } => {
+                let candidate = match self.context.active_selection.as_ref() {
+                    Some(sel) if !sel.is_expired() => {
+                        let kind = sel.kind;
+                        sel.get(index).cloned().map(|c| (kind, c))
+                    }
+                    _ => None,
+                };
+                let Some((kind, cand)) = candidate else {
+                    return Err(format!(
+                        "Option {index} is not available or the selection list has expired."
+                    ));
+                };
+                match kind {
+                    SelectionKind::Window => {
+                        let Some(hwnd) = cand.hwnd else {
+                            return Err(format!("Option {index} has no window handle."));
+                        };
+                        let focused = self
+                            .engine
+                            .platform()
+                            .focus_window(hwnd)
+                            .map_err(|e| e.to_string())?;
+                        let resolved_app = cand.app_id.clone().unwrap_or_else(|| {
+                            focused
+                                .process_name
+                                .strip_suffix(".exe")
+                                .unwrap_or(&focused.process_name)
+                                .to_ascii_lowercase()
+                        });
+                        self.context.active_app = Some(resolved_app.clone());
+                        self.context.active_input_target = Some(InputTargetHint {
+                            app_id: resolved_app,
+                            window_title_hint: Some(focused.title.clone()),
+                            hwnd_raw: Some(focused.hwnd),
+                        });
+                        self.context.active_selection = None;
+                        self.context.last_target_verification_failed = false;
+                        Ok(self.make_session_report(
+                            task_id,
+                            action,
+                            format!("Selected {}: '{}'.", index, cand.label),
+                            TaskHistoryStatus::Succeeded,
+                        ))
+                    }
+                    SelectionKind::Tab => {
+                        let Some(bc) = self.engine.browser().cloned() else {
+                            return Err("Browser controller is not connected.".to_string());
+                        };
+                        let tok = self.cancellation.begin_task(None);
+                        let tab = bc
+                            .switch_tab_index(index, &tok)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        self.context.active_selection = None;
+                        self.context.last_target_verification_failed = false;
+                        let title = if tab.title.trim().is_empty() {
+                            tab.url.as_str()
+                        } else {
+                            tab.title.trim()
+                        };
+                        Ok(self.make_session_report(
+                            task_id,
+                            action,
+                            format!("Switched to tab {index}: '{title}'."),
+                            TaskHistoryStatus::Succeeded,
+                        ))
+                    }
+                    SelectionKind::SearchResult => {
+                        let Some(url) = cand.url.clone() else {
+                            return Err(format!("Search result {index} has no URL."));
+                        };
+                        if let Some(bc) = self.engine.browser()
+                            && let Ok((_, _, target, _, _)) = bc.active_cdp_binding().await
+                            && bc.is_search_results_stale(&target.url)
+                        {
+                            self.context.active_selection = None;
+                            return Err(
+                                "Search results are stale because the page changed. Please run the search again."
+                                    .to_string(),
+                            );
+                        }
+                        self.context.active_selection = None;
+                        let browser_id = self
+                            .context
+                            .active_browser
+                            .clone()
+                            .unwrap_or_else(|| self.effective_default_browser().to_string());
+                        let report = self
+                            .execute_planned_workflow_with_pinned(
+                                task_id,
+                                utterance,
+                                vec![ActionKind::NavigateBrowser { browser_id, url }],
+                                false,
+                                None,
+                            )
+                            .await;
+                        Ok(report)
+                    }
+                    SelectionKind::UiElement => {
+                        self.context.active_selection = None;
+                        Err(format!(
+                            "UI element selection '{}' requires re-targeting the active window directly.",
+                            cand.label
+                        ))
+                    }
+                }
+            }
+            ActionKind::QueryHistory => {
+                let mut lines = Vec::new();
+                if let Some(ref last) = self.context.last_attempted_action {
+                    lines.push(format!("Last action: {last}"));
+                }
+                if let Some(ref ok) = self.context.last_successful_action {
+                    lines.push(format!("Last succeeded: {ok}"));
+                }
+                if let Some(ref fail) = self.context.last_failed_action {
+                    lines.push(format!("Last failed: {fail}"));
+                }
+                if lines.is_empty() {
+                    lines.push("No actions have been executed in this session yet.".to_string());
+                }
+                Ok(self.make_session_report(
+                    task_id,
+                    action,
+                    lines.join("\n"),
+                    TaskHistoryStatus::Succeeded,
+                ))
+            }
+            ActionKind::RetryLastFailed => {
+                let Some(plan) = self.workflows.last_failed_plan() else {
+                    return Err("There is no failed action to retry.".to_string());
+                };
+                let retry_actions: Vec<ActionKind> = plan
+                    .steps
+                    .iter()
+                    .filter(|s| s.state != WorkflowStepState::Completed)
+                    .map(|s| s.action.clone())
+                    .collect();
+                if retry_actions.is_empty() {
+                    return Err(
+                        "The previous failed plan has no remaining steps to retry.".to_string()
+                    );
+                }
+                self.pre_turn_target_snapshot = Some((
+                    self.context.active_app.clone(),
+                    self.context.active_input_target.clone(),
+                    self.context.active_browser.clone(),
+                ));
+                self.record_context_from_actions(task_id, utterance, &retry_actions);
+                let was_dictating = self.state_machine.is_dictating();
+                let (wants_dictation, exits_dictation) =
+                    dictation_flags_for_actions(&retry_actions, was_dictating);
+                let mut options = self.workflows.execution_options();
+                if retry_actions.len() > 1 && options.retry_readiness_attempts == 0 {
+                    options = options.with_readiness_retries(1);
+                }
+                self.state_machine.transition(ConversationState::Executing);
+                let wf_report = match self
+                    .workflows
+                    .retry_last_failed_with_options(
+                        WorkflowDispatchEnv::new(&self.engine, &self.registry, &self.cancellation),
+                        task_id,
+                        options,
+                    )
+                    .await
+                {
+                    Ok(report) => report,
+                    Err(err) => {
+                        if let Some((prev_app, prev_input, prev_browser)) =
+                            self.pre_turn_target_snapshot.take()
+                        {
+                            self.context.active_app = prev_app;
+                            self.context.active_input_target = prev_input;
+                            self.context.active_browser = prev_browser;
+                        }
+                        self.state_machine.fail(err.clone());
+                        return Err(err);
+                    }
+                };
+                self.context.clear_active_workflow();
+                if wf_report.task_report.cancelled {
+                    self.context.mark_task_cancelled(task_id.0);
+                }
+                let finalized = self.finalize_workflow_report(
+                    wf_report,
+                    wants_dictation,
+                    exits_dictation,
+                    None,
+                );
+                Ok(finalized)
+            }
+            ActionKind::UndoLastAction => {
+                let Some(entry) = self.context.undo_stack.pop() else {
+                    return Err("Nothing to undo yet.".to_string());
+                };
+                let msg = match entry {
+                    UndoEntry::RestoreWindowFocus {
+                        hwnd, title_hint, ..
+                    } => {
+                        let _ = self
+                            .engine
+                            .platform()
+                            .focus_window(hwnd)
+                            .map_err(|e| e.to_string())?;
+                        format!("Restored focus to '{title_hint}'.")
+                    }
+                    UndoEntry::RestoreWindowLayout {
+                        hwnd,
+                        was_minimized,
+                        was_maximized,
+                        rect,
+                    } => {
+                        let snap = WindowPlacementSnapshot {
+                            hwnd,
+                            is_minimized: was_minimized,
+                            is_maximized: was_maximized,
+                            rect,
+                        };
+                        let _ = self
+                            .engine
+                            .platform()
+                            .restore_window_placement(&snap)
+                            .map_err(|e| e.to_string())?;
+                        "Restored previous window layout.".to_string()
+                    }
+                    UndoEntry::SwitchBackTab {
+                        browser_id, title, ..
+                    } => {
+                        let Some(bc) = self.engine.browser().cloned() else {
+                            return Err(
+                                "Browser controller is not connected to switch back.".to_string()
+                            );
+                        };
+                        let kind = BrowserKind::from_app_id(&browser_id)
+                            .ok_or_else(|| format!("Unknown browser '{browser_id}'"))?;
+                        let tok = self.cancellation.begin_task(None);
+                        let _ = bc
+                            .switch_tab(kind, &title, &self.registry, &tok)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        format!("Switched back to tab '{title}'.")
+                    }
+                };
+                Ok(self.make_session_report(task_id, action, msg, TaskHistoryStatus::Succeeded))
+            }
+            ActionKind::RestoreWorkspace => {
+                let mut restored = 0usize;
+                let mut remaining_undo = Vec::new();
+                for entry in self.context.undo_stack.drain(..).rev() {
+                    if let UndoEntry::RestoreWindowLayout {
+                        hwnd,
+                        was_minimized,
+                        was_maximized,
+                        rect,
+                    } = entry
+                    {
+                        let snap = WindowPlacementSnapshot {
+                            hwnd,
+                            is_minimized: was_minimized,
+                            is_maximized: was_maximized,
+                            rect,
+                        };
+                        if self
+                            .engine
+                            .platform()
+                            .restore_window_placement(&snap)
+                            .is_ok()
+                        {
+                            restored += 1;
+                        }
+                    } else {
+                        remaining_undo.push(entry);
+                    }
+                }
+                remaining_undo.reverse();
+                self.context.undo_stack = remaining_undo;
+                if restored == 0 {
+                    return Err(
+                        "No saved window layout snapshot is available to restore.".to_string()
+                    );
+                }
+                Ok(self.make_session_report(
+                    task_id,
+                    action,
+                    format!("Restored {restored} window layout(s)."),
+                    TaskHistoryStatus::Succeeded,
+                ))
+            }
+            ActionKind::ClipboardHistory { op } => {
+                let clip_enabled = self.config.general.clipboard_history_enabled
+                    || self.preferences.clipboard_history_enabled;
+                match op {
+                    ClipboardHistoryOp::Show => {
+                        if !clip_enabled {
+                            return Err(
+                                "Clipboard history is disabled by default for privacy. Enable clipboard_history_enabled in config or preferences first."
+                                    .to_string(),
+                            );
+                        }
+                        let items = self.context.clipboard_history.list();
+                        if items.is_empty() {
+                            return Ok(self.make_session_report(
+                                task_id,
+                                action,
+                                "Clipboard history is empty.".to_string(),
+                                TaskHistoryStatus::Succeeded,
+                            ));
+                        }
+                        let listing: Vec<String> = items
+                            .iter()
+                            .enumerate()
+                            .map(|(i, t)| format!("{}. ({} chars)", i + 1, t.chars().count()))
+                            .collect();
+                        Ok(self.make_session_report(
+                            task_id,
+                            action,
+                            format!(
+                                "Clipboard history ({} item(s)):\n{}",
+                                items.len(),
+                                listing.join("\n")
+                            ),
+                            TaskHistoryStatus::Succeeded,
+                        ))
+                    }
+                    ClipboardHistoryOp::PasteItem { index } => {
+                        if !clip_enabled {
+                            return Err(
+                                "Clipboard history is disabled. Enable clipboard_history_enabled first."
+                                    .to_string(),
+                            );
+                        }
+                        let Some(entry) = self
+                            .context
+                            .clipboard_history
+                            .get(index)
+                            .map(str::to_string)
+                        else {
+                            return Err(format!("Clipboard history item {index} does not exist."));
+                        };
+                        self.engine
+                            .platform()
+                            .write_clipboard_text(&entry)
+                            .map_err(|e| e.to_string())?;
+                        let chord = KeyChord {
+                            modifiers: vec![Modifier::Ctrl],
+                            key: KeyCode::Char('v'),
+                        };
+                        self.engine
+                            .platform()
+                            .press_key(&chord, None)
+                            .map_err(|e| e.to_string())?;
+                        Ok(self.make_session_report(
+                            task_id,
+                            action,
+                            format!(
+                                "Pasted clipboard history item {index} ({} chars).",
+                                entry.chars().count()
+                            ),
+                            TaskHistoryStatus::Succeeded,
+                        ))
+                    }
+                    ClipboardHistoryOp::Clear => {
+                        self.context.clipboard_history.clear();
+                        Ok(self.make_session_report(
+                            task_id,
+                            action,
+                            "Cleared in-memory clipboard history.".to_string(),
+                            TaskHistoryStatus::Succeeded,
+                        ))
+                    }
+                    ClipboardHistoryOp::ToUppercase | ClipboardHistoryOp::ToLowercase => {
+                        let raw = self
+                            .engine
+                            .platform()
+                            .read_clipboard_text(8192)
+                            .map_err(|e| e.to_string())?
+                            .ok_or_else(|| "Clipboard is empty.".to_string())?;
+                        let transformed = if op == ClipboardHistoryOp::ToUppercase {
+                            raw.to_uppercase()
+                        } else {
+                            raw.to_lowercase()
+                        };
+                        self.engine
+                            .platform()
+                            .write_clipboard_text(&transformed)
+                            .map_err(|e| e.to_string())?;
+                        let label = if op == ClipboardHistoryOp::ToUppercase {
+                            "uppercase"
+                        } else {
+                            "lowercase"
+                        };
+                        Ok(self.make_session_report(
+                            task_id,
+                            action,
+                            format!(
+                                "Converted clipboard text to {label} ({} chars).",
+                                transformed.chars().count()
+                            ),
+                            TaskHistoryStatus::Succeeded,
+                        ))
+                    }
+                }
+            }
+            ActionKind::DictationEdit {
+                op: DictationEditOp::Resume,
+            } => {
+                if self.context.last_target_verification_failed {
+                    let msg = self.format_unverified_target_refusal("resume dictation");
+                    self.state_machine
+                        .transition(ConversationState::WaitingForUser);
+                    return Err(msg);
+                }
+                let report = self.make_session_report(
+                    task_id,
+                    action,
+                    "Dictation resumed.".to_string(),
+                    TaskHistoryStatus::Succeeded,
+                );
+                self.state_machine.enter_dictation();
+                Ok(report)
+            }
+            ActionKind::DictationEdit {
+                op: DictationEditOp::Pause,
+            } => {
+                self.state_machine.exit_dictation();
+                Ok(self.make_session_report(
+                    task_id,
+                    action,
+                    "Dictation paused.".to_string(),
+                    TaskHistoryStatus::Succeeded,
+                ))
+            }
+            ActionKind::ShowHelp { ref category } => {
+                let text = crate::intent::parser::format_command_catalog(category.as_deref());
+                Ok(self.make_session_report(task_id, action, text, TaskHistoryStatus::Succeeded))
+            }
+            ActionKind::ListRoutines => {
+                if self.config.routines.is_empty() {
+                    return Ok(self.make_session_report(
+                        task_id,
+                        action,
+                        "No routines are configured yet. Add [routines.<name>] sections in config/local.toml."
+                            .to_string(),
+                        TaskHistoryStatus::Succeeded,
+                    ));
+                }
+                let lines: Vec<String> = self
+                    .config
+                    .routines
+                    .iter()
+                    .map(|(key, cfg)| {
+                        let name = if cfg.display_name.trim().is_empty() {
+                            key.as_str()
+                        } else {
+                            cfg.display_name.trim()
+                        };
+                        format!("- {name} ({} step(s))", cfg.steps.len())
+                    })
+                    .collect();
+                Ok(self.make_session_report(
+                    task_id,
+                    action,
+                    format!("Configured routines:\n{}", lines.join("\n")),
+                    TaskHistoryStatus::Succeeded,
+                ))
+            }
+            ActionKind::ShowRoutineSteps { ref name } => {
+                let Some((key, routine)) = self.resolve_routine_by_name(name) else {
+                    return Err(format!("Routine '{name}' was not found."));
+                };
+                routine.validate().map_err(|e| e.to_string())?;
+                let label = if routine.display_name.trim().is_empty() {
+                    key.as_str()
+                } else {
+                    routine.display_name.trim()
+                };
+                let steps: Vec<String> = routine
+                    .steps
+                    .iter()
+                    .enumerate()
+                    .map(|(i, s)| format!("{}. {:?}", i + 1, s))
+                    .collect();
+                Ok(self.make_session_report(
+                    task_id,
+                    action,
+                    format!("Routine '{label}' steps:\n{}", steps.join("\n")),
+                    TaskHistoryStatus::Succeeded,
+                ))
+            }
+            ActionKind::RunRoutine { ref name } => {
+                let Some((_key, routine)) = self.resolve_routine_by_name(name) else {
+                    return Err(format!("Routine '{name}' was not found."));
+                };
+                let routine_cloned = routine.clone();
+                let actions = self.routine_steps_to_actions(&routine_cloned)?;
+                let report = self
+                    .execute_planned_workflow_with_pinned(task_id, utterance, actions, false, None)
+                    .await;
+                Ok(report)
+            }
+            ActionKind::SetResponseStyle { style } => {
+                self.preferences.response_style = style;
+                self.sync_runtime_preferences();
+                Ok(self.make_session_report(
+                    task_id,
+                    action,
+                    format!("Response style set to {}.", style.label()),
+                    TaskHistoryStatus::Succeeded,
+                ))
+            }
+            other => Err(format!("Unsupported session action: {other:?}")),
+        }
     }
 
     async fn resume_clarification_internal(
@@ -1495,6 +2377,34 @@ impl<P: PlatformAutomation> VcaSession<P> {
             .or_else(|| self.context.active_app.clone())
     }
 
+    fn resolve_verified_dictation_pin(&self, actions: &[ActionKind]) -> Option<PinnedWindowTarget> {
+        if self.context.last_target_verification_failed {
+            return None;
+        }
+        if actions.iter().any(|a| {
+            matches!(
+                a,
+                ActionKind::OpenApplication { .. } | ActionKind::FocusApplication { .. }
+            )
+        }) {
+            return None;
+        }
+        let target_app_id = actions.iter().find_map(|a| match a {
+            ActionKind::EnterDictation {
+                target_app_id: Some(app_id),
+            } => Some(app_id.as_str()),
+            _ => None,
+        })?;
+        let hint = self.context.active_input_target.as_ref()?;
+        if !hint.app_id.eq_ignore_ascii_case(target_app_id) {
+            return None;
+        }
+        let hwnd = hint.hwnd_raw?;
+        let windows = self.collect_open_windows_for_app(target_app_id)?;
+        let exact = windows.into_iter().find(|w| w.hwnd == hwnd)?;
+        Some(PinnedWindowTarget::new(Some(target_app_id.to_string()), exact).with_strict_hwnd(true))
+    }
+
     fn capture_pinned_target_for_actions(
         &self,
         expected_app_id: Option<&str>,
@@ -1608,6 +2518,7 @@ impl<P: PlatformAutomation> VcaSession<P> {
             query: None,
             destination: None,
             was_cancelled: false,
+            status: TaskHistoryStatus::Succeeded,
         };
 
         for act in actions {
@@ -2006,6 +2917,42 @@ impl<P: PlatformAutomation> VcaSession<P> {
             .any(|a| matches!(a, ActionKind::OpenApplication { .. }))
         {
             return Ok((actions, None));
+        }
+        if !actions
+            .iter()
+            .any(|a| matches!(a, ActionKind::FocusApplication { .. }))
+            && let Some(app_id) = actions.iter().find_map(|a| match a {
+                ActionKind::EnterDictation {
+                    target_app_id: Some(app),
+                } => Some(app.clone()),
+                _ => None,
+            })
+            && let Some(pinned_hwnd) = self
+                .context
+                .active_input_target
+                .as_ref()
+                .filter(|h| h.app_id.eq_ignore_ascii_case(&app_id))
+                .and_then(|h| h.hwnd_raw)
+            && !self.context.last_target_verification_failed
+            && let Some(windows) = self.collect_open_windows_for_app(&app_id)
+        {
+            if let Some(exact) = windows.into_iter().find(|w| w.hwnd == pinned_hwnd) {
+                let pinned = PinnedWindowTarget::new(Some(app_id), exact).with_strict_hwnd(true);
+                return Ok((actions, Some(pinned)));
+            }
+            if let Some(ref mut hint) = self.context.active_input_target {
+                hint.hwnd_raw = None;
+            }
+            let display_name = self
+                .registry
+                .resolve_app(&app_id)
+                .map(|a| a.display_name.clone())
+                .unwrap_or_else(|| app_id.clone());
+            let msg = format!(
+                "Cannot start dictation in {display_name}: the previously selected {display_name} window was closed."
+            );
+            self.state_machine.fail(msg.clone());
+            return Err(Err(msg));
         }
         let is_save_as_flow = actions.len() >= 4
             && matches!(actions.last(), Some(ActionKind::VerifyFileSaved { .. }));
@@ -2544,6 +3491,59 @@ fn is_confirmation_accept_phrase(norm: &str) -> bool {
     matches!(
         norm,
         "yes" | "confirm" | "proceed" | "yes confirm" | "go ahead" | "do it"
+    )
+}
+
+fn dictation_flags_for_actions(actions: &[ActionKind], was_dictating: bool) -> (bool, bool) {
+    let wants_dictation = actions.iter().any(|a| {
+        matches!(
+            a,
+            ActionKind::EnterDictation { .. }
+                | ActionKind::DictationEdit {
+                    op: DictationEditOp::Resume
+                }
+        ) || (was_dictating
+            && matches!(
+                a,
+                ActionKind::DictationEdit {
+                    op: DictationEditOp::NewLine
+                        | DictationEditOp::NewParagraph
+                        | DictationEditOp::DeleteLastWord
+                        | DictationEditOp::DeleteLastSentence
+                }
+            ))
+    });
+    let exits_dictation = actions.iter().any(|a| {
+        matches!(
+            a,
+            ActionKind::ExitDictation
+                | ActionKind::DictationEdit {
+                    op: DictationEditOp::Pause
+                }
+        )
+    });
+    (wants_dictation, exits_dictation)
+}
+
+fn is_session_handled_action(action: &ActionKind) -> bool {
+    matches!(
+        action,
+        ActionKind::SelectNumberedTarget { .. }
+            | ActionKind::CancelSelection
+            | ActionKind::ShowSelectionOptions
+            | ActionKind::QueryHistory
+            | ActionKind::RetryLastFailed
+            | ActionKind::UndoLastAction
+            | ActionKind::RestoreWorkspace
+            | ActionKind::ClipboardHistory { .. }
+            | ActionKind::DictationEdit {
+                op: DictationEditOp::Pause | DictationEditOp::Resume
+            }
+            | ActionKind::ShowHelp { .. }
+            | ActionKind::ListRoutines
+            | ActionKind::ShowRoutineSteps { .. }
+            | ActionKind::RunRoutine { .. }
+            | ActionKind::SetResponseStyle { .. }
     )
 }
 

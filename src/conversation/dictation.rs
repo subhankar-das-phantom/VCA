@@ -1,13 +1,16 @@
 use crate::config::DictationConfig;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Maximum number of recent literal segments retained in memory for diagnostics/audit.
 pub const MAX_DICTATION_SEGMENTS: usize = 16;
 
 /// Maximum character length stored per buffered segment entry.
 pub const MAX_DICTATION_SEGMENT_CHARS: usize = 512;
+
+/// Default window for suppressing duplicate final transcripts during dictation.
+pub const DEFAULT_DICTATION_DEDUP_WINDOW: Duration = Duration::from_millis(1500);
 
 /// Locked desktop/control target during an active dictation session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -23,6 +26,7 @@ pub enum DictationSessionState {
     #[default]
     Inactive,
     Active,
+    Paused,
     ReadyForExplicitSubmit,
 }
 
@@ -38,6 +42,8 @@ pub struct DictationSessionManager {
     entered_at: Option<Instant>,
     last_activity_at: Option<Instant>,
     auto_submit_blocked_count: u64,
+    last_dedup_text: Option<String>,
+    last_dedup_at: Option<Instant>,
 }
 
 impl DictationSessionManager {
@@ -81,6 +87,48 @@ impl DictationSessionManager {
         self.state == DictationSessionState::Active
     }
 
+    pub fn is_paused(&self) -> bool {
+        self.state == DictationSessionState::Paused
+    }
+
+    pub fn pause(&mut self) {
+        if self.state == DictationSessionState::Active {
+            self.state = DictationSessionState::Paused;
+            self.last_activity_at = Some(Instant::now());
+        }
+    }
+
+    pub fn resume(&mut self) {
+        if self.state == DictationSessionState::Paused {
+            self.state = DictationSessionState::Active;
+            self.last_activity_at = Some(Instant::now());
+        }
+    }
+
+    /// Returns `true` if `normalized` duplicates the previous final transcript within `window`.
+    pub fn should_suppress_duplicate(&mut self, normalized: &str, window: Duration) -> bool {
+        let key = normalized.trim();
+        if key.is_empty() {
+            return false;
+        }
+        let now = Instant::now();
+        if let (Some(prev_text), Some(prev_at)) = (&self.last_dedup_text, self.last_dedup_at)
+            && prev_text == key
+            && now.duration_since(prev_at) <= window
+        {
+            return true;
+        }
+        self.last_dedup_text = Some(key.to_string());
+        self.last_dedup_at = Some(now);
+        false
+    }
+
+    /// Clears duplicate transcript suppression state.
+    pub fn reset_dedup(&mut self) {
+        self.last_dedup_text = None;
+        self.last_dedup_at = None;
+    }
+
     pub fn can_submit_explicitly(&self) -> bool {
         self.state == DictationSessionState::ReadyForExplicitSubmit && self.segments_count > 0
     }
@@ -96,6 +144,7 @@ impl DictationSessionManager {
         self.entered_at = Some(now);
         self.last_activity_at = Some(now);
         self.auto_submit_blocked_count = 0;
+        self.reset_dedup();
     }
 
     /// Records a literal dictated segment, stripping CR/LF characters so dictation never auto-submits.
@@ -154,7 +203,10 @@ impl DictationSessionManager {
     /// Cleanly exits active dictation without auto-submitting.
     /// Transitions to `ReadyForExplicitSubmit` if non-empty segments were recorded, else `Inactive`.
     pub fn finish(&mut self) {
-        if self.state != DictationSessionState::Active {
+        if !matches!(
+            self.state,
+            DictationSessionState::Active | DictationSessionState::Paused
+        ) {
             return;
         }
 
@@ -220,9 +272,10 @@ impl DictationSessionManager {
                 self.recent_segments.clear();
                 self.entered_at = None;
                 self.last_activity_at = Some(Instant::now());
+                self.reset_dedup();
                 true
             }
-            DictationSessionState::Active => {
+            DictationSessionState::Active | DictationSessionState::Paused => {
                 self.auto_submit_blocked_count += 1;
                 false
             }
@@ -239,6 +292,7 @@ impl DictationSessionManager {
         self.recent_segments.clear();
         self.entered_at = None;
         self.last_activity_at = Some(Instant::now());
+        self.reset_dedup();
     }
 }
 

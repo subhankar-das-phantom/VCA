@@ -1,6 +1,7 @@
 use crate::audio::capture::{ActiveCaptureHandle, AudioCaptureBackend};
 use crate::audio::resampler::AudioFormatSpec;
 use crate::automation::platform::PlatformAutomation;
+use crate::conversation::dictation::DEFAULT_DICTATION_DEDUP_WINDOW;
 use crate::conversation::{
     ConversationMode, ConversationState, DictationSessionManager, DictationTarget,
 };
@@ -86,6 +87,16 @@ impl PreparedSpeechRelease {
 struct InFlightCapture {
     handle: Box<dyn ActiveCaptureHandle>,
     token: TaskToken,
+}
+
+const DICTATION_PAUSED_MESSAGE: &str = "Dictation paused: target window changed or closed. Refocus or select a target before resuming.";
+
+fn normalize_dictation_transcript(raw: &str) -> String {
+    raw.trim()
+        .to_ascii_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Coordinates push-to-talk audio capture, bounded VAD + Moonshine transcription,
@@ -239,7 +250,7 @@ impl<P: PlatformAutomation, A: AudioCaptureBackend> VoicePipelineCoordinator<P, 
                 ..
             }) => {
                 let was_dictating = self.session.state_machine.is_dictating();
-                if was_dictating && !self.dictation.is_active() {
+                if was_dictating && !self.dictation.is_active() && !self.dictation.is_paused() {
                     self.dictation
                         .begin(Self::capture_dictation_target(&self.session));
                 }
@@ -253,11 +264,27 @@ impl<P: PlatformAutomation, A: AudioCaptureBackend> VoicePipelineCoordinator<P, 
                         &self.session.registry,
                         &self.session.config.general.default_browser,
                     );
-                    if matches!(parsed, ParsedIntent::DictationText(_))
-                        && let Some(msg) = self.check_dictation_target_drift()
-                    {
-                        self.restore_mode_after_noop_or_error(None);
-                        return VoiceCycleResult::RecoveredError { message: msg };
+                    if matches!(parsed, ParsedIntent::DictationText(_)) {
+                        if self.dictation.is_paused() {
+                            self.restore_mode_after_noop_or_error(None);
+                            return VoiceCycleResult::RecoveredError {
+                                message: DICTATION_PAUSED_MESSAGE.to_string(),
+                            };
+                        }
+                        if let Some(msg) = self.check_dictation_target_drift() {
+                            self.restore_mode_after_noop_or_error(None);
+                            return VoiceCycleResult::RecoveredError { message: msg };
+                        }
+                        let normalized = normalize_dictation_transcript(&outcome.text);
+                        if self
+                            .dictation
+                            .should_suppress_duplicate(&normalized, DEFAULT_DICTATION_DEDUP_WINDOW)
+                        {
+                            self.restore_mode_after_noop_or_error(None);
+                            return VoiceCycleResult::NoSpeech {
+                                reason: "suppressed duplicate dictation transcript".to_string(),
+                            };
+                        }
                     }
                 }
 
@@ -364,9 +391,23 @@ impl<P: PlatformAutomation, A: AudioCaptureBackend> VoicePipelineCoordinator<P, 
         if self.session.state_machine.is_dictating() {
             self.session.state_machine.exit_dictation();
             self.dictation.exit_via_hotkey();
-        } else if self.dictation.is_active() {
+        } else if self.dictation.is_active() || self.dictation.is_paused() {
             self.dictation.exit_via_hotkey();
         }
+    }
+
+    /// Explicitly resumes a paused dictation session only after verifying the target window.
+    pub fn resume_dictation(&mut self) -> Result<(), String> {
+        if !self.dictation.is_paused() {
+            return Err("dictation session is not paused".to_string());
+        }
+        if let Some(msg) = self.check_dictation_target_drift() {
+            return Err(msg);
+        }
+        self.dictation.resume();
+        self.dictation.reset_dedup();
+        self.session.state_machine.enter_dictation();
+        Ok(())
     }
 
     fn capture_dictation_target(session: &VcaSession<P>) -> Option<DictationTarget> {
@@ -409,16 +450,35 @@ impl<P: PlatformAutomation, A: AudioCaptureBackend> VoicePipelineCoordinator<P, 
         }
     }
 
-    fn check_dictation_target_drift(&self) -> Option<String> {
+    fn check_dictation_target_drift(&mut self) -> Option<String> {
         if !self.session.config.general.verify_foreground_before_typing {
             return None;
         }
         let locked = self.dictation.target()?;
-        let fg_opt = self.session.engine.platform().foreground_window().ok()?;
-        if fg_opt.is_none() && locked.hwnd.is_none() {
+        let locked_app_id = locked.app_id.clone();
+        let locked_hwnd = locked.hwnd;
+
+        let fg_opt = match self.session.engine.platform().foreground_window() {
+            Ok(win) => win,
+            Err(err) => {
+                if self.dictation.is_active() {
+                    self.dictation.pause();
+                }
+                tracing::warn!(
+                    expected_app = ?locked_app_id,
+                    expected_hwnd = ?locked_hwnd,
+                    error = %err,
+                    "dictation auto-paused: failed to verify foreground window"
+                );
+                return Some(DICTATION_PAUSED_MESSAGE.to_string());
+            }
+        };
+
+        if fg_opt.is_none() && locked_hwnd.is_none() && locked_app_id.is_none() {
             return None;
         }
-        let (fg_app_id, fg_hwnd, fg_desc) = match fg_opt {
+
+        let (fg_app_id, fg_hwnd, fg_desc, is_invalid_window) = match fg_opt {
             Some(ref win) => {
                 let resolved_app = self
                     .session
@@ -426,21 +486,31 @@ impl<P: PlatformAutomation, A: AudioCaptureBackend> VoicePipelineCoordinator<P, 
                     .apps()
                     .find(|app| app.to_window_query(None).matches(win))
                     .map(|app| app.id.clone());
+                let invalid = !win.is_visible || win.is_minimized;
                 (
                     resolved_app,
                     Some(win.hwnd),
                     format!("'{}' (hwnd {})", win.process_name, win.hwnd),
+                    invalid,
                 )
             }
-            None => (None, None, "<no foreground window>".to_string()),
+            None => (None, None, "<no foreground window>".to_string(), false),
         };
-        if self.dictation.matches_target(fg_app_id.as_deref(), fg_hwnd) {
+
+        if !is_invalid_window && self.dictation.matches_target(fg_app_id.as_deref(), fg_hwnd) {
             None
         } else {
-            Some(format!(
-                "dictation target drift: expected app {:?} (hwnd {:?}), found {}",
-                locked.app_id, locked.hwnd, fg_desc
-            ))
+            if self.dictation.is_active() {
+                self.dictation.pause();
+            }
+            tracing::warn!(
+                expected_app = ?locked_app_id,
+                expected_hwnd = ?locked_hwnd,
+                found = %fg_desc,
+                invalid_window = is_invalid_window,
+                "dictation auto-paused: target window changed or closed"
+            );
+            Some(DICTATION_PAUSED_MESSAGE.to_string())
         }
     }
 
@@ -472,6 +542,8 @@ impl<P: PlatformAutomation, A: AudioCaptureBackend> VoicePipelineCoordinator<P, 
                 && report.outcomes.iter().all(|o| o.is_completed())
             {
                 self.dictation.record_literal_segment(transcript);
+            } else {
+                self.dictation.reset_dedup();
             }
             return;
         }
@@ -1010,7 +1082,7 @@ mod tests {
         );
         assert!(platform.take_pressed_keys().is_empty());
 
-        // 3. Foreground drift (to Chrome or another Notepad hwnd) blocks typing while keeping DictationMode safe.
+        // 3. Foreground drift (to Chrome or another Notepad hwnd) auto-pauses dictation and blocks typing.
         platform.set_foreground(Some(chrome_win));
         coord.on_ptt_pressed();
         let rel_drift = coord.begin_ptt_release().unwrap();
@@ -1023,15 +1095,17 @@ mod tests {
             .await;
         assert!(matches!(
             drift_res,
-            VoiceCycleResult::RecoveredError { ref message } if message.contains("target drift")
+            VoiceCycleResult::RecoveredError { ref message } if message == DICTATION_PAUSED_MESSAGE
         ));
         assert!(platform.take_typed_texts().is_empty());
         assert!(coord.session.state_machine.is_dictating());
-        assert!(coord.dictation.is_active());
+        assert!(coord.dictation.is_paused());
         assert_eq!(coord.dictation.segments_count(), 3);
 
-        // Same-app different hwnd drift is also caught!
+        // Same-app different hwnd drift stays paused and refuses both typing and resume!
         platform.set_foreground(Some(make_window(1002, "notepad.exe", "Other Notepad")));
+        assert!(coord.resume_dictation().is_err());
+        assert!(coord.dictation.is_paused());
         coord.on_ptt_pressed();
         let rel_hwnd_drift = coord.begin_ptt_release().unwrap();
         let hwnd_drift_res = coord
@@ -1043,12 +1117,34 @@ mod tests {
             .await;
         assert!(matches!(
             hwnd_drift_res,
-            VoiceCycleResult::RecoveredError { .. }
+            VoiceCycleResult::RecoveredError { ref message } if message == DICTATION_PAUSED_MESSAGE
         ));
         assert!(platform.take_typed_texts().is_empty());
+        assert!(coord.dictation.is_paused());
 
-        // 4. Restore target window -> spoken exit transitions to ReadyForExplicitSubmit without pressing Enter.
+        // 4. Restore target window -> still blocks typing until explicitly resumed; then spoken exit transitions to ReadyForExplicitSubmit without pressing Enter.
         platform.set_foreground(Some(notepad_win));
+        coord.on_ptt_pressed();
+        let rel_still_paused = coord.begin_ptt_release().unwrap();
+        let still_paused_res = coord
+            .finish_ptt_release(
+                rel_still_paused,
+                forged_transcript_outcome("Must wait for explicit resume"),
+                Instant::now(),
+            )
+            .await;
+        assert!(matches!(
+            still_paused_res,
+            VoiceCycleResult::RecoveredError { ref message } if message == DICTATION_PAUSED_MESSAGE
+        ));
+        assert!(platform.take_typed_texts().is_empty());
+        assert!(coord.dictation.is_paused());
+
+        coord
+            .resume_dictation()
+            .expect("resume should succeed once locked target is refocused");
+        assert!(coord.dictation.is_active());
+
         coord.on_ptt_pressed();
         let rel_exit = coord.begin_ptt_release().unwrap();
         let exit_res = coord
@@ -1169,5 +1265,272 @@ mod tests {
         assert_eq!(coord.dictation.state(), DictationSessionState::Inactive);
         assert!(!coord.dictation.can_submit_explicitly());
         assert_eq!(coord.dictation.segments_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn dictation_suppresses_duplicate_final_transcripts_without_suppressing_repeated_commands()
+     {
+        let platform = CountingMockPlatform::new();
+        let notepad_win = make_window(1001, "notepad.exe", "Untitled - Notepad");
+        let chrome_win = make_window(2002, "chrome.exe", "Google Chrome");
+        let session = VcaSession::new(platform.clone(), VcaConfig::default(), test_registry());
+        let worker = SpeechPipelineWorker::spawn_with_backends(
+            AudioConfig::default(),
+            SpeechConfig::default(),
+            EnergyVad::new(480, 0.05),
+            MockStt {
+                text: "unused".to_string(),
+                delay: Duration::ZERO,
+            },
+            true,
+        );
+        let mut coord =
+            VoicePipelineCoordinator::new(session, StaticAudioBackend::speech_burst(), worker);
+
+        // Repeated commands in command mode must never be suppressed.
+        for _ in 0..2 {
+            coord.on_ptt_pressed();
+            let rel = coord.begin_ptt_release().unwrap();
+            let res = coord
+                .finish_ptt_release(
+                    rel,
+                    forged_transcript_outcome("Open Chrome"),
+                    Instant::now(),
+                )
+                .await;
+            assert!(matches!(res, VoiceCycleResult::Executed { .. }));
+        }
+        assert_eq!(platform.action_count(), 2);
+
+        // Focus Notepad and enter dictation mode.
+        platform.set_foreground(Some(notepad_win));
+        coord
+            .session
+            .handle_utterance("Open Notepad.")
+            .await
+            .unwrap();
+        coord.on_ptt_pressed();
+        let rel_enter = coord.begin_ptt_release().unwrap();
+        let enter_res = coord
+            .finish_ptt_release(
+                rel_enter,
+                forged_transcript_outcome("Type the prompt."),
+                Instant::now(),
+            )
+            .await;
+        assert!(matches!(enter_res, VoiceCycleResult::Executed { .. }));
+        assert!(coord.dictation.is_active());
+
+        // First dictation transcript inserts normally.
+        coord.on_ptt_pressed();
+        let rel_first = coord.begin_ptt_release().unwrap();
+        let first_res = coord
+            .finish_ptt_release(
+                rel_first,
+                forged_transcript_outcome("Hello world"),
+                Instant::now(),
+            )
+            .await;
+        assert!(matches!(first_res, VoiceCycleResult::Executed { .. }));
+        assert_eq!(platform.take_typed_texts(), vec!["Hello world".to_string()]);
+        assert_eq!(coord.dictation.segments_count(), 1);
+
+        // Duplicate transcript within dedup window (even with casing/whitespace jitter) is suppressed cleanly.
+        coord.on_ptt_pressed();
+        let rel_dup = coord.begin_ptt_release().unwrap();
+        let dup_res = coord
+            .finish_ptt_release(
+                rel_dup,
+                forged_transcript_outcome("  hello   world  "),
+                Instant::now(),
+            )
+            .await;
+        assert!(matches!(
+            dup_res,
+            VoiceCycleResult::NoSpeech { ref reason }
+                if reason == "suppressed duplicate dictation transcript"
+        ));
+        assert!(platform.take_typed_texts().is_empty());
+        assert_eq!(coord.dictation.segments_count(), 1);
+        assert!(coord.dictation.is_active());
+
+        // A different utterance inserts normally and updates dedup state.
+        coord.on_ptt_pressed();
+        let rel_next = coord.begin_ptt_release().unwrap();
+        let next_res = coord
+            .finish_ptt_release(
+                rel_next,
+                forged_transcript_outcome("Second sentence"),
+                Instant::now(),
+            )
+            .await;
+        assert!(matches!(next_res, VoiceCycleResult::Executed { .. }));
+        assert_eq!(
+            platform.take_typed_texts(),
+            vec!["Second sentence".to_string()]
+        );
+        assert_eq!(coord.dictation.segments_count(), 2);
+
+        // Repeating the latest utterance while focus has drifted must auto-pause, not silently suppress.
+        platform.set_foreground(Some(chrome_win));
+        coord.on_ptt_pressed();
+        let rel_drift_same = coord.begin_ptt_release().unwrap();
+        let drift_res = coord
+            .finish_ptt_release(
+                rel_drift_same,
+                forged_transcript_outcome("Second sentence"),
+                Instant::now(),
+            )
+            .await;
+        assert!(matches!(
+            drift_res,
+            VoiceCycleResult::RecoveredError { ref message } if message == DICTATION_PAUSED_MESSAGE
+        ));
+        assert!(platform.take_typed_texts().is_empty());
+        assert!(coord.dictation.is_paused());
+    }
+
+    #[tokio::test]
+    async fn dictation_auto_pauses_on_target_closure_or_minimize_and_blocks_wrong_app_typing() {
+        let platform = CountingMockPlatform::new();
+        let notepad_win = make_window(1001, "notepad.exe", "Untitled - Notepad");
+        let chrome_win = make_window(2002, "chrome.exe", "Google Chrome");
+        platform.set_foreground(Some(notepad_win.clone()));
+
+        let mut session = VcaSession::new(platform.clone(), VcaConfig::default(), test_registry());
+        session.handle_utterance("Open Notepad.").await.unwrap();
+
+        let worker = SpeechPipelineWorker::spawn_with_backends(
+            AudioConfig::default(),
+            SpeechConfig::default(),
+            EnergyVad::new(480, 0.05),
+            MockStt {
+                text: "unused".to_string(),
+                delay: Duration::ZERO,
+            },
+            true,
+        );
+        let mut coord =
+            VoicePipelineCoordinator::new(session, StaticAudioBackend::speech_burst(), worker);
+
+        // Enter dictation locked to Notepad hwnd 1001 and dictate one segment.
+        coord.on_ptt_pressed();
+        let rel_enter = coord.begin_ptt_release().unwrap();
+        let _ = coord
+            .finish_ptt_release(
+                rel_enter,
+                forged_transcript_outcome("Type the prompt."),
+                Instant::now(),
+            )
+            .await;
+        coord.on_ptt_pressed();
+        let rel_seg1 = coord.begin_ptt_release().unwrap();
+        let seg1_res = coord
+            .finish_ptt_release(
+                rel_seg1,
+                forged_transcript_outcome("First line"),
+                Instant::now(),
+            )
+            .await;
+        assert!(matches!(seg1_res, VoiceCycleResult::Executed { .. }));
+        assert_eq!(platform.take_typed_texts(), vec!["First line".to_string()]);
+        assert_eq!(coord.dictation.segments_count(), 1);
+
+        // Target closes (no foreground window) -> auto-pause without typing.
+        platform.set_foreground(None);
+        coord.on_ptt_pressed();
+        let rel_closed = coord.begin_ptt_release().unwrap();
+        let closed_res = coord
+            .finish_ptt_release(
+                rel_closed,
+                forged_transcript_outcome("Lost target text"),
+                Instant::now(),
+            )
+            .await;
+        assert!(matches!(
+            closed_res,
+            VoiceCycleResult::RecoveredError { ref message } if message == DICTATION_PAUSED_MESSAGE
+        ));
+        assert!(platform.take_typed_texts().is_empty());
+        assert!(coord.dictation.is_paused());
+        assert_eq!(coord.dictation.segments_count(), 1);
+
+        // Unrelated app in foreground cannot receive dictated text or resume dictation.
+        platform.set_foreground(Some(chrome_win));
+        assert!(coord.resume_dictation().is_err());
+        coord.on_ptt_pressed();
+        let rel_chrome = coord.begin_ptt_release().unwrap();
+        let chrome_res = coord
+            .finish_ptt_release(
+                rel_chrome,
+                forged_transcript_outcome("Must not type into Chrome"),
+                Instant::now(),
+            )
+            .await;
+        assert!(matches!(
+            chrome_res,
+            VoiceCycleResult::RecoveredError { ref message } if message == DICTATION_PAUSED_MESSAGE
+        ));
+        assert!(platform.take_typed_texts().is_empty());
+        assert!(coord.dictation.is_paused());
+
+        // Refocus Notepad -> typing remains blocked until explicit resume.
+        platform.set_foreground(Some(notepad_win.clone()));
+        coord.on_ptt_pressed();
+        let rel_blocked = coord.begin_ptt_release().unwrap();
+        let blocked_res = coord
+            .finish_ptt_release(
+                rel_blocked,
+                forged_transcript_outcome("Still paused"),
+                Instant::now(),
+            )
+            .await;
+        assert!(matches!(
+            blocked_res,
+            VoiceCycleResult::RecoveredError { ref message } if message == DICTATION_PAUSED_MESSAGE
+        ));
+        assert!(platform.take_typed_texts().is_empty());
+        assert!(coord.dictation.is_paused());
+
+        // Explicit resume succeeds on verified target and allows typing again.
+        coord
+            .resume_dictation()
+            .expect("resume should succeed on verified Notepad target");
+        assert!(coord.dictation.is_active());
+        coord.on_ptt_pressed();
+        let rel_seg2 = coord.begin_ptt_release().unwrap();
+        let seg2_res = coord
+            .finish_ptt_release(
+                rel_seg2,
+                forged_transcript_outcome("Resumed line"),
+                Instant::now(),
+            )
+            .await;
+        assert!(matches!(seg2_res, VoiceCycleResult::Executed { .. }));
+        assert_eq!(
+            platform.take_typed_texts(),
+            vec!["Resumed line".to_string()]
+        );
+        assert_eq!(coord.dictation.segments_count(), 2);
+
+        // Minimized target window auto-pauses and blocks typing.
+        let mut minimized = notepad_win;
+        minimized.is_minimized = true;
+        platform.set_foreground(Some(minimized));
+        coord.on_ptt_pressed();
+        let rel_min = coord.begin_ptt_release().unwrap();
+        let min_res = coord
+            .finish_ptt_release(
+                rel_min,
+                forged_transcript_outcome("Minimized target text"),
+                Instant::now(),
+            )
+            .await;
+        assert!(matches!(
+            min_res,
+            VoiceCycleResult::RecoveredError { ref message } if message == DICTATION_PAUSED_MESSAGE
+        ));
+        assert!(platform.take_typed_texts().is_empty());
+        assert!(coord.dictation.is_paused());
     }
 }

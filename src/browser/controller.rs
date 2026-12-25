@@ -23,6 +23,7 @@ use crate::native_messaging::DEFAULT_PIPE_NAME;
 use crate::safety::{QuarantinedText, UntrustedDataGuard, UntrustedSource};
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::Mutex;
 
@@ -49,6 +50,8 @@ pub struct BrowserController {
     search_url_template: String,
     allow_managed_launch: bool,
     native_messaging_pipe: Option<String>,
+    stop_scroll_flag: Arc<AtomicBool>,
+    last_search_url: std::sync::Mutex<Option<String>>,
 }
 
 impl std::fmt::Debug for BrowserController {
@@ -73,6 +76,8 @@ impl BrowserController {
             search_url_template: "https://www.google.com/search?q={query}".to_string(),
             allow_managed_launch: true,
             native_messaging_pipe: Some(DEFAULT_PIPE_NAME.to_string()),
+            stop_scroll_flag: Arc::new(AtomicBool::new(false)),
+            last_search_url: std::sync::Mutex::new(None),
         }
     }
 
@@ -100,6 +105,8 @@ impl BrowserController {
             search_url_template: "https://www.google.com/search?q={query}".to_string(),
             allow_managed_launch: false,
             native_messaging_pipe: None,
+            stop_scroll_flag: Arc::new(AtomicBool::new(false)),
+            last_search_url: std::sync::Mutex::new(None),
         }
     }
 
@@ -794,9 +801,62 @@ impl BrowserController {
         let mut res = self
             .navigate_with_recovery(browser, &validated_url, token, registry)
             .await?;
+        let recorded = res
+            .tab
+            .as_ref()
+            .map(|t| t.url.clone())
+            .filter(|u| !u.trim().is_empty())
+            .unwrap_or_else(|| validated_url.clone());
+        self.set_last_search_url(Some(recorded));
         res.operation = "search".to_string();
         res.detail = format!("searched '{}' via {validated_url}", query.trim());
         Ok(res)
+    }
+
+    /// Returns the last recorded search results URL, if any.
+    pub fn last_search_url(&self) -> Option<String> {
+        self.last_search_url
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+    }
+
+    /// Updates or clears the last recorded search results URL.
+    pub fn set_last_search_url(&self, url: Option<String>) {
+        if let Ok(mut guard) = self.last_search_url.lock() {
+            *guard = url;
+        }
+    }
+
+    /// Returns `true` when no search results URL is recorded or when `current_url` has navigated
+    /// away from the recorded search results page (ignoring URL `#fragment` jumps).
+    pub fn is_search_results_stale(&self, current_url: &str) -> bool {
+        match self.last_search_url() {
+            Some(ref saved) => {
+                normalize_url_for_compare(saved) != normalize_url_for_compare(current_url)
+            }
+            None => true,
+        }
+    }
+
+    /// Signals any active or pending continuous/edge scroll operation to stop immediately.
+    pub fn request_stop_scrolling(&self) {
+        self.stop_scroll_flag.store(true, Ordering::SeqCst);
+    }
+
+    /// Clears any pending stop-scrolling request.
+    pub fn clear_stop_scrolling(&self) {
+        self.stop_scroll_flag.store(false, Ordering::SeqCst);
+    }
+
+    /// Returns `true` if a scroll stop has been requested.
+    pub fn is_scroll_stop_requested(&self) -> bool {
+        self.stop_scroll_flag.load(Ordering::SeqCst)
+    }
+
+    /// Returns a cloned handle to the controller's interruptible scroll stop flag.
+    pub fn stop_scroll_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.stop_scroll_flag)
     }
 
     async fn reuse_or_reattach_existing(
@@ -1214,6 +1274,103 @@ impl BrowserController {
         Ok(res)
     }
 
+    /// Lists open tabs scoped strictly to the active incognito/normal context isolation boundary.
+    pub async fn list_tabs_detailed(
+        &self,
+        token: &TaskToken,
+    ) -> Result<Vec<BrowserTab>, BrowserError> {
+        let (transport, current_target_id, current_incog) = {
+            let mut guard = self.state.lock().await;
+            let (transport, _, target) = snapshot_session(&mut guard)?;
+            (transport, target.target_id, guard.active_tab_incognito)
+        };
+        let navigator = BrowserNavigator::new(transport, self.op_timeout);
+        navigator
+            .list_tabs_detailed(Some(&current_target_id), Some(current_incog), token)
+            .await
+    }
+
+    /// Cycles to the next (`delta > 0`) or previous (`delta < 0`) tab in the active context,
+    /// wrapping cleanly around the open tabs list.
+    pub async fn cycle_tab(
+        &self,
+        delta: i8,
+        token: &TaskToken,
+    ) -> Result<BrowserTab, BrowserError> {
+        let mut guard = self.state.lock().await;
+        let current_target_id = guard.active_target.as_ref().map(|t| t.target_id.clone());
+        let current_incog = guard.active_tab_incognito;
+        let (transport, _, _) = snapshot_session(&mut guard)?;
+        let navigator = BrowserNavigator::new(transport, self.op_timeout);
+        let (tab, new_sid) = navigator
+            .cycle_tab(
+                current_target_id.as_deref(),
+                Some(current_incog),
+                delta,
+                token,
+            )
+            .await?;
+        guard.cdp_session_id = Some(new_sid.clone());
+        guard.active_target = Some(identity_from_tab(&tab, Some(new_sid)));
+        guard.active_tab_incognito = tab.incognito;
+        guard.active_element_hint = None;
+        Ok(tab)
+    }
+
+    /// Switches to the 1-based tab index within the active context, returning an explicit error
+    /// if the index is 0 or out of bounds.
+    pub async fn switch_tab_index(
+        &self,
+        index_1based: usize,
+        token: &TaskToken,
+    ) -> Result<BrowserTab, BrowserError> {
+        let mut guard = self.state.lock().await;
+        let current_incog = guard.active_tab_incognito;
+        let (transport, _, _) = snapshot_session(&mut guard)?;
+        let navigator = BrowserNavigator::new(transport, self.op_timeout);
+        let (tab, new_sid) = navigator
+            .switch_tab_index(index_1based, Some(current_incog), token)
+            .await?;
+        guard.cdp_session_id = Some(new_sid.clone());
+        guard.active_target = Some(identity_from_tab(&tab, Some(new_sid)));
+        guard.active_tab_incognito = tab.incognito;
+        guard.active_element_hint = None;
+        Ok(tab)
+    }
+
+    /// Attempts to reopen the last closed tab via safe CDP `Ctrl+Shift+T` key dispatch
+    /// (never `Runtime.evaluate`), refusing cleanly when disconnected or in incognito context.
+    pub async fn reopen_closed_tab(&self, token: &TaskToken) -> Result<String, BrowserError> {
+        let (transport, session_id, is_incognito) = {
+            let mut guard = self.state.lock().await;
+            let (transport, session_id, _) = snapshot_session(&mut guard)?;
+            (transport, session_id, guard.active_tab_incognito)
+        };
+        let navigator = BrowserNavigator::new(transport, self.op_timeout);
+        navigator
+            .reopen_closed_tab(&session_id, is_incognito, token)
+            .await
+    }
+
+    /// Scrolls the active page to the bottom (`to_bottom = true`) or top (`to_bottom = false`)
+    /// using CDP `Input.dispatchKeyEvent` (`End`/`Home`), interruptible via `token` or
+    /// `request_stop_scrolling()`.
+    pub async fn scroll_to_edge(
+        &self,
+        to_bottom: bool,
+        token: &TaskToken,
+    ) -> Result<String, BrowserError> {
+        let (transport, session_id) = {
+            let mut guard = self.state.lock().await;
+            let (transport, session_id, _) = snapshot_session(&mut guard)?;
+            (transport, session_id)
+        };
+        let navigator = BrowserNavigator::new(transport, self.op_timeout);
+        navigator
+            .scroll_to_edge(&session_id, to_bottom, &self.stop_scroll_flag, token)
+            .await
+    }
+
     pub async fn read_page(
         &self,
         max_chars: usize,
@@ -1224,25 +1381,9 @@ impl BrowserController {
             let (transport, session_id, target) = snapshot_session(&mut guard)?;
             (transport, session_id, target, guard.active_tab_incognito)
         };
-        let refreshed_incog = if cached_incognito || transport.is_simulated() {
-            None
-        } else {
-            match crate::browser::targets::BrowserTargetManager::new(Arc::clone(&transport))
-                .list_targets(Some(token), self.op_timeout.min(Duration::from_millis(800)))
-                .await
-            {
-                Ok(targets) => targets
-                    .into_iter()
-                    .find(|t| t.identity.target_id == target.target_id)
-                    .map(|t| t.incognito),
-                Err(_) => None,
-            }
-        };
-        let incognito = refreshed_incog.unwrap_or(cached_incognito);
-        if let Some(incog) = refreshed_incog {
-            let mut guard = self.state.lock().await;
-            guard.active_tab_incognito = incog;
-        }
+        let incognito = self
+            .resolve_tab_incognito(&transport, &target.target_id, cached_incognito, token)
+            .await;
         let discovery = BrowserElementDiscovery::new(transport);
         let raw = discovery
             .read_page_text(Some(&session_id), max_chars, Some(token), self.op_timeout)
@@ -1269,6 +1410,105 @@ impl BrowserController {
             },
             quarantined,
         ))
+    }
+
+    /// Reads a bounded section of visible page text starting at `offset_chars`, slicing cleanly
+    /// at paragraph, sentence, or word boundaries without duplicating or fabricating content.
+    /// Returns `(operation_result, quarantined_text, next_offset_chars, total_chars)`.
+    pub async fn read_page_section(
+        &self,
+        offset_chars: usize,
+        section_chars: usize,
+        token: &TaskToken,
+    ) -> Result<(BrowserOperationResult, QuarantinedText, usize, usize), BrowserError> {
+        let (transport, session_id, target, cached_incognito) = {
+            let mut guard = self.state.lock().await;
+            let (transport, session_id, target) = snapshot_session(&mut guard)?;
+            (transport, session_id, target, guard.active_tab_incognito)
+        };
+        let incognito = self
+            .resolve_tab_incognito(&transport, &target.target_id, cached_incognito, token)
+            .await;
+        let max_fetch = offset_chars.saturating_add(section_chars).max(200_000);
+        let discovery = BrowserElementDiscovery::new(transport);
+        let raw = discovery
+            .read_page_text(Some(&session_id), max_fetch, Some(token), self.op_timeout)
+            .await?;
+        let (section_text, next_offset, total_chars) =
+            slice_page_section(&raw, offset_chars, section_chars);
+        let quarantined =
+            UntrustedDataGuard::wrap_untrusted_text(UntrustedSource::WebPage, &section_text);
+        Ok((
+            BrowserOperationResult {
+                operation: "read_page_section".to_string(),
+                tab: Some(BrowserTab {
+                    tab_id: target.target_id,
+                    session_id: Some(session_id),
+                    title: target.title,
+                    url: target.url,
+                    origin: target.origin,
+                    active: true,
+                    incognito,
+                }),
+                matched_element: None,
+                page_text: Some(section_text),
+                elapsed_ms: 0.0,
+                verified: true,
+                detail: format!(
+                    "Read page section offset={offset_chars} next_offset={next_offset} total_chars={total_chars} (quarantined untrusted data)"
+                ),
+            },
+            quarantined,
+            next_offset,
+            total_chars,
+        ))
+    }
+
+    /// Extracts organic search-result links from the active page via CDP `Accessibility` + `DOM`
+    /// and records `last_search_url` so callers can detect stale result lists after navigation.
+    pub async fn extract_search_result_links(
+        &self,
+        token: &TaskToken,
+    ) -> Result<Vec<crate::browser::models::BrowserElement>, BrowserError> {
+        let (transport, session_id, target) = {
+            let mut guard = self.state.lock().await;
+            snapshot_session(&mut guard)?
+        };
+        let discovery = BrowserElementDiscovery::new(transport);
+        let links = discovery
+            .extract_search_result_links(Some(&session_id), &target, Some(token), self.op_timeout)
+            .await?;
+        self.set_last_search_url(Some(target.url));
+        Ok(links)
+    }
+
+    async fn resolve_tab_incognito(
+        &self,
+        transport: &Arc<dyn CdpTransport>,
+        target_id: &str,
+        cached_incognito: bool,
+        token: &TaskToken,
+    ) -> bool {
+        let refreshed_incog = if cached_incognito || transport.is_simulated() {
+            None
+        } else {
+            match crate::browser::targets::BrowserTargetManager::new(Arc::clone(transport))
+                .list_targets(Some(token), self.op_timeout.min(Duration::from_millis(800)))
+                .await
+            {
+                Ok(targets) => targets
+                    .into_iter()
+                    .find(|t| t.identity.target_id == target_id)
+                    .map(|t| t.incognito),
+                Err(_) => None,
+            }
+        };
+        if let Some(incog) = refreshed_incog {
+            self.state.lock().await.active_tab_incognito = incog;
+            incog
+        } else {
+            cached_incognito
+        }
     }
 
     pub async fn clear_active_element_hint(&self) {
@@ -1383,6 +1623,11 @@ impl BrowserController {
         amount: i32,
         token: &TaskToken,
     ) -> Result<BrowserOperationResult, BrowserError> {
+        if self.stop_scroll_flag.swap(false, Ordering::SeqCst) {
+            return Err(BrowserError::Cancelled(
+                "scrolling stopped by user".to_string(),
+            ));
+        }
         let mut guard = self.state.lock().await;
         let (transport, session_id, target) = snapshot_session(&mut guard)?;
         let mag = amount.abs().max(120);
@@ -1459,6 +1704,99 @@ impl BrowserController {
             let _ = m.shutdown();
         }
     }
+}
+
+fn normalize_url_for_compare(raw: &str) -> String {
+    let trimmed = raw.trim();
+    trimmed
+        .split('#')
+        .next()
+        .unwrap_or(trimmed)
+        .trim_end_matches('/')
+        .to_string()
+}
+
+fn slice_page_section(
+    raw: &str,
+    offset_chars: usize,
+    section_chars: usize,
+) -> (String, usize, usize) {
+    let chars: Vec<char> = raw.chars().collect();
+    let total_chars = chars.len();
+    if offset_chars >= total_chars {
+        return (String::new(), total_chars, total_chars);
+    }
+    if section_chars == 0 {
+        return (String::new(), offset_chars, total_chars);
+    }
+
+    let raw_end = offset_chars.saturating_add(section_chars).min(total_chars);
+    let slice_end = if raw_end == total_chars {
+        total_chars
+    } else {
+        let min_break = offset_chars.saturating_add(section_chars / 3);
+        let mut chosen = None;
+
+        // 1. Prefer paragraph break (double newline or single newline).
+        let mut i = raw_end;
+        while i > min_break {
+            i -= 1;
+            if chars[i] == '\n' {
+                if i > min_break && chars[i - 1] == '\n' {
+                    chosen = Some(i - 1);
+                    break;
+                }
+                if chosen.is_none() {
+                    chosen = Some(i);
+                }
+            }
+        }
+
+        // 2. Otherwise prefer sentence boundary (., !, ? followed by whitespace).
+        if chosen.is_none() {
+            let mut j = raw_end;
+            while j > min_break {
+                j -= 1;
+                if matches!(chars[j], '.' | '!' | '?')
+                    && j + 1 < total_chars
+                    && chars[j + 1].is_whitespace()
+                {
+                    chosen = Some(j + 1);
+                    break;
+                }
+            }
+        }
+
+        // 3. Otherwise break on whitespace.
+        if chosen.is_none() {
+            let mut k = raw_end;
+            while k > min_break {
+                k -= 1;
+                if chars[k].is_whitespace() {
+                    chosen = Some(k);
+                    break;
+                }
+            }
+        }
+
+        chosen.unwrap_or(raw_end)
+    };
+
+    let section: String = chars[offset_chars..slice_end]
+        .iter()
+        .collect::<String>()
+        .trim_end()
+        .to_string();
+
+    let mut next_offset = slice_end;
+    while next_offset < total_chars && chars[next_offset].is_whitespace() {
+        next_offset += 1;
+    }
+    if next_offset <= offset_chars {
+        next_offset = raw_end.max(offset_chars.saturating_add(1)).min(total_chars);
+    }
+
+    (section, next_offset, total_chars)
 }
 
 fn tab_nav_result(operation: &str, tab: BrowserTab, detail: String) -> BrowserOperationResult {
@@ -2847,5 +3185,89 @@ mod tests {
             .await
             .expect("go_back must refresh live target instead of reporting disconnected after link navigation");
         assert!(back_res.detail.contains("http://127.0.0.1:8080/"));
+    }
+
+    #[tokio::test]
+    async fn read_page_section_pages_without_duplication_and_tracks_stale_search_url() {
+        let full_text = "First paragraph.\n\nSecond paragraph is here. Third sentence follows.";
+        let (s1, next1, total1) = slice_page_section(full_text, 0, 30);
+        assert_eq!(total1, full_text.chars().count());
+        assert_eq!(s1, "First paragraph.");
+        assert!(next1 > 0 && next1 < total1);
+
+        let (s2, next2, total2) = slice_page_section(full_text, next1, 30);
+        assert_eq!(total2, total1);
+        assert_eq!(s2, "Second paragraph is here.");
+        assert!(next2 > next1 && next2 < total2);
+
+        let (s3, next3, total3) = slice_page_section(full_text, next2, 30);
+        assert_eq!(total3, total1);
+        assert_eq!(s3, "Third sentence follows.");
+        assert_eq!(next3, total3);
+
+        let (s4, next4, _) = slice_page_section(full_text, next3, 30);
+        assert!(s4.is_empty());
+        assert_eq!(next4, total3);
+
+        // Stale search URL detection + read_page_section + stop scrolling flag
+        let transport = Arc::new(MockCdpTransport::new());
+        transport.set_handler(|_sid, method, _params| match method {
+            "Accessibility.getFullAXTree" => Ok(json!({
+                "nodes": [
+                    { "nodeId": "0", "role": { "value": "RootWebArea" }, "name": { "value": "SERP" }, "childIds": ["r1"] },
+                    { "nodeId": "r1", "parentId": "0", "role": { "value": "link" }, "name": { "value": "Result One" }, "childIds": ["h1"], "backendDOMNodeId": 50 },
+                    { "nodeId": "h1", "parentId": "r1", "role": { "value": "heading" }, "name": { "value": "Result One" } }
+                ]
+            })),
+            "DOM.getDocument" => Ok(json!({
+                "root": { "nodeId": 1, "backendNodeId": 1, "documentURL": "https://www.google.com/search?q=vca", "frameId": "main", "children": [] }
+            })),
+            "DOM.describeNode" => Ok(json!({
+                "node": { "localName": "a", "attributes": ["href", "https://example.org/one"] }
+            })),
+            "DOM.getBoxModel" => Ok(json!({
+                "model": { "content": [0.0, 0.0, 100.0, 0.0, 100.0, 20.0, 0.0, 20.0] }
+            })),
+            _ => Ok(json!({})),
+        });
+
+        let controller = BrowserController::for_transport(
+            BrowserKind::Chrome,
+            Arc::clone(&transport) as Arc<dyn CdpTransport>,
+            BrowserTargetIdentity {
+                target_id: "tab-serp".to_string(),
+                session_id: Some("sid-serp".to_string()),
+                origin: "https://www.google.com".to_string(),
+                url: "https://www.google.com/search?q=vca".to_string(),
+                title: "vca - Google Search".to_string(),
+            },
+            Some("sid-serp".to_string()),
+            Duration::from_secs(2),
+        );
+        assert!(controller.is_search_results_stale("https://www.google.com/search?q=vca"));
+
+        let cancel = CancellationController::new();
+        let token = cancel.begin_task(None);
+        let links = controller
+            .extract_search_result_links(&token)
+            .await
+            .expect("extract_search_result_links should succeed");
+        assert_eq!(links.len(), 1);
+        assert_eq!(
+            controller.last_search_url().as_deref(),
+            Some("https://www.google.com/search?q=vca")
+        );
+        assert!(!controller.is_search_results_stale("https://www.google.com/search?q=vca"));
+        assert!(!controller.is_search_results_stale("https://www.google.com/search?q=vca#top"));
+        assert!(controller.is_search_results_stale("https://example.org/one"));
+
+        controller.request_stop_scrolling();
+        assert!(controller.is_scroll_stop_requested());
+        let stopped = controller
+            .scroll_to_edge(true, &token)
+            .await
+            .expect_err("stop flag must cancel scroll_to_edge");
+        assert!(matches!(stopped, BrowserError::Cancelled(_)));
+        assert!(!controller.is_scroll_stop_requested());
     }
 }

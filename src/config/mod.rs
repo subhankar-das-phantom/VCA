@@ -12,6 +12,7 @@ pub use preferences::{
 };
 pub use schema::{
     AppConfigEntry, ApplicationsConfig, AudioConfig, DiagnosticsConfig, DictationConfig,
-    FolderConfigEntry, GeneralConfig, HotkeyConfig, ReasoningBackend, ReasoningConfig,
-    SafetyConfig, SpeechConfig, VcaConfig, built_in_app_defaults,
+    FolderConfigEntry, GeneralConfig, HotkeyConfig, MAX_ROUTINE_STEPS, ReasoningBackend,
+    ReasoningConfig, ResponseStyle, RoutineConfig, RoutineStepConfig, SafetyConfig, SpeechConfig,
+    VcaConfig, built_in_app_defaults,
 };

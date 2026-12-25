@@ -20,6 +20,26 @@ pub struct WindowInfo {
     pub is_elevated: bool,
 }
 
+/// Snapshot of an attached display monitor's usable work area (`rcWork`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MonitorInfo {
+    pub index: usize,
+    pub is_primary: bool,
+    pub work_left: i32,
+    pub work_top: i32,
+    pub work_right: i32,
+    pub work_bottom: i32,
+}
+
+/// Snapshot of a window's placement state for reversible window actions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowPlacementSnapshot {
+    pub hwnd: isize,
+    pub is_minimized: bool,
+    pub is_maximized: bool,
+    pub rect: Option<(i32, i32, i32, i32)>,
+}
+
 /// Criteria used to match an application's main or active window.
 #[derive(Debug, Clone, Default)]
 pub struct WindowQuery {
@@ -481,6 +501,50 @@ pub trait PlatformAutomation: Send + Sync {
         Err(AutomationError::NativeFailure {
             op: "set_window_layout",
             detail: "window layout control not supported on this backend".to_string(),
+        })
+    }
+
+    /// Enumerates attached display monitors ordered left-to-right by work area origin.
+    fn enumerate_monitors(&self) -> Result<Vec<MonitorInfo>, AutomationError> {
+        Ok(Vec::new())
+    }
+
+    /// Captures a window's current placement snapshot (min/max flags and bounds).
+    fn window_placement(
+        &self,
+        _hwnd: isize,
+    ) -> Result<Option<WindowPlacementSnapshot>, AutomationError> {
+        Ok(None)
+    }
+
+    /// Restores a previously captured window placement snapshot.
+    fn restore_window_placement(
+        &self,
+        _snap: &WindowPlacementSnapshot,
+    ) -> Result<WindowInfo, AutomationError> {
+        Err(AutomationError::NativeFailure {
+            op: "restore_window_placement",
+            detail: "window placement restore not supported on this backend".to_string(),
+        })
+    }
+
+    /// Moves a window to another monitor (`0` = next, `-1` = left, `+1` = right).
+    fn move_window_to_monitor(
+        &self,
+        _hwnd: isize,
+        _direction: i8,
+    ) -> Result<WindowInfo, AutomationError> {
+        Err(AutomationError::NativeFailure {
+            op: "move_window_to_monitor",
+            detail: "cross-monitor window move not supported on this backend".to_string(),
+        })
+    }
+
+    /// Minimizes visible non-elevated user top-level windows without closing any app.
+    fn minimize_all_windows(&self) -> Result<usize, AutomationError> {
+        Err(AutomationError::NativeFailure {
+            op: "minimize_all_windows",
+            detail: "minimize all windows not supported on this backend".to_string(),
         })
     }
 

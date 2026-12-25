@@ -1,3 +1,4 @@
+use crate::config::ResponseStyle;
 use crate::safety::UntrustedDataGuard;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -10,9 +11,16 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub const PREFERENCES_SCHEMA_VERSION: u32 = 1;
 pub const MAX_COMMAND_ALIASES: usize = 64;
 pub const MAX_ALIAS_CHARS: usize = 160;
+pub const MIN_TTS_RATE: i32 = -5;
+pub const MAX_TTS_RATE: i32 = 5;
+pub const MAX_TTS_VOLUME: u32 = 100;
 
 fn default_schema_version() -> u32 {
     PREFERENCES_SCHEMA_VERSION
+}
+
+fn default_tts_volume() -> u32 {
+    100
 }
 
 /// Persistent, local-only user preferences and command aliases (zero SQLite, zero secrets).
@@ -31,6 +39,14 @@ pub struct UserPreferences {
     pub command_aliases: BTreeMap<String, String>,
     #[serde(default)]
     pub local_tts_enabled: bool,
+    #[serde(default)]
+    pub clipboard_history_enabled: bool,
+    #[serde(default)]
+    pub response_style: ResponseStyle,
+    #[serde(default)]
+    pub tts_rate: i32,
+    #[serde(default = "default_tts_volume")]
+    pub tts_volume: u32,
 }
 
 impl Default for UserPreferences {
@@ -41,6 +57,10 @@ impl Default for UserPreferences {
             preferred_speech_model: None,
             command_aliases: BTreeMap::new(),
             local_tts_enabled: false,
+            clipboard_history_enabled: false,
+            response_style: ResponseStyle::Brief,
+            tts_rate: 0,
+            tts_volume: 100,
         }
     }
 }
@@ -91,6 +111,20 @@ impl UserPreferences {
 
         for (raw_key, raw_target) in &self.command_aliases {
             validate_alias_entry(raw_key, raw_target)?;
+        }
+
+        if !(MIN_TTS_RATE..=MAX_TTS_RATE).contains(&self.tts_rate) {
+            bail!(
+                "tts_rate {} is out of bounds ({MIN_TTS_RATE}..={MAX_TTS_RATE})",
+                self.tts_rate
+            );
+        }
+
+        if self.tts_volume > MAX_TTS_VOLUME {
+            bail!(
+                "tts_volume {} is out of bounds (0..={MAX_TTS_VOLUME})",
+                self.tts_volume
+            );
         }
 
         Ok(())

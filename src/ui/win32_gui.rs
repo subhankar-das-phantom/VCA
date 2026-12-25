@@ -1,10 +1,16 @@
-use crate::config::VcaConfig;
+use crate::automation::windows::input::write_clipboard_text;
+use crate::build_info::build_identifier;
+use crate::config::{
+    UserPreferences, VcaConfig, load_or_recover_preferences_from, resolve_user_preferences_path,
+    save_preferences_atomically,
+};
 use crate::runtime::{
     ConfirmationPromptInfo, DiscoveredModelInfo, FirstRunDiagnostics, ManagedModelKind,
     RuntimeCommand, RuntimePhase, RuntimeSnapshot, VcaRuntimeHandle,
 };
+use crate::speech::TtsPlaybackState;
 use crate::ui::UiLaunchOptions;
-use crate::ui::settings::{SettingsDraft, set_windows_startup_registration};
+use crate::ui::settings::{SettingsDraft, parse_response_style, set_windows_startup_registration};
 use anyhow::{Result, anyhow};
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
@@ -18,10 +24,10 @@ use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateBitmap,
     CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen, CreateRoundRectRgn,
     CreateSolidBrush, DEFAULT_CHARSET, DEFAULT_PITCH, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
-    DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, Ellipse, EndPaint,
-    FW_BOLD, FW_NORMAL, FW_SEMIBOLD, FillRect, HBRUSH, HDC, HFONT, HGDIOBJ, InvalidateRect, LineTo,
-    MoveToEx, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, RoundRect, SRCCOPY, SelectObject,
-    SetBkColor, SetBkMode, SetTextColor, SetWindowRgn, TRANSPARENT,
+    DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, Ellipse,
+    EndPaint, FW_BOLD, FW_NORMAL, FW_SEMIBOLD, FillRect, HBRUSH, HDC, HFONT, HGDIOBJ,
+    InvalidateRect, LineTo, MoveToEx, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, RoundRect,
+    SRCCOPY, SelectObject, SetBkColor, SetBkMode, SetTextColor, SetWindowRgn, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{
@@ -41,18 +47,19 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
     DestroyWindow, DispatchMessageW, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY,
     GWLP_USERDATA, GetClientRect, GetCursorPos, GetDlgItem, GetMessageW, GetWindowLongPtrW,
-    GetWindowTextLengthW, GetWindowTextW, HICON, HMENU, ICONINFO, IDC_ARROW, IDI_APPLICATION,
-    LWA_ALPHA, LoadCursorW, LoadIconW, MB_ICONERROR, MB_OK, MF_DISABLED, MF_GRAYED, MF_SEPARATOR,
-    MF_STRING, MINMAXINFO, MSG, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW,
-    SPI_GETWORKAREA, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, SendMessageW,
-    SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos,
-    SetWindowTextW, ShowWindow, SystemParametersInfoW, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
-    TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND,
-    WM_CREATE, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM,
-    WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_NULL, WM_PAINT, WM_RBUTTONUP,
-    WM_SETFONT, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPED,
-    WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, HICON, HMENU, ICONINFO, IDC_ARROW,
+    IDI_APPLICATION, LWA_ALPHA, LoadCursorW, LoadIconW, MB_ICONERROR, MB_OK, MF_DISABLED,
+    MF_GRAYED, MF_SEPARATOR, MF_STRING, MINMAXINFO, MSG, MessageBoxW, PostMessageW,
+    PostQuitMessage, RegisterClassExW, SPI_GETWORKAREA, SW_HIDE, SW_RESTORE, SW_SHOW,
+    SW_SHOWNOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SendMessageW, SetForegroundWindow,
+    SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
+    ShowWindow, SystemParametersInfoW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TrackPopupMenu,
+    TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE,
+    WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM, WM_ERASEBKGND,
+    WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_NULL, WM_PAINT, WM_RBUTTONUP, WM_SETFONT,
+    WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPED, WS_OVERLAPPEDWINDOW,
+    WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 use windows::core::{PCWSTR, w};
 
@@ -69,6 +76,11 @@ const PILL_CLASS_NAME: PCWSTR = w!("VcaVoiceOverlayPill");
 const SETTINGS_CLASS_NAME: PCWSTR = w!("VcaSettingsDialogWindow");
 const CONFIRM_CLASS_NAME: PCWSTR = w!("VcaConfirmDialogWindow");
 const SETUP_CLASS_NAME: PCWSTR = w!("VcaSetupDiagnosticsWindow");
+const COMMANDS_CLASS_NAME: PCWSTR = w!("VcaCommandsDialogWindow");
+
+const COMPACT_CLIENT_HEIGHT: i32 = 222;
+const DEFAULT_FULL_WIDTH: i32 = 960;
+const DEFAULT_FULL_HEIGHT: i32 = 740;
 
 // Main Control IDs
 const ID_BTN_LISTEN: isize = 101;
@@ -84,6 +96,8 @@ const ID_EDIT_ACTIVITY: isize = 117;
 const ID_BTN_REFRESH_MODELS: isize = 118;
 const ID_BTN_CLEAR_TASK: isize = 119;
 const ID_BTN_CLEAR_CHAT: isize = 120;
+const ID_BTN_COMPACT: isize = 121;
+const ID_BTN_COMMANDS: isize = 122;
 const ID_MODEL_USE_BASE: isize = 600;
 const ID_MODEL_OFFLOAD_BASE: isize = 620;
 
@@ -96,6 +110,7 @@ const IDM_TRAY_STATUS: usize = 205;
 const IDM_TRAY_SETTINGS: usize = 206;
 const IDM_TRAY_SETUP: usize = 207;
 const IDM_TRAY_EXIT: usize = 208;
+const IDM_TRAY_COMMANDS: usize = 209;
 
 // Confirmation Dialog IDs
 const ID_CONF_ACTION: isize = 401;
@@ -129,11 +144,21 @@ const ID_SET_FOLDER_NAME: isize = 320;
 const ID_SET_FOLDER_PATH: isize = 321;
 const ID_SET_SAVE: isize = 322;
 const ID_SET_CLOSE: isize = 323;
+const ID_SET_RESPONSE_STYLE: isize = 324;
+const ID_SET_CLIP_HISTORY: isize = 325;
+const ID_SET_TTS_RATE: isize = 326;
+const ID_SET_TTS_VOLUME: isize = 327;
 
 // Setup / Diagnostics Dialog IDs
 const ID_SETUP_BODY: isize = 501;
 const ID_SETUP_REFRESH: isize = 502;
 const ID_SETUP_CLOSE: isize = 503;
+const ID_SETUP_COPY_DIAG: isize = 504;
+
+// Searchable Command Reference Dialog IDs
+const ID_CMD_SEARCH: isize = 701;
+const ID_CMD_LIST: isize = 702;
+const ID_CMD_CLOSE: isize = 703;
 
 const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
     COLORREF((r as u32) | ((g as u32) << 8) | ((b as u32) << 16))
@@ -209,6 +234,7 @@ fn phase_colors(phase: RuntimePhase) -> (COLORREF, COLORREF, COLORREF) {
 
 fn is_overlay_active_phase(snap: &RuntimeSnapshot) -> bool {
     snap.listening
+        || snap.dictating
         || matches!(
             snap.phase,
             RuntimePhase::Listening
@@ -217,6 +243,88 @@ fn is_overlay_active_phase(snap: &RuntimeSnapshot) -> bool {
                 | RuntimePhase::WaitingForApplication
                 | RuntimePhase::Executing
         )
+}
+
+/// Returns a distinct `(label, fg, bg, border)` badge representing the assistant's visual state.
+fn visual_state_badge(snap: &RuntimeSnapshot) -> (&'static str, COLORREF, COLORREF, COLORREF) {
+    if snap.dictating {
+        return (
+            "Dictating",
+            rgb(216, 180, 254),
+            rgb(46, 16, 101),
+            rgb(168, 85, 247),
+        );
+    }
+    if snap.listening || snap.phase == RuntimePhase::Listening {
+        return (
+            "Listening",
+            rgb(96, 165, 250),
+            rgb(23, 37, 84),
+            rgb(59, 130, 246),
+        );
+    }
+    match snap.phase {
+        RuntimePhase::Failed => (
+            "Error",
+            rgb(248, 113, 113),
+            rgb(69, 10, 10),
+            rgb(239, 68, 68),
+        ),
+        RuntimePhase::WaitingForClarification => (
+            "Awaiting selection",
+            rgb(253, 224, 71),
+            rgb(59, 47, 11),
+            rgb(234, 179, 8),
+        ),
+        RuntimePhase::ConfirmationRequired => (
+            "Confirmation Required",
+            rgb(251, 191, 36),
+            rgb(69, 26, 3),
+            rgb(217, 119, 6),
+        ),
+        RuntimePhase::Recognizing | RuntimePhase::Interpreting => (
+            "Processing",
+            rgb(56, 189, 248),
+            rgb(12, 45, 72),
+            rgb(14, 165, 233),
+        ),
+        RuntimePhase::WaitingForApplication | RuntimePhase::Executing => (
+            "Executing",
+            rgb(103, 232, 249),
+            rgb(8, 51, 68),
+            rgb(6, 182, 212),
+        ),
+        RuntimePhase::Blocked => (
+            "Blocked",
+            rgb(251, 146, 60),
+            rgb(67, 20, 7),
+            rgb(249, 115, 22),
+        ),
+        _ => match snap.tts_status.state {
+            TtsPlaybackState::Speaking => (
+                "Speaking",
+                rgb(45, 212, 191),
+                rgb(17, 52, 54),
+                rgb(20, 184, 166),
+            ),
+            TtsPlaybackState::Paused => (
+                "Paused",
+                rgb(251, 191, 36),
+                rgb(55, 42, 12),
+                rgb(217, 119, 6),
+            ),
+            _ if snap.last_error.is_some() => (
+                "Error",
+                rgb(248, 113, 113),
+                rgb(69, 10, 10),
+                rgb(239, 68, 68),
+            ),
+            _ => {
+                let (fg, bg, border) = phase_colors(snap.phase);
+                (snap.phase.label(), fg, bg, border)
+            }
+        },
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -589,7 +697,9 @@ struct ModelRowControls {
 struct MainControls {
     btn_listen: HWND,
     btn_cancel: HWND,
+    btn_compact: HWND,
     btn_settings: HWND,
+    btn_commands: HWND,
     btn_setup: HWND,
     btn_hide: HWND,
     edit_command: HWND,
@@ -614,9 +724,12 @@ struct MainAppState {
     visible_models: Vec<DiscoveredModelInfo>,
     anim_tick: u32,
     anim_timer_active: bool,
+    compact_mode: bool,
+    full_window_height: i32,
     active_confirm_key: Option<(u64, u64)>,
     confirm_hwnd: Option<HWND>,
     settings_hwnd: Option<HWND>,
+    commands_hwnd: Option<HWND>,
     setup_hwnd: Option<HWND>,
     tray_added: bool,
     exiting: bool,
@@ -807,6 +920,16 @@ impl MainAppState {
                 ID_BTN_CANCEL,
                 f_sec,
             ),
+            btn_compact: create_child(
+                self.hinstance,
+                hwnd,
+                w!("BUTTON"),
+                "Compact",
+                owner_btn,
+                0,
+                ID_BTN_COMPACT,
+                f_sec,
+            ),
             btn_settings: create_child(
                 self.hinstance,
                 hwnd,
@@ -815,6 +938,16 @@ impl MainAppState {
                 owner_btn,
                 0,
                 ID_BTN_SETTINGS,
+                f_sec,
+            ),
+            btn_commands: create_child(
+                self.hinstance,
+                hwnd,
+                w!("BUTTON"),
+                "Commands",
+                owner_btn,
+                0,
+                ID_BTN_COMMANDS,
                 f_sec,
             ),
             btn_setup: create_child(
@@ -940,7 +1073,7 @@ impl MainAppState {
 
     fn layout(&self, width: i32, height: i32) {
         let pad = 20;
-        let inner_w = (width - pad * 2).max(460);
+        let inner_w = (width - pad * 2).max(380);
         let mv = |h: HWND, x: i32, y: i32, w: i32, hgt: i32| unsafe {
             let _ = SetWindowPos(h, None, x, y, w.max(20), hgt.max(18), Default::default());
         };
@@ -948,21 +1081,41 @@ impl MainAppState {
         // Top App Bar action buttons (y = 14, h = 34)
         let btn_y = 14;
         let btn_h = 34;
-        let gap = 8;
+        let gap = 6;
         let mut rx = width - pad;
         let place_right = |h: HWND, bw: i32, cursor: &mut i32| {
             *cursor -= bw;
             mv(h, *cursor, btn_y, bw, btn_h);
             *cursor -= gap;
         };
-        place_right(self.controls.btn_hide, 58, &mut rx);
-        place_right(self.controls.btn_setup, 92, &mut rx);
-        place_right(self.controls.btn_settings, 78, &mut rx);
-        place_right(self.controls.btn_cancel, 68, &mut rx);
-        place_right(self.controls.btn_listen, 128, &mut rx);
+        place_right(self.controls.btn_hide, 50, &mut rx);
+        if self.compact_mode {
+            unsafe {
+                let _ = ShowWindow(self.controls.btn_setup, SW_HIDE);
+                let _ = ShowWindow(self.controls.btn_commands, SW_HIDE);
+                let _ = ShowWindow(self.controls.btn_settings, SW_HIDE);
+            }
+            set_ctrl_text(self.controls.btn_compact, "Expand");
+            place_right(self.controls.btn_compact, 70, &mut rx);
+            place_right(self.controls.btn_cancel, 60, &mut rx);
+            place_right(self.controls.btn_listen, 118, &mut rx);
+        } else {
+            unsafe {
+                let _ = ShowWindow(self.controls.btn_setup, SW_SHOW);
+                let _ = ShowWindow(self.controls.btn_commands, SW_SHOW);
+                let _ = ShowWindow(self.controls.btn_settings, SW_SHOW);
+            }
+            set_ctrl_text(self.controls.btn_compact, "Compact");
+            place_right(self.controls.btn_setup, 86, &mut rx);
+            place_right(self.controls.btn_commands, 80, &mut rx);
+            place_right(self.controls.btn_settings, 68, &mut rx);
+            place_right(self.controls.btn_compact, 68, &mut rx);
+            place_right(self.controls.btn_cancel, 60, &mut rx);
+            place_right(self.controls.btn_listen, 114, &mut rx);
+        }
 
-        // Hero Spotlight Card (y = 116..226)
-        let cmd_y = 116;
+        // Hero Spotlight Card (compact: y = 72..188, full: y = 116..226)
+        let cmd_y = if self.compact_mode { 72 } else { 116 };
         let run_w = 88;
         mv(
             self.controls.edit_command,
@@ -979,7 +1132,29 @@ impl MainAppState {
             34,
         );
 
+        if self.compact_mode {
+            unsafe {
+                let _ = ShowWindow(self.controls.btn_refresh_models, SW_HIDE);
+                for row in &self.controls.model_rows {
+                    let _ = ShowWindow(row.btn_use, SW_HIDE);
+                    let _ = ShowWindow(row.btn_offload, SW_HIDE);
+                }
+                let _ = ShowWindow(self.controls.btn_confirm_approve, SW_HIDE);
+                let _ = ShowWindow(self.controls.btn_confirm_cancel, SW_HIDE);
+                let _ = ShowWindow(self.controls.btn_clear_task, SW_HIDE);
+                let _ = ShowWindow(self.controls.btn_clear_chat, SW_HIDE);
+                let _ = ShowWindow(self.controls.edit_activity, SW_HIDE);
+            }
+            return;
+        }
+
         // Models Card (y = 238, dynamic compact height)
+        unsafe {
+            let _ = ShowWindow(self.controls.btn_refresh_models, SW_SHOW);
+            let _ = ShowWindow(self.controls.btn_clear_task, SW_SHOW);
+            let _ = ShowWindow(self.controls.btn_clear_chat, SW_SHOW);
+            let _ = ShowWindow(self.controls.edit_activity, SW_SHOW);
+        }
         let models_top = 238;
         mv(
             self.controls.btn_refresh_models,
@@ -1062,8 +1237,9 @@ impl MainAppState {
             after_models_y
         };
 
-        // Recent Activity card fills bottom space cleanly
-        let act_h = (height - activity_card_top - pad).max(96);
+        // Recent Activity card fills bottom space above footer strip (24px)
+        let footer_reserve = 24;
+        let act_h = (height - activity_card_top - footer_reserve).max(96);
         mv(
             self.controls.btn_clear_task,
             width - pad - 14 - 78 - 6 - 78,
@@ -1085,6 +1261,62 @@ impl MainAppState {
             inner_w - 32,
             act_h - 44,
         );
+    }
+
+    fn toggle_compact_mode(&mut self) {
+        let mut win_rc = RECT::default();
+        let mut cli_rc = RECT::default();
+        unsafe {
+            let _ = GetWindowRect(self.hwnd, &mut win_rc);
+            let _ = GetClientRect(self.hwnd, &mut cli_rc);
+        }
+        let outer_w = (win_rc.right - win_rc.left).max(560);
+        let outer_h = (win_rc.bottom - win_rc.top).max(240);
+        let client_h = (cli_rc.bottom - cli_rc.top).max(180);
+        let chrome_h = (outer_h - client_h).max(0);
+
+        if !self.compact_mode {
+            self.full_window_height = outer_h.max(DEFAULT_FULL_HEIGHT - 120);
+            self.compact_mode = true;
+            let target_h = COMPACT_CLIENT_HEIGHT + chrome_h;
+            unsafe {
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    None,
+                    0,
+                    0,
+                    outer_w,
+                    target_h,
+                    SWP_NOMOVE | SWP_NOZORDER,
+                );
+            }
+        } else {
+            self.compact_mode = false;
+            let target_h = self.full_window_height.max(580);
+            unsafe {
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    None,
+                    0,
+                    0,
+                    outer_w.max(860),
+                    target_h,
+                    SWP_NOMOVE | SWP_NOZORDER,
+                );
+            }
+        }
+
+        let mut next_cli = RECT::default();
+        unsafe {
+            let _ = GetClientRect(self.hwnd, &mut next_cli);
+        }
+        self.layout(
+            next_cli.right - next_cli.left,
+            next_cli.bottom - next_cli.top,
+        );
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
     }
 
     fn update_animation_and_overlay(&mut self, hide_for_smoke: bool) {
@@ -1261,6 +1493,11 @@ impl MainAppState {
                 let _ = DestroyWindow(h);
             }
         }
+        if let Some(h) = self.commands_hwnd.take() {
+            unsafe {
+                let _ = DestroyWindow(h);
+            }
+        }
         if let Some(h) = self.setup_hwnd.take() {
             unsafe {
                 let _ = DestroyWindow(h);
@@ -1319,9 +1556,12 @@ pub fn run_desktop_gui(
         visible_models,
         anim_tick: 0,
         anim_timer_active: false,
+        compact_mode: false,
+        full_window_height: DEFAULT_FULL_HEIGHT,
         active_confirm_key: None,
         confirm_hwnd: None,
         settings_hwnd: None,
+        commands_hwnd: None,
         setup_hwnd: None,
         tray_added: false,
         exiting: false,
@@ -1329,7 +1569,7 @@ pub fn run_desktop_gui(
     });
     let state_ptr = Box::into_raw(state);
 
-    let (win_w, win_h) = (960, 740);
+    let (win_w, win_h) = (DEFAULT_FULL_WIDTH, DEFAULT_FULL_HEIGHT);
     let (win_x, win_y) = centered_position(win_w, win_h);
     let hwnd = unsafe {
         CreateWindowExW(
@@ -1537,7 +1777,7 @@ fn paint_voice_overlay_pill(hwnd: HWND, st: &MainAppState) {
         }
     };
 
-    let (p_fg, _, p_border) = phase_colors(st.last_snapshot.phase);
+    let (_badge_label, p_fg, _, p_border) = visual_state_badge(&st.last_snapshot);
     draw_rounded_card(
         hdc,
         RECT {
@@ -1558,21 +1798,29 @@ fn paint_voice_overlay_pill(hwnd: HWND, st: &MainAppState) {
         SetBkMode(hdc, TRANSPARENT);
         let old_f = SelectObject(hdc, HGDIOBJ(st.gdi.font_section.0));
         SetTextColor(hdc, CLR_TEXT);
-        let status_label = match st.last_snapshot.phase {
-            RuntimePhase::Listening => "Listening... speak now",
-            RuntimePhase::Recognizing => "Recognizing speech...",
-            RuntimePhase::WaitingForClarification => "Waiting for clarification...",
-            RuntimePhase::Interpreting
-            | RuntimePhase::WaitingForApplication
-            | RuntimePhase::Executing => {
-                if !st.last_snapshot.live_transcript.trim().is_empty() {
-                    st.last_snapshot.live_transcript.as_str()
-                } else {
-                    st.last_snapshot.current_step.as_str()
+        let status_label = if st.last_snapshot.dictating {
+            "Dictating... speak now"
+        } else {
+            match st.last_snapshot.phase {
+                RuntimePhase::Listening => "Listening... speak now",
+                RuntimePhase::Recognizing => "Processing speech...",
+                RuntimePhase::WaitingForClarification => "Awaiting selection...",
+                RuntimePhase::Interpreting
+                | RuntimePhase::WaitingForApplication
+                | RuntimePhase::Executing => {
+                    if !st.last_snapshot.live_transcript.trim().is_empty() {
+                        st.last_snapshot.live_transcript.as_str()
+                    } else {
+                        st.last_snapshot.current_step.as_str()
+                    }
                 }
+                _ if st.last_snapshot.listening => "Listening... speak now",
+                _ => match st.last_snapshot.tts_status.state {
+                    TtsPlaybackState::Speaking => "Speaking...",
+                    TtsPlaybackState::Paused => "Paused",
+                    _ => st.last_snapshot.phase.label(),
+                },
             }
-            _ if st.last_snapshot.listening => "Listening... speak now",
-            _ => st.last_snapshot.phase.label(),
         };
         let mut trc = RECT {
             left: 102,
@@ -1631,6 +1879,7 @@ fn register_window_classes(hinstance: HINSTANCE) -> Result<()> {
         (SETTINGS_CLASS_NAME, Some(settings_wnd_proc)),
         (CONFIRM_CLASS_NAME, Some(confirm_wnd_proc)),
         (SETUP_CLASS_NAME, Some(setup_wnd_proc)),
+        (COMMANDS_CLASS_NAME, Some(commands_wnd_proc)),
     ];
 
     for (name, proc_fn) in classes {
@@ -1686,8 +1935,13 @@ unsafe extern "system" fn main_wnd_proc(
     match msg {
         WM_GETMINMAXINFO => {
             let mmi = unsafe { &mut *(lparam.0 as *mut MINMAXINFO) };
-            mmi.ptMinTrackSize.x = 800;
-            mmi.ptMinTrackSize.y = 580;
+            if st.compact_mode {
+                mmi.ptMinTrackSize.x = 560;
+                mmi.ptMinTrackSize.y = 240;
+            } else {
+                mmi.ptMinTrackSize.x = 860;
+                mmi.ptMinTrackSize.y = 580;
+            }
             LRESULT(0)
         }
         WM_SIZE => {
@@ -1715,8 +1969,8 @@ unsafe extern "system" fn main_wnd_proc(
                         Some(hwnd),
                         Some(&RECT {
                             left: 20,
-                            top: 116,
-                            right: 900,
+                            top: 72,
+                            right: 920,
                             bottom: 226,
                         }),
                         false,
@@ -1737,7 +1991,9 @@ unsafe extern "system" fn main_wnd_proc(
             let id = wparam.0 as isize;
             let underlay = if id == ID_BTN_LISTEN
                 || id == ID_BTN_CANCEL
+                || id == ID_BTN_COMPACT
                 || id == ID_BTN_SETTINGS
+                || id == ID_BTN_COMMANDS
                 || id == ID_BTN_SETUP
                 || id == ID_BTN_HIDE
                 || id == ID_BTN_RUN_CMD
@@ -1901,7 +2157,9 @@ unsafe extern "system" fn main_wnd_proc(
                 ID_BTN_HIDE => unsafe {
                     let _ = ShowWindow(hwnd, SW_HIDE);
                 },
+                ID_BTN_COMPACT => st.toggle_compact_mode(),
                 ID_BTN_SETTINGS => open_settings_window(st),
+                ID_BTN_COMMANDS => open_commands_window(st),
                 ID_BTN_SETUP => open_setup_window(st),
                 _ => match cmd_usize {
                     IDM_TRAY_OPEN => unsafe {
@@ -1926,6 +2184,7 @@ unsafe extern "system" fn main_wnd_proc(
                             open_setup_window(st);
                         }
                     }
+                    IDM_TRAY_COMMANDS => open_commands_window(st),
                     IDM_TRAY_SETUP => open_setup_window(st),
                     IDM_TRAY_EXIT => st.begin_clean_exit(),
                     _ => {}
@@ -2036,14 +2295,21 @@ fn paint_main_window(hwnd: HWND, st: &MainAppState) {
             DT_LEFT | DT_VCENTER | DT_SINGLELINE,
         );
 
-        // Semantic status pill
-        let (p_fg, p_bg, p_border) = phase_colors(st.last_snapshot.phase);
+        // Semantic status pill dynamically sized to never collide with header buttons
+        let pad = 20;
+        let buttons_reserved = if st.compact_mode {
+            50 + 70 + 60 + 118 + 3 * 6
+        } else {
+            50 + 86 + 80 + 68 + 68 + 60 + 114 + 6 * 6
+        };
+        let pill_right = (width - pad - buttons_reserved - 10).clamp(180, 300);
+        let (state_label, p_fg, p_bg, p_border) = visual_state_badge(&st.last_snapshot);
         draw_rounded_card(
             hdc,
             RECT {
                 left: 120,
                 top: 17,
-                right: 300,
+                right: pill_right,
                 bottom: 45,
             },
             14,
@@ -2053,186 +2319,194 @@ fn paint_main_window(hwnd: HWND, st: &MainAppState) {
         draw_dot(hdc, 136, 31, 4, p_fg);
         SelectObject(hdc, HGDIOBJ(st.gdi.font_section.0));
         SetTextColor(hdc, p_fg);
-        let mut label_w = wide(st.last_snapshot.phase.label());
+        let mut label_w = wide(state_label);
         DrawTextW(
             hdc,
             &mut label_w,
             &mut RECT {
                 left: 146,
                 top: 17,
-                right: 292,
+                right: pill_right - 8,
                 bottom: 45,
             },
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
 
-        // 2. Compact Readiness Chips Strip (y = 74..104)
-        let pad = 20;
         let d = &st.last_snapshot.diagnostics;
-        let chips: [(&str, COLORREF); 4] = [
-            (
-                if st.last_snapshot.listening {
-                    "Mic Listening"
-                } else if d.mic_ready {
-                    "Mic Ready"
-                } else {
-                    "Mic Unavail"
-                },
-                if st.last_snapshot.listening {
-                    CLR_DOT_WARN
-                } else if d.mic_ready {
-                    CLR_DOT_OK
-                } else {
-                    CLR_ERR_BORDER
-                },
-            ),
-            (
-                if st.last_snapshot.phase == RuntimePhase::Recognizing {
-                    "STT Busy"
-                } else if d
-                    .models
-                    .iter()
-                    .any(|m| m.kind == crate::runtime::ManagedModelKind::Speech && m.is_loading)
-                {
-                    "Speech Loading"
-                } else if d.stt_ready {
-                    "Voice ONNX Ready"
-                } else {
-                    "Speech Unavail"
-                },
-                if st.last_snapshot.phase == RuntimePhase::Recognizing
-                    || d.models
-                        .iter()
-                        .any(|m| m.kind == crate::runtime::ManagedModelKind::Speech && m.is_loading)
-                {
-                    CLR_DOT_WARN
-                } else if d.stt_ready {
-                    CLR_DOT_OK
-                } else {
-                    CLR_ERR_BORDER
-                },
-            ),
-            (
-                if st.last_snapshot.loading_model_label.is_some()
-                    || d.models
-                        .iter()
-                        .any(|m| m.kind != crate::runtime::ManagedModelKind::Speech && m.is_loading)
-                {
-                    "Ollama Loading"
-                } else if !d.reasoning_enabled {
-                    "Reasoning Off"
-                } else if d.reasoning_ready {
-                    if d.reasoning_backend == "ollama" {
-                        "Ollama Ready"
-                    } else {
-                        "GGUF Ready"
-                    }
-                } else if d.ollama_daemon_running {
-                    "Ollama Busy"
-                } else {
-                    "Ollama Offline"
-                },
-                if st.last_snapshot.loading_model_label.is_some()
-                    || d.models
-                        .iter()
-                        .any(|m| m.kind != crate::runtime::ManagedModelKind::Speech && m.is_loading)
-                    || (!d.reasoning_ready && d.ollama_daemon_running)
-                {
-                    CLR_DOT_WARN
-                } else if d.reasoning_ready {
-                    CLR_DOT_OK
-                } else {
-                    CLR_DOT_OFF
-                },
-            ),
-            (
-                if d.chrome_bridge_connected {
-                    "Chrome Connected"
-                } else {
-                    "Chrome Disconn."
-                },
-                if d.chrome_bridge_connected {
-                    CLR_DOT_OK
-                } else {
-                    CLR_DOT_WARN
-                },
-            ),
-        ];
+        let cmd_y = if st.compact_mode { 72 } else { 116 };
 
-        let mut cx = pad;
-        let chip_y = 74;
-        let chip_h = 28;
-        SelectObject(hdc, HGDIOBJ(st.gdi.font_micro.0));
-        for (text, dot_c) in chips {
-            let w_est = ((text.len() as i32) * 7 + 30).clamp(96, 170);
-            if cx + w_est > width - pad - 88 {
-                break;
+        if !st.compact_mode {
+            // 2. Compact Readiness Chips Strip (y = 74..104)
+            let chips: [(&str, COLORREF); 4] =
+                [
+                    (
+                        if st.last_snapshot.listening {
+                            "Mic Listening"
+                        } else if d.mic_ready {
+                            "Mic Ready"
+                        } else {
+                            "Mic Unavail"
+                        },
+                        if st.last_snapshot.listening {
+                            CLR_DOT_WARN
+                        } else if d.mic_ready {
+                            CLR_DOT_OK
+                        } else {
+                            CLR_ERR_BORDER
+                        },
+                    ),
+                    (
+                        if st.last_snapshot.phase == RuntimePhase::Recognizing {
+                            "STT Busy"
+                        } else if d.models.iter().any(|m| {
+                            m.kind == crate::runtime::ManagedModelKind::Speech && m.is_loading
+                        }) {
+                            "Speech Loading"
+                        } else if d.stt_ready {
+                            "Voice ONNX Ready"
+                        } else {
+                            "Speech Unavail"
+                        },
+                        if st.last_snapshot.phase == RuntimePhase::Recognizing
+                            || d.models.iter().any(|m| {
+                                m.kind == crate::runtime::ManagedModelKind::Speech && m.is_loading
+                            })
+                        {
+                            CLR_DOT_WARN
+                        } else if d.stt_ready {
+                            CLR_DOT_OK
+                        } else {
+                            CLR_ERR_BORDER
+                        },
+                    ),
+                    (
+                        if st.last_snapshot.loading_model_label.is_some()
+                            || d.models.iter().any(|m| {
+                                m.kind != crate::runtime::ManagedModelKind::Speech && m.is_loading
+                            })
+                        {
+                            "Ollama Loading"
+                        } else if !d.reasoning_enabled {
+                            "Reasoning Off"
+                        } else if d.reasoning_ready {
+                            if d.reasoning_backend == "ollama" {
+                                "Ollama Ready"
+                            } else {
+                                "GGUF Ready"
+                            }
+                        } else if d.ollama_daemon_running {
+                            "Ollama Busy"
+                        } else {
+                            "Ollama Offline"
+                        },
+                        if st.last_snapshot.loading_model_label.is_some()
+                            || d.models.iter().any(|m| {
+                                m.kind != crate::runtime::ManagedModelKind::Speech && m.is_loading
+                            })
+                            || (!d.reasoning_ready && d.ollama_daemon_running)
+                        {
+                            CLR_DOT_WARN
+                        } else if d.reasoning_ready {
+                            CLR_DOT_OK
+                        } else {
+                            CLR_DOT_OFF
+                        },
+                    ),
+                    (
+                        if d.chrome_bridge_connected {
+                            "Chrome Connected"
+                        } else {
+                            "Chrome Disconn."
+                        },
+                        if d.chrome_bridge_connected {
+                            CLR_DOT_OK
+                        } else {
+                            CLR_DOT_WARN
+                        },
+                    ),
+                ];
+
+            let mut cx = pad;
+            let chip_y = 74;
+            let chip_h = 28;
+            SelectObject(hdc, HGDIOBJ(st.gdi.font_micro.0));
+            for (text, dot_c) in chips {
+                let w_est = ((text.len() as i32) * 7 + 30).clamp(96, 170);
+                if cx + w_est > width - pad - 88 {
+                    break;
+                }
+                draw_rounded_card(
+                    hdc,
+                    RECT {
+                        left: cx,
+                        top: chip_y,
+                        right: cx + w_est,
+                        bottom: chip_y + chip_h,
+                    },
+                    10,
+                    CLR_SURFACE,
+                    CLR_BORDER,
+                );
+                draw_dot(hdc, cx + 13, chip_y + chip_h / 2, 3, dot_c);
+                SetTextColor(hdc, CLR_TEXT_BODY);
+                let mut tw = wide(text);
+                DrawTextW(
+                    hdc,
+                    &mut tw,
+                    &mut RECT {
+                        left: cx + 22,
+                        top: chip_y,
+                        right: cx + w_est - 8,
+                        bottom: chip_y + chip_h,
+                    },
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                );
+                cx += w_est + 8;
             }
-            draw_rounded_card(
+            let apps_rc = RECT {
+                left: (width - pad - 84).max(cx),
+                top: chip_y,
+                right: width - pad,
+                bottom: chip_y + chip_h,
+            };
+            draw_rounded_card(hdc, apps_rc, 10, CLR_SURFACE, CLR_BORDER);
+            draw_dot(
                 hdc,
-                RECT {
-                    left: cx,
-                    top: chip_y,
-                    right: cx + w_est,
-                    bottom: chip_y + chip_h,
-                },
-                10,
-                CLR_SURFACE,
-                CLR_BORDER,
+                apps_rc.left + 13,
+                chip_y + chip_h / 2,
+                3,
+                CLR_ACCENT_BORDER,
             );
-            draw_dot(hdc, cx + 13, chip_y + chip_h / 2, 3, dot_c);
             SetTextColor(hdc, CLR_TEXT_BODY);
-            let mut tw = wide(text);
+            let mut apps_w = wide(&format!("{} Apps", d.registered_apps_count));
             DrawTextW(
                 hdc,
-                &mut tw,
+                &mut apps_w,
                 &mut RECT {
-                    left: cx + 22,
+                    left: apps_rc.left + 22,
                     top: chip_y,
-                    right: cx + w_est - 8,
+                    right: apps_rc.right - 8,
                     bottom: chip_y + chip_h,
                 },
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE,
             );
-            cx += w_est + 8;
         }
-        let apps_rc = RECT {
-            left: (width - pad - 84).max(cx),
-            top: chip_y,
-            right: width - pad,
-            bottom: chip_y + chip_h,
-        };
-        draw_rounded_card(hdc, apps_rc, 10, CLR_SURFACE, CLR_BORDER);
-        draw_dot(
-            hdc,
-            apps_rc.left + 13,
-            chip_y + chip_h / 2,
-            3,
-            CLR_ACCENT_BORDER,
-        );
-        SetTextColor(hdc, CLR_TEXT_BODY);
-        let mut apps_w = wide(&format!("{} Apps", d.registered_apps_count));
-        DrawTextW(
-            hdc,
-            &mut apps_w,
-            &mut RECT {
-                left: apps_rc.left + 22,
-                top: chip_y,
-                right: apps_rc.right - 8,
-                bottom: chip_y + chip_h,
-            },
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
-        );
 
-        // 3. Hero Voice Waveform & Command Spotlight Card (y = 116..226)
-        let hero_active = is_overlay_active_phase(&st.last_snapshot);
+        // 3. Hero Voice Waveform & Command Spotlight Card
+        let hero_active = is_overlay_active_phase(&st.last_snapshot)
+            || st.last_snapshot.tts_status.state == TtsPlaybackState::Speaking;
+        let hero_bottom = if st.compact_mode {
+            cmd_y + 114
+        } else {
+            cmd_y + 110
+        };
         draw_rounded_card(
             hdc,
             RECT {
                 left: pad,
-                top: 116,
+                top: cmd_y,
                 right: width - pad,
-                bottom: 226,
+                bottom: hero_bottom,
             },
             14,
             CLR_SURFACE,
@@ -2241,7 +2515,7 @@ fn paint_main_window(hwnd: HWND, st: &MainAppState) {
         draw_waveform_bars(
             hdc,
             pad + 16,
-            133,
+            cmd_y + 17,
             12,
             st.anim_tick,
             hero_active,
@@ -2257,9 +2531,9 @@ fn paint_main_window(hwnd: HWND, st: &MainAppState) {
             &mut hstat_w,
             &mut RECT {
                 left: pad + 96,
-                top: 122,
+                top: cmd_y + 6,
                 right: width - pad - 16,
-                bottom: 146,
+                bottom: cmd_y + 30,
             },
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
@@ -2273,9 +2547,9 @@ fn paint_main_window(hwnd: HWND, st: &MainAppState) {
             hdc,
             RECT {
                 left: pad + 14,
-                top: 152,
+                top: cmd_y + 36,
                 right: width - pad - 14 - 88 - 10,
-                bottom: 188,
+                bottom: cmd_y + 72,
             },
             10,
             CLR_INPUT,
@@ -2288,9 +2562,9 @@ fn paint_main_window(hwnd: HWND, st: &MainAppState) {
             &mut prompt_w,
             &mut RECT {
                 left: pad + 18,
-                top: 152,
+                top: cmd_y + 36,
                 right: pad + 32,
-                bottom: 188,
+                bottom: cmd_y + 72,
             },
             DT_CENTER | DT_VCENTER | DT_SINGLELINE,
         );
@@ -2305,189 +2579,227 @@ fn paint_main_window(hwnd: HWND, st: &MainAppState) {
             &mut sum_w,
             &mut RECT {
                 left: pad + 16,
-                top: 196,
+                top: cmd_y + 80,
                 right: width - pad - 16,
-                bottom: 218,
+                bottom: cmd_y + 102,
             },
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
         );
 
-        // 4. Local Models & Memory Manager Card (y = 238)
-        let models_top = 238;
-        let models_h = st.models_card_height();
-        draw_rounded_card(
-            hdc,
-            RECT {
-                left: pad,
-                top: models_top,
-                right: width - pad,
-                bottom: models_top + models_h,
-            },
-            14,
-            CLR_SURFACE,
-            CLR_BORDER,
-        );
-        draw_dot(hdc, pad + 18, models_top + 22, 4, CLR_ACCENT_BORDER);
-        SelectObject(hdc, HGDIOBJ(st.gdi.font_micro.0));
-        SetTextColor(hdc, CLR_TEXT);
-        let mut mhdr_w = wide(&format!(
-            "ACTIVE & AVAILABLE LOCAL MODELS ({})",
-            d.models.len()
-        ));
-        DrawTextW(
-            hdc,
-            &mut mhdr_w,
-            &mut RECT {
-                left: pad + 28,
-                top: models_top + 11,
-                right: width - pad - 100,
-                bottom: models_top + 33,
-            },
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-        );
-
-        if st.visible_models.is_empty() {
-            SelectObject(hdc, HGDIOBJ(st.gdi.font_section.0));
-            SetTextColor(hdc, CLR_MUTED);
-            let mut empty_w = wide("No local Speech ONNX, Ollama, or GGUF models detected yet.");
-            DrawTextW(
-                hdc,
-                &mut empty_w,
-                &mut RECT {
-                    left: pad + 18,
-                    top: models_top + 44,
-                    right: width - pad - 18,
-                    bottom: models_top + 74,
-                },
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE,
-            );
-        } else {
-            for (idx, m) in st.visible_models.iter().enumerate() {
-                let row_y = models_top + 40 + (idx as i32) * 32;
-                let (row_fill, row_border, dot_clr) = if m.is_loading {
-                    (CLR_WARN_BG, CLR_WARN_BORDER, CLR_DOT_WARN)
-                } else if m.is_loaded {
-                    (CLR_ROW_LOADED, CLR_SUCCESS_BORDER, CLR_DOT_OK)
-                } else if m.is_configured {
-                    (CLR_ROW_ACTIVE, CLR_BORDER_ACTIVE, CLR_ACCENT_BORDER)
-                } else {
-                    (CLR_ROW_IDLE, CLR_BORDER, CLR_DOT_OFF)
-                };
-                draw_rounded_card(
-                    hdc,
-                    RECT {
-                        left: pad + 14,
-                        top: row_y,
-                        right: width - pad - 14,
-                        bottom: row_y + 28,
-                    },
-                    8,
-                    row_fill,
-                    row_border,
-                );
-                draw_dot(hdc, pad + 26, row_y + 14, 3, dot_clr);
-
-                let kind_tag = match m.kind {
-                    ManagedModelKind::Speech => "SPEECH ONNX",
-                    ManagedModelKind::Ollama => "OLLAMA",
-                    ManagedModelKind::Gguf => "GGUF LOCAL",
-                };
-                SelectObject(hdc, HGDIOBJ(st.gdi.font_section.0));
-                SetTextColor(hdc, CLR_TEXT);
-                let mut name_w = wide(&m.display_name);
-                DrawTextW(
-                    hdc,
-                    &mut name_w,
-                    &mut RECT {
-                        left: pad + 38,
-                        top: row_y,
-                        right: pad + 300,
-                        bottom: row_y + 28,
-                    },
-                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
-                );
-
-                SelectObject(hdc, HGDIOBJ(st.gdi.font_micro.0));
-                SetTextColor(hdc, CLR_MUTED);
-                let meta = format!("{kind_tag}  •  {}  •  {}", m.size_label, m.detail);
-                let mut meta_w = wide(&meta);
-                DrawTextW(
-                    hdc,
-                    &mut meta_w,
-                    &mut RECT {
-                        left: pad + 306,
-                        top: row_y,
-                        right: width - pad - 160,
-                        bottom: row_y + 28,
-                    },
-                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
-                );
-            }
-        }
-
-        // 5. Optional Confirmation Banner
-        let after_models_y = models_top + models_h + 12;
-        let activity_card_top = if let Some(conf) = &st.last_snapshot.pending_confirmation {
+        if !st.compact_mode {
+            // 4. Local Models & Memory Manager Card (y = 238)
+            let models_top = 238;
+            let models_h = st.models_card_height();
             draw_rounded_card(
                 hdc,
                 RECT {
                     left: pad,
-                    top: after_models_y,
+                    top: models_top,
                     right: width - pad,
-                    bottom: after_models_y + 50,
+                    bottom: models_top + models_h,
                 },
-                12,
-                CLR_WARN_BG,
-                CLR_WARN_BORDER,
+                14,
+                CLR_SURFACE,
+                CLR_BORDER,
             );
-            draw_dot(hdc, pad + 18, after_models_y + 25, 5, CLR_DOT_WARN);
-            SelectObject(hdc, HGDIOBJ(st.gdi.font_section.0));
-            SetTextColor(hdc, CLR_WARN_TEXT);
-            let mut banner_w = wide(&format!(
-                "Confirmation Required: {} ({})",
-                conf.proposed_action, conf.target_app
+            draw_dot(hdc, pad + 18, models_top + 22, 4, CLR_ACCENT_BORDER);
+            SelectObject(hdc, HGDIOBJ(st.gdi.font_micro.0));
+            SetTextColor(hdc, CLR_TEXT);
+            let mut mhdr_w = wide(&format!(
+                "ACTIVE & AVAILABLE LOCAL MODELS ({})",
+                d.models.len()
             ));
             DrawTextW(
                 hdc,
-                &mut banner_w,
+                &mut mhdr_w,
                 &mut RECT {
-                    left: pad + 32,
-                    top: after_models_y + 6,
-                    right: width - pad - 186,
-                    bottom: after_models_y + 44,
+                    left: pad + 28,
+                    top: models_top + 11,
+                    right: width - pad - 100,
+                    bottom: models_top + 33,
                 },
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
-            after_models_y + 60
-        } else {
-            after_models_y
-        };
 
-        // 6. Recent Activity Timeline Card
-        let act_rc = RECT {
-            left: pad,
-            top: activity_card_top,
-            right: width - pad,
-            bottom: (height - pad).max(activity_card_top + 96),
-        };
-        draw_rounded_card(hdc, act_rc, 14, CLR_SURFACE, CLR_BORDER);
-        draw_dot(hdc, act_rc.left + 18, act_rc.top + 18, 4, CLR_ACCENT_BORDER);
+            if st.visible_models.is_empty() {
+                SelectObject(hdc, HGDIOBJ(st.gdi.font_section.0));
+                SetTextColor(hdc, CLR_MUTED);
+                let mut empty_w =
+                    wide("No local Speech ONNX, Ollama, or GGUF models detected yet.");
+                DrawTextW(
+                    hdc,
+                    &mut empty_w,
+                    &mut RECT {
+                        left: pad + 18,
+                        top: models_top + 44,
+                        right: width - pad - 18,
+                        bottom: models_top + 74,
+                    },
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                );
+            } else {
+                for (idx, m) in st.visible_models.iter().enumerate() {
+                    let row_y = models_top + 40 + (idx as i32) * 32;
+                    let (row_fill, row_border, dot_clr) = if m.is_loading {
+                        (CLR_WARN_BG, CLR_WARN_BORDER, CLR_DOT_WARN)
+                    } else if m.is_loaded {
+                        (CLR_ROW_LOADED, CLR_SUCCESS_BORDER, CLR_DOT_OK)
+                    } else if m.is_configured {
+                        (CLR_ROW_ACTIVE, CLR_BORDER_ACTIVE, CLR_ACCENT_BORDER)
+                    } else {
+                        (CLR_ROW_IDLE, CLR_BORDER, CLR_DOT_OFF)
+                    };
+                    draw_rounded_card(
+                        hdc,
+                        RECT {
+                            left: pad + 14,
+                            top: row_y,
+                            right: width - pad - 14,
+                            bottom: row_y + 28,
+                        },
+                        8,
+                        row_fill,
+                        row_border,
+                    );
+                    draw_dot(hdc, pad + 26, row_y + 14, 3, dot_clr);
+
+                    let kind_tag = match m.kind {
+                        ManagedModelKind::Speech => "SPEECH ONNX",
+                        ManagedModelKind::Ollama => "OLLAMA",
+                        ManagedModelKind::Gguf => "GGUF LOCAL",
+                    };
+                    SelectObject(hdc, HGDIOBJ(st.gdi.font_section.0));
+                    SetTextColor(hdc, CLR_TEXT);
+                    let mut name_w = wide(&m.display_name);
+                    DrawTextW(
+                        hdc,
+                        &mut name_w,
+                        &mut RECT {
+                            left: pad + 38,
+                            top: row_y,
+                            right: pad + 300,
+                            bottom: row_y + 28,
+                        },
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                    );
+
+                    SelectObject(hdc, HGDIOBJ(st.gdi.font_micro.0));
+                    SetTextColor(hdc, CLR_MUTED);
+                    let meta = format!("{kind_tag}  •  {}  •  {}", m.size_label, m.detail);
+                    let mut meta_w = wide(&meta);
+                    DrawTextW(
+                        hdc,
+                        &mut meta_w,
+                        &mut RECT {
+                            left: pad + 306,
+                            top: row_y,
+                            right: width - pad - 160,
+                            bottom: row_y + 28,
+                        },
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                    );
+                }
+            }
+
+            // 5. Optional Confirmation Banner
+            let after_models_y = models_top + models_h + 12;
+            let activity_card_top = if let Some(conf) = &st.last_snapshot.pending_confirmation {
+                draw_rounded_card(
+                    hdc,
+                    RECT {
+                        left: pad,
+                        top: after_models_y,
+                        right: width - pad,
+                        bottom: after_models_y + 50,
+                    },
+                    12,
+                    CLR_WARN_BG,
+                    CLR_WARN_BORDER,
+                );
+                draw_dot(hdc, pad + 18, after_models_y + 25, 5, CLR_DOT_WARN);
+                SelectObject(hdc, HGDIOBJ(st.gdi.font_section.0));
+                SetTextColor(hdc, CLR_WARN_TEXT);
+                let mut banner_w = wide(&format!(
+                    "Confirmation Required: {} ({})",
+                    conf.proposed_action, conf.target_app
+                ));
+                DrawTextW(
+                    hdc,
+                    &mut banner_w,
+                    &mut RECT {
+                        left: pad + 32,
+                        top: after_models_y + 6,
+                        right: width - pad - 186,
+                        bottom: after_models_y + 44,
+                    },
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                );
+                after_models_y + 60
+            } else {
+                after_models_y
+            };
+
+            // 6. Recent Activity Timeline Card (above footer build strip)
+            let act_rc = RECT {
+                left: pad,
+                top: activity_card_top,
+                right: width - pad,
+                bottom: (height - 26).max(activity_card_top + 96),
+            };
+            draw_rounded_card(hdc, act_rc, 14, CLR_SURFACE, CLR_BORDER);
+            draw_dot(hdc, act_rc.left + 18, act_rc.top + 18, 4, CLR_ACCENT_BORDER);
+            SelectObject(hdc, HGDIOBJ(st.gdi.font_micro.0));
+            SetTextColor(hdc, CLR_MUTED);
+            let mut albl_w = wide(&format!(
+                "RECENT ACTIVITY   •   Workflow: {}",
+                st.last_snapshot.current_workflow
+            ));
+            DrawTextW(
+                hdc,
+                &mut albl_w,
+                &mut RECT {
+                    left: act_rc.left + 28,
+                    top: act_rc.top + 9,
+                    right: act_rc.right - 182,
+                    bottom: act_rc.top + 27,
+                },
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+            );
+        }
+
+        // 7. Persistent Build Identifier Footer Bar (visible in both Full and Compact modes)
+        let footer_top = (height - 22).max(0);
         SelectObject(hdc, HGDIOBJ(st.gdi.font_micro.0));
         SetTextColor(hdc, CLR_MUTED);
-        let mut albl_w = wide(&format!(
-            "RECENT ACTIVITY   •   Workflow: {}",
-            st.last_snapshot.current_workflow
-        ));
+        let build_text = format!("Build: {}", build_identifier());
+        let mut build_w = wide(&build_text);
         DrawTextW(
             hdc,
-            &mut albl_w,
+            &mut build_w,
             &mut RECT {
-                left: act_rc.left + 28,
-                top: act_rc.top + 9,
-                right: act_rc.right - 182,
-                bottom: act_rc.top + 27,
+                left: pad,
+                top: footer_top,
+                right: width - pad - 150,
+                bottom: height - 4,
             },
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+        );
+        let mode_hint = if st.compact_mode {
+            "Compact Assistant Mode"
+        } else {
+            "Local-only Assistant"
+        };
+        let mut mode_w = wide(mode_hint);
+        DrawTextW(
+            hdc,
+            &mut mode_w,
+            &mut RECT {
+                left: (width - pad - 150).max(pad),
+                top: footer_top,
+                right: width - pad,
+                bottom: height - 4,
+            },
+            DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
         );
 
         SelectObject(hdc, old_font);
@@ -2542,6 +2854,12 @@ fn show_tray_context_menu(hwnd: HWND, st: &MainAppState) {
             PCWSTR(status_text.as_ptr()),
         );
         let _ = AppendMenuW(menu, MF_STRING, IDM_TRAY_SETTINGS, w!("Settings..."));
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING,
+            IDM_TRAY_COMMANDS,
+            w!("Command Reference..."),
+        );
         let _ = AppendMenuW(
             menu,
             MF_STRING,
@@ -2850,6 +3168,8 @@ struct SettingsDialogState {
     main_hwnd: HWND,
     runtime: VcaRuntimeHandle,
     base_config: VcaConfig,
+    base_preferences: UserPreferences,
+    prefs_path: std::path::PathBuf,
     font_sec: HFONT,
     font_body: HFONT,
     font_btn: HFONT,
@@ -2861,6 +3181,7 @@ struct SettingsDialogState {
     auto_start_ollama: bool,
     start_minimized: bool,
     launch_on_windows_startup: bool,
+    clipboard_history_enabled: bool,
 }
 
 fn draw_toggle_switch(lparam: LPARAM, checked: bool, font: HFONT) -> LRESULT {
@@ -2933,7 +3254,9 @@ fn open_settings_window(st: &mut MainAppState) {
         return;
     }
 
-    let draft = SettingsDraft::from_config(&st.current_config);
+    let prefs_path = resolve_user_preferences_path(None);
+    let base_preferences = load_or_recover_preferences_from(&prefs_path).preferences;
+    let draft = SettingsDraft::from_config_and_preferences(&st.current_config, &base_preferences);
     let f_sec = create_ui_font(w!("Segoe UI"), -12, FW_BOLD.0);
     let f_body = create_ui_font(w!("Segoe UI"), -13, FW_NORMAL.0);
     let f_btn = create_ui_font(w!("Segoe UI"), -13, FW_SEMIBOLD.0);
@@ -2941,6 +3264,8 @@ fn open_settings_window(st: &mut MainAppState) {
         main_hwnd: st.hwnd,
         runtime: st.runtime.clone(),
         base_config: st.current_config.clone(),
+        base_preferences,
+        prefs_path,
         font_sec: f_sec,
         font_body: f_body,
         font_btn: f_btn,
@@ -2952,9 +3277,10 @@ fn open_settings_window(st: &mut MainAppState) {
         auto_start_ollama: draft.auto_start_ollama,
         start_minimized: draft.start_minimized,
         launch_on_windows_startup: draft.launch_on_windows_startup,
+        clipboard_history_enabled: draft.clipboard_history_enabled,
     });
     let ptr = Box::into_raw(dlg_state);
-    let (sx, sy) = centered_position(820, 560);
+    let (sx, sy) = centered_position(820, 620);
     let Ok(dlg) = (unsafe {
         CreateWindowExW(
             WINDOW_EX_STYLE(0),
@@ -2964,7 +3290,7 @@ fn open_settings_window(st: &mut MainAppState) {
             sx,
             sy,
             820,
-            560,
+            620,
             Some(st.hwnd),
             None,
             Some(st.hinstance),
@@ -3143,6 +3469,33 @@ fn open_settings_window(st: &mut MainAppState) {
         "Auto-Start Ollama When Needed",
         ID_SET_AUTO_OLLAMA,
     );
+    add_field(
+        424,
+        &mut ry,
+        "Response Style",
+        &draft.response_style.label().to_ascii_lowercase(),
+        ID_SET_RESPONSE_STYLE,
+    );
+    add_field(
+        424,
+        &mut ry,
+        "TTS Rate (-5..5)",
+        &draft.tts_rate.to_string(),
+        ID_SET_TTS_RATE,
+    );
+    add_field(
+        424,
+        &mut ry,
+        "TTS Volume (0..100)",
+        &draft.tts_volume.to_string(),
+        ID_SET_TTS_VOLUME,
+    );
+    add_check(
+        424,
+        &mut ry,
+        "Enable Local Clipboard History",
+        ID_SET_CLIP_HISTORY,
+    );
 
     let btn_save = create_child(
         st.hinstance,
@@ -3165,8 +3518,8 @@ fn open_settings_window(st: &mut MainAppState) {
         f_btn,
     );
     unsafe {
-        let _ = SetWindowPos(btn_save, None, 540, 470, 134, 34, Default::default());
-        let _ = SetWindowPos(btn_close, None, 684, 470, 102, 34, Default::default());
+        let _ = SetWindowPos(btn_save, None, 540, 530, 134, 34, Default::default());
+        let _ = SetWindowPos(btn_close, None, 684, 530, 102, 34, Default::default());
         let _ = InvalidateRect(Some(dlg), None, false);
     }
     st.settings_hwnd = Some(dlg);
@@ -3207,7 +3560,7 @@ unsafe extern "system" fn settings_wnd_proc(
                     left: 16,
                     top: 14,
                     right: 400,
-                    bottom: 454,
+                    bottom: 514,
                 },
                 12,
                 CLR_SURFACE,
@@ -3219,7 +3572,7 @@ unsafe extern "system" fn settings_wnd_proc(
                     left: 410,
                     top: 14,
                     right: 792,
-                    bottom: 454,
+                    bottom: 514,
                 },
                 12,
                 CLR_SURFACE,
@@ -3276,6 +3629,9 @@ unsafe extern "system" fn settings_wnd_proc(
                 ID_SET_WIN_STARTUP => {
                     draw_toggle_switch(lparam, st.launch_on_windows_startup, st.font_body)
                 }
+                ID_SET_CLIP_HISTORY => {
+                    draw_toggle_switch(lparam, st.clipboard_history_enabled, st.font_body)
+                }
                 ID_SET_SAVE => handle_draw_item(lparam, ButtonRole::Primary, st.font_btn, CLR_BG),
                 _ => handle_draw_item(lparam, ButtonRole::Secondary, st.font_btn, CLR_BG),
             }
@@ -3314,6 +3670,9 @@ unsafe extern "system" fn settings_wnd_proc(
             } else if id == ID_SET_WIN_STARTUP {
                 st.launch_on_windows_startup = !st.launch_on_windows_startup;
                 toggle_invalidate(id);
+            } else if id == ID_SET_CLIP_HISTORY {
+                st.clipboard_history_enabled = !st.clipboard_history_enabled;
+                toggle_invalidate(id);
             } else if id == ID_SET_CLOSE {
                 unsafe {
                     let _ = DestroyWindow(hwnd);
@@ -3322,6 +3681,40 @@ unsafe extern "system" fn settings_wnd_proc(
                 let get_i = |cid: isize| unsafe {
                     let h = GetDlgItem(Some(hwnd), cid as i32).unwrap_or_default();
                     get_ctrl_text(h)
+                };
+
+                let show_err = |msg: &str| {
+                    let msg_w = wide(msg);
+                    unsafe {
+                        MessageBoxW(
+                            Some(hwnd),
+                            PCWSTR(msg_w.as_ptr()),
+                            w!("Invalid Setting"),
+                            MB_OK | MB_ICONERROR,
+                        );
+                    }
+                };
+
+                let response_style = match parse_response_style(&get_i(ID_SET_RESPONSE_STYLE)) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        show_err(&e.to_string());
+                        return LRESULT(0);
+                    }
+                };
+                let tts_rate: i32 = match get_i(ID_SET_TTS_RATE).trim().parse() {
+                    Ok(v) => v,
+                    Err(_) => {
+                        show_err("TTS rate must be an integer between -5 and 5.");
+                        return LRESULT(0);
+                    }
+                };
+                let tts_volume: u32 = match get_i(ID_SET_TTS_VOLUME).trim().parse() {
+                    Ok(v) => v,
+                    Err(_) => {
+                        show_err("TTS volume must be an integer between 0 and 100.");
+                        return LRESULT(0);
+                    }
                 };
 
                 let draft = SettingsDraft {
@@ -3344,12 +3737,30 @@ unsafe extern "system" fn settings_wnd_proc(
                     log_level: get_i(ID_SET_LOG_LVL),
                     start_minimized: st.start_minimized,
                     launch_on_windows_startup: st.launch_on_windows_startup,
+                    response_style,
+                    clipboard_history_enabled: st.clipboard_history_enabled,
+                    tts_rate,
+                    tts_volume,
                     new_folder_name: get_i(ID_SET_FOLDER_NAME),
                     new_folder_path: get_i(ID_SET_FOLDER_PATH),
                 };
 
+                let updated_prefs = match draft.apply_to_preferences(&st.base_preferences) {
+                    Ok(p) => p,
+                    Err(err) => {
+                        show_err(&err.to_string());
+                        return LRESULT(0);
+                    }
+                };
+
                 match draft.validate_and_save(&st.base_config, None, None) {
                     Ok((updated, _saved_path)) => {
+                        if let Err(err) =
+                            save_preferences_atomically(&st.prefs_path, &updated_prefs)
+                        {
+                            show_err(&format!("Failed to save preferences: {err}"));
+                            return LRESULT(0);
+                        }
                         let _ = set_windows_startup_registration(
                             updated.general.launch_on_windows_startup,
                             None,
@@ -3369,15 +3780,7 @@ unsafe extern "system" fn settings_wnd_proc(
                         }
                     }
                     Err(err) => {
-                        let msg_w = wide(&err.to_string());
-                        unsafe {
-                            MessageBoxW(
-                                Some(hwnd),
-                                PCWSTR(msg_w.as_ptr()),
-                                w!("Invalid Setting"),
-                                MB_OK | MB_ICONERROR,
-                            );
-                        }
+                        show_err(&err.to_string());
                     }
                 }
             }
@@ -3414,6 +3817,308 @@ unsafe extern "system" fn settings_wnd_proc(
 }
 
 // ---------------------------------------------------------------------------
+// Searchable Command Reference Dialog
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CommandCatalogEntry {
+    category: &'static str,
+    command: &'static str,
+    description: &'static str,
+}
+
+fn default_command_catalog() -> Vec<CommandCatalogEntry> {
+    crate::intent::parser::built_in_command_catalog()
+        .iter()
+        .map(|entry| CommandCatalogEntry {
+            category: entry.category,
+            command: entry.phrase,
+            description: entry.description,
+        })
+        .collect()
+}
+
+fn filter_command_catalog<'a>(
+    entries: &'a [CommandCatalogEntry],
+    query: &str,
+) -> Vec<&'a CommandCatalogEntry> {
+    let tokens: Vec<String> = query
+        .split_whitespace()
+        .map(|t| t.to_ascii_lowercase())
+        .collect();
+    if tokens.is_empty() {
+        return entries.iter().collect();
+    }
+    entries
+        .iter()
+        .filter(|entry| {
+            let haystack = format!("{} {} {}", entry.category, entry.command, entry.description)
+                .to_ascii_lowercase();
+            tokens.iter().all(|tok| haystack.contains(tok))
+        })
+        .collect()
+}
+
+fn format_command_catalog_text(entries: &[&CommandCatalogEntry]) -> String {
+    if entries.is_empty() {
+        return "No commands match your filter. Try keywords like 'tab', 'read', 'dictate', or 'window'.".to_string();
+    }
+    let mut out = String::new();
+    let mut current_category = "";
+    for entry in entries {
+        if entry.category != current_category {
+            if !out.is_empty() {
+                out.push_str("\r\n");
+            }
+            out.push_str(&format!("[{}]\r\n", entry.category));
+            current_category = entry.category;
+        }
+        out.push_str(&format!(
+            "  • {}  —  {}\r\n",
+            entry.command, entry.description
+        ));
+    }
+    out
+}
+
+struct CommandsDialogState {
+    main_hwnd: HWND,
+    entries: Vec<CommandCatalogEntry>,
+    font_body: HFONT,
+    font_mono: HFONT,
+    font_btn: HFONT,
+    brush_bg: HBRUSH,
+    brush_surface: HBRUSH,
+    brush_input: HBRUSH,
+}
+
+fn open_commands_window(st: &mut MainAppState) {
+    if let Some(existing) = st.commands_hwnd {
+        unsafe {
+            let _ = ShowWindow(existing, SW_RESTORE);
+            let _ = SetForegroundWindow(existing);
+        }
+        return;
+    }
+
+    let entries = default_command_catalog();
+    let f_body = create_ui_font(w!("Segoe UI"), -13, FW_NORMAL.0);
+    let f_mono = create_ui_font(w!("Consolas"), -12, FW_NORMAL.0);
+    let f_btn = create_ui_font(w!("Segoe UI"), -13, FW_SEMIBOLD.0);
+    let dlg_state = Box::new(CommandsDialogState {
+        main_hwnd: st.hwnd,
+        entries,
+        font_body: f_body,
+        font_mono: f_mono,
+        font_btn: f_btn,
+        brush_bg: unsafe { CreateSolidBrush(CLR_BG) },
+        brush_surface: unsafe { CreateSolidBrush(CLR_SURFACE) },
+        brush_input: unsafe { CreateSolidBrush(CLR_INPUT) },
+    });
+    let ptr = Box::into_raw(dlg_state);
+    let (cx, cy) = centered_position(680, 500);
+    let Ok(dlg) = (unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            COMMANDS_CLASS_NAME,
+            w!("VCA — Command Reference"),
+            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN | WS_VISIBLE,
+            cx,
+            cy,
+            680,
+            500,
+            Some(st.hwnd),
+            None,
+            Some(st.hinstance),
+            Some(ptr.cast()),
+        )
+    }) else {
+        unsafe {
+            drop(Box::from_raw(ptr));
+        }
+        return;
+    };
+
+    apply_window_chrome(dlg);
+
+    let search = create_child(
+        st.hinstance,
+        dlg,
+        w!("EDIT"),
+        "",
+        WS_TABSTOP.0 | ES_AUTOHSCROLL as u32,
+        0,
+        ID_CMD_SEARCH,
+        f_body,
+    );
+    set_edit_cue_banner(
+        search,
+        "Filter commands (e.g. tab, read aloud, dictate, snap)...",
+    );
+
+    let initial_text = {
+        let st_ref = unsafe { &*ptr };
+        let filtered = filter_command_catalog(&st_ref.entries, "");
+        format_command_catalog_text(&filtered)
+    };
+    let list = create_child(
+        st.hinstance,
+        dlg,
+        w!("EDIT"),
+        &initial_text,
+        ES_MULTILINE as u32 | ES_READONLY as u32 | ES_AUTOVSCROLL as u32 | WS_VSCROLL.0,
+        0,
+        ID_CMD_LIST,
+        f_mono,
+    );
+    let btn_close = create_child(
+        st.hinstance,
+        dlg,
+        w!("BUTTON"),
+        "Close",
+        BS_OWNERDRAW as u32 | WS_TABSTOP.0,
+        0,
+        ID_CMD_CLOSE,
+        f_btn,
+    );
+    unsafe {
+        let _ = SetWindowPos(search, None, 28, 24, 608, 24, Default::default());
+        let _ = SetWindowPos(list, None, 28, 72, 608, 332, Default::default());
+        let _ = SetWindowPos(btn_close, None, 548, 418, 98, 34, Default::default());
+    }
+    st.commands_hwnd = Some(dlg);
+}
+
+unsafe extern "system" fn commands_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_CREATE {
+        let cs = unsafe { &*(lparam.0 as *const CREATESTRUCTW) };
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
+        }
+        return LRESULT(0);
+    }
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut CommandsDialogState;
+    if ptr.is_null() {
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    }
+    let st = unsafe { &mut *ptr };
+
+    match msg {
+        WM_ERASEBKGND => LRESULT(1),
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
+            let mut rc = RECT::default();
+            unsafe {
+                let _ = GetClientRect(hwnd, &mut rc);
+                FillRect(hdc, &rc, st.brush_bg);
+            }
+            draw_rounded_card(
+                hdc,
+                RECT {
+                    left: 16,
+                    top: 16,
+                    right: rc.right - 16,
+                    bottom: 54,
+                },
+                8,
+                CLR_INPUT,
+                CLR_BORDER_ACTIVE,
+            );
+            draw_rounded_card(
+                hdc,
+                RECT {
+                    left: 16,
+                    top: 64,
+                    right: rc.right - 16,
+                    bottom: 410,
+                },
+                12,
+                CLR_SURFACE,
+                CLR_BORDER,
+            );
+            unsafe {
+                let _ = EndPaint(hwnd, &ps);
+            }
+            LRESULT(0)
+        }
+        WM_DRAWITEM => handle_draw_item(lparam, ButtonRole::Secondary, st.font_btn, CLR_BG),
+        WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT => {
+            let hdc = HDC(wparam.0 as *mut _);
+            let ctrl = HWND(lparam.0 as *mut _);
+            let search =
+                unsafe { GetDlgItem(Some(hwnd), ID_CMD_SEARCH as i32).unwrap_or_default() };
+            unsafe {
+                SetBkMode(hdc, TRANSPARENT);
+                if ctrl == search {
+                    SetBkColor(hdc, CLR_INPUT);
+                    SetTextColor(hdc, CLR_TEXT);
+                    LRESULT(st.brush_input.0 as isize)
+                } else {
+                    SetBkColor(hdc, CLR_SURFACE);
+                    SetTextColor(hdc, CLR_TEXT_BODY);
+                    LRESULT(st.brush_surface.0 as isize)
+                }
+            }
+        }
+        WM_COMMAND => {
+            let id = (wparam.0 & 0xFFFF) as isize;
+            let notif = ((wparam.0 >> 16) & 0xFFFF) as u16;
+            if id == ID_CMD_SEARCH && notif == 0x0300 {
+                let query = unsafe {
+                    let h = GetDlgItem(Some(hwnd), ID_CMD_SEARCH as i32).unwrap_or_default();
+                    get_ctrl_text(h)
+                };
+                let filtered = filter_command_catalog(&st.entries, &query);
+                let text = format_command_catalog_text(&filtered);
+                let list =
+                    unsafe { GetDlgItem(Some(hwnd), ID_CMD_LIST as i32).unwrap_or_default() };
+                if !list.is_invalid() {
+                    set_ctrl_text(list, &text);
+                }
+            } else if id == ID_CMD_CLOSE {
+                unsafe {
+                    let _ = DestroyWindow(hwnd);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            let main_ptr =
+                unsafe { GetWindowLongPtrW(st.main_hwnd, GWLP_USERDATA) } as *mut MainAppState;
+            if !main_ptr.is_null() {
+                unsafe {
+                    (*main_ptr).commands_hwnd = None;
+                }
+            }
+            unsafe {
+                let _ = DeleteObject(HGDIOBJ(st.font_body.0));
+                let _ = DeleteObject(HGDIOBJ(st.font_mono.0));
+                let _ = DeleteObject(HGDIOBJ(st.font_btn.0));
+                let _ = DeleteObject(HGDIOBJ(st.brush_bg.0));
+                let _ = DeleteObject(HGDIOBJ(st.brush_surface.0));
+                let _ = DeleteObject(HGDIOBJ(st.brush_input.0));
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                drop(Box::from_raw(ptr));
+            }
+            LRESULT(0)
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+// ---------------------------------------------------------------------------
 // First-Run Setup & Diagnostics Dialog
 // ---------------------------------------------------------------------------
 
@@ -3424,6 +4129,157 @@ struct SetupDialogState {
     font_btn: HFONT,
     brush_bg: HBRUSH,
     brush_surface: HBRUSH,
+    copied_ok: bool,
+}
+
+fn classify_error_category(msg: &str) -> &'static str {
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("timeout") || lower.contains("timed out") {
+        "timeout"
+    } else if lower.contains("denied") || lower.contains("permission") || lower.contains("blocked")
+    {
+        "permission_or_policy"
+    } else if lower.contains("cancel") {
+        "cancelled"
+    } else if lower.contains("not found") || lower.contains("missing") || lower.contains("no such")
+    {
+        "not_found"
+    } else if lower.contains("connect") || lower.contains("refused") || lower.contains("offline") {
+        "connection_failed"
+    } else if lower.contains("invalid") || lower.contains("parse") || lower.contains("bound") {
+        "validation_error"
+    } else if lower.contains("audio") || lower.contains("mic") || lower.contains("stt") {
+        "audio_or_stt_error"
+    } else {
+        "runtime_error"
+    }
+}
+
+/// Formats strictly technical diagnostics safe for clipboard sharing.
+/// NEVER includes raw dictated text, transcripts, clipboard contents, credentials, or page text.
+fn format_redacted_diagnostics_copy(snap: &RuntimeSnapshot) -> String {
+    let d = &snap.diagnostics;
+    let vt = &snap.voice_telemetry;
+    let p = &snap.privacy;
+    let (state_label, _, _, _) = visual_state_badge(snap);
+
+    let last_ptt_ms = vt
+        .last_press_to_audio_start_ms
+        .map(|ms| format!("{ms:.1}ms"))
+        .unwrap_or_else(|| "n/a".to_string());
+    let last_cancel_ms = vt
+        .last_cancel_latency_ms
+        .map(|ms| format!("{ms:.1}ms"))
+        .unwrap_or_else(|| "n/a".to_string());
+    let last_turn = vt
+        .last_turn
+        .as_ref()
+        .map(|t| t.format_compact())
+        .unwrap_or_else(|| "none".to_string());
+
+    let recent_phases: Vec<&'static str> = snap
+        .recent_activity
+        .iter()
+        .rev()
+        .take(10)
+        .map(|e| e.phase.label())
+        .collect();
+    let recent_err_cats: Vec<String> = snap
+        .recent_errors
+        .iter()
+        .rev()
+        .take(10)
+        .map(|e| {
+            format!(
+                "#{} {}: {}",
+                e.seq,
+                e.source,
+                classify_error_category(&e.message)
+            )
+        })
+        .collect();
+
+    let tts_state = match snap.tts_status.state {
+        TtsPlaybackState::Idle => "Idle",
+        TtsPlaybackState::Speaking => "Speaking",
+        TtsPlaybackState::Paused => "Paused",
+        TtsPlaybackState::Unavailable => "Unavailable",
+    };
+
+    format!(
+        "VCA Diagnostics (Redacted — no transcript, clipboard, credentials, or page contents)\n\
+        Build: {}\n\
+        Version: {}\n\
+        Phase: {} | VisualState: {} | Listening: {} | Dictating: {}\n\
+        Components:\n\
+          - Mic: ready={} (audio_devices={})\n\
+          - STT: ready={}\n\
+          - Reasoning: enabled={} backend={} ready={} ollama_running={} models={}\n\
+          - Chrome Bridge: manifest={} connected={}\n\
+          - TTS: state={} backend={} has_error={}\n\
+          - Registry: apps={} folders={}\n\
+        Timing Stats:\n\
+          - Turns: {} | Presses: {} | Executed: {} | Unresolved: {} | NoSpeech: {} | Missed: {} | RecErrors: {} | Cancelled: {}\n\
+          - Last PTT->Audio: {} | Last Cancel: {}\n\
+          - Last Turn: {}\n\
+        Privacy Flags:\n\
+          - local_only={} on_demand_capture={} on_demand_clipboard={} incognito={} extracted_chars={} retained_turns={}\n\
+        Recent Activity Phases: {}\n\
+        Recent Error Categories: {}\n\
+        Last Error Category: {}\n",
+        build_identifier(),
+        d.version,
+        snap.phase.label(),
+        state_label,
+        snap.listening,
+        snap.dictating,
+        d.mic_ready,
+        d.audio_devices.len(),
+        d.stt_ready,
+        d.reasoning_enabled,
+        d.reasoning_backend,
+        d.reasoning_ready,
+        d.ollama_daemon_running,
+        d.models.len(),
+        d.chrome_manifest_present,
+        d.chrome_bridge_connected,
+        tts_state,
+        snap.tts_status.backend_label,
+        snap.tts_status.last_error.is_some(),
+        d.registered_apps_count,
+        d.registered_folders_count,
+        vt.turn_seq,
+        vt.press_count,
+        vt.executed_count,
+        vt.unresolved_count,
+        vt.no_speech_count,
+        vt.missed_activation_count,
+        vt.recognition_error_count,
+        vt.cancelled_count,
+        last_ptt_ms,
+        last_cancel_ms,
+        last_turn,
+        p.local_only_inference,
+        p.screen_capture_on_demand_only,
+        p.clipboard_on_demand_only,
+        p.browser_incognito,
+        p.extracted_chars,
+        p.retained_turns,
+        if recent_phases.is_empty() {
+            "none".to_string()
+        } else {
+            recent_phases.join(", ")
+        },
+        if recent_err_cats.is_empty() {
+            "none".to_string()
+        } else {
+            recent_err_cats.join("; ")
+        },
+        snap.last_error
+            .as_deref()
+            .map(classify_error_category)
+            .unwrap_or("none"),
+    )
 }
 
 fn format_setup_guide(d: &FirstRunDiagnostics) -> String {
@@ -3443,6 +4299,7 @@ fn format_setup_guide(d: &FirstRunDiagnostics) -> String {
     };
     format!(
         "VCA Version: {}\r\n\
+        Build: {}\r\n\
         ------------------------------------------------------------\r\n\
         1. Audio Devices : {}\r\n   Status: {}\r\n\r\n\
         2. Local Speech (VAD + Moonshine ONNX): {}\r\n   (Optional setup command: vca models download)\r\n\r\n\
@@ -3451,6 +4308,7 @@ fn format_setup_guide(d: &FirstRunDiagnostics) -> String {
         5. Chrome Extension Bridge: {}\r\n   To enable normal-profile Chrome automation:\r\n   a) Open chrome://extensions and enable Developer mode\r\n   b) Click 'Load unpacked' and select the extension\\ folder\r\n   c) Confirm extension ID matches appenmknalkpliajihhbmolknikffipc\r\n   (Silent extension installation is never performed.)\r\n\r\n\
         6. Registered Applications ({}) & Project Folders ({}):\r\n   {}\r\n",
         d.version,
+        build_identifier(),
         devs,
         d.mic_status,
         d.stt_status,
@@ -3489,6 +4347,7 @@ fn open_setup_window(st: &mut MainAppState) {
         font_btn: f_btn,
         brush_bg: unsafe { CreateSolidBrush(CLR_BG) },
         brush_surface: unsafe { CreateSolidBrush(CLR_SURFACE) },
+        copied_ok: false,
     });
     let ptr = Box::into_raw(dlg_state);
     let (dx, dy) = centered_position(660, 460);
@@ -3526,6 +4385,16 @@ fn open_setup_window(st: &mut MainAppState) {
         ID_SETUP_BODY,
         f_mono,
     );
+    let btn_copy = create_child(
+        st.hinstance,
+        dlg,
+        w!("BUTTON"),
+        "Copy Diagnostics",
+        BS_OWNERDRAW as u32 | WS_TABSTOP.0,
+        0,
+        ID_SETUP_COPY_DIAG,
+        f_btn,
+    );
     let btn_ref = create_child(
         st.hinstance,
         dlg,
@@ -3548,6 +4417,7 @@ fn open_setup_window(st: &mut MainAppState) {
     );
     unsafe {
         let _ = SetWindowPos(body, None, 28, 28, 590, 324, Default::default());
+        let _ = SetWindowPos(btn_copy, None, 236, 376, 144, 34, Default::default());
         let _ = SetWindowPos(btn_ref, None, 390, 376, 134, 34, Default::default());
         let _ = SetWindowPos(btn_close, None, 534, 376, 98, 34, Default::default());
     }
@@ -3596,6 +4466,26 @@ unsafe extern "system" fn setup_wnd_proc(
                 CLR_SURFACE,
                 CLR_BORDER,
             );
+            if st.copied_ok {
+                unsafe {
+                    SetBkMode(hdc, TRANSPARENT);
+                    let old_f = SelectObject(hdc, HGDIOBJ(st.font_mono.0));
+                    SetTextColor(hdc, CLR_SUCCESS_BORDER);
+                    let mut ok_w = wide("Copied redacted diagnostics");
+                    DrawTextW(
+                        hdc,
+                        &mut ok_w,
+                        &mut RECT {
+                            left: 24,
+                            top: 376,
+                            right: 228,
+                            bottom: 410,
+                        },
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                    );
+                    SelectObject(hdc, old_f);
+                }
+            }
             unsafe {
                 let _ = EndPaint(hwnd, &ps);
             }
@@ -3605,6 +4495,8 @@ unsafe extern "system" fn setup_wnd_proc(
             let id = wparam.0 as isize;
             let role = if id == ID_SETUP_REFRESH {
                 ButtonRole::Primary
+            } else if id == ID_SETUP_COPY_DIAG && st.copied_ok {
+                ButtonRole::Success
             } else {
                 ButtonRole::Secondary
             };
@@ -3621,7 +4513,39 @@ unsafe extern "system" fn setup_wnd_proc(
         }
         WM_COMMAND => {
             let id = (wparam.0 & 0xFFFF) as isize;
-            if id == ID_SETUP_REFRESH {
+            if id == ID_SETUP_COPY_DIAG {
+                let snap = st.runtime.snapshot();
+                let redacted = format_redacted_diagnostics_copy(&snap);
+                match write_clipboard_text(&redacted) {
+                    Ok(()) => {
+                        st.copied_ok = true;
+                        unsafe {
+                            if let Ok(btn) = GetDlgItem(Some(hwnd), ID_SETUP_COPY_DIAG as i32) {
+                                set_ctrl_text(btn, "Copied!");
+                            }
+                            let _ = InvalidateRect(Some(hwnd), None, false);
+                        }
+                    }
+                    Err(err) => {
+                        let msg_w = wide(&format!("Failed to copy diagnostics: {err}"));
+                        unsafe {
+                            MessageBoxW(
+                                Some(hwnd),
+                                PCWSTR(msg_w.as_ptr()),
+                                w!("Clipboard Error"),
+                                MB_OK | MB_ICONERROR,
+                            );
+                        }
+                    }
+                }
+            } else if id == ID_SETUP_REFRESH {
+                st.copied_ok = false;
+                unsafe {
+                    if let Ok(btn) = GetDlgItem(Some(hwnd), ID_SETUP_COPY_DIAG as i32) {
+                        set_ctrl_text(btn, "Copy Diagnostics");
+                    }
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
                 let _ = st.runtime.try_send(RuntimeCommand::RefreshDiagnostics);
             } else if id == ID_SETUP_CLOSE {
                 unsafe {
@@ -3660,17 +4584,73 @@ unsafe extern "system" fn setup_wnd_proc(
 
 fn format_hero_status_line(snap: &RuntimeSnapshot) -> String {
     let tts_note = match snap.tts_status.state {
-        crate::speech::TtsPlaybackState::Speaking => "   |   Read-Aloud: Speaking",
-        crate::speech::TtsPlaybackState::Paused => "   |   Read-Aloud: Paused",
+        TtsPlaybackState::Speaking => "   |   Read-Aloud: Speaking",
+        TtsPlaybackState::Paused => "   |   Read-Aloud: Paused",
         _ => "",
     };
+    if snap.dictating {
+        let target = if !snap.selected_target.is_empty() && snap.selected_target != "None" {
+            snap.selected_target.as_str()
+        } else {
+            "active field"
+        };
+        return format!("Dictating — speak text to insert   |   Target: {target}{tts_note}");
+    }
     if snap.listening {
         return format!("Listening via microphone... release hotkey when finished{tts_note}");
     }
-    if is_overlay_active_phase(snap) {
+    if snap.phase == RuntimePhase::Failed {
+        let detail = if !snap.pipeline_stage.is_empty() && snap.pipeline_stage != "Idle" {
+            snap.pipeline_stage.as_str()
+        } else {
+            snap.last_error.as_deref().unwrap_or("action failed")
+        };
         return format!(
-            "{}   |   Target: {}{tts_note}",
+            "Error — {detail}   |   Target: {}{tts_note}",
+            snap.selected_target
+        );
+    }
+    if snap.phase == RuntimePhase::WaitingForClarification {
+        return format!("Awaiting selection — {}{tts_note}", snap.current_step);
+    }
+    if snap.phase == RuntimePhase::ConfirmationRequired {
+        return format!("Awaiting approval — {}{tts_note}", snap.current_step);
+    }
+    if matches!(
+        snap.phase,
+        RuntimePhase::Recognizing | RuntimePhase::Interpreting
+    ) {
+        return format!(
+            "Processing — {}   |   Target: {}{tts_note}",
             snap.current_step, snap.selected_target
+        );
+    }
+    if matches!(
+        snap.phase,
+        RuntimePhase::WaitingForApplication | RuntimePhase::Executing
+    ) {
+        return format!(
+            "Executing — {}   |   Target: {}{tts_note}",
+            snap.current_step, snap.selected_target
+        );
+    }
+    if snap.tts_status.state == TtsPlaybackState::Speaking {
+        return if snap.tts_status.active_chars > 0 {
+            format!(
+                "Speaking — Read-Aloud active ({} chars)   |   Target: {}",
+                snap.tts_status.active_chars, snap.selected_target
+            )
+        } else {
+            format!(
+                "Speaking — Read-Aloud active   |   Target: {}",
+                snap.selected_target
+            )
+        };
+    }
+    if snap.tts_status.state == TtsPlaybackState::Paused {
+        return format!(
+            "Paused — Read-Aloud paused   |   Target: {}",
+            snap.selected_target
         );
     }
     if !snap.pipeline_stage.is_empty() && snap.pipeline_stage != "Idle" {
@@ -3679,15 +4659,33 @@ fn format_hero_status_line(snap: &RuntimeSnapshot) -> String {
             snap.pipeline_stage, snap.selected_target
         );
     }
-    format!("{}{tts_note}", snap.hotkeys_summary)
+    format!("Idle   |   {}{tts_note}", snap.hotkeys_summary)
+}
+
+fn push_pipeline_fields(snap: &RuntimeSnapshot, result: Option<String>) -> String {
+    let mut parts = Vec::new();
+    if !snap.live_transcript.is_empty() {
+        parts.push(format!("Heard: \"{}\"", snap.live_transcript));
+    }
+    if !snap.interpreted_command.is_empty() {
+        parts.push(format!("Intent: {}", snap.interpreted_command));
+    } else if !snap.current_workflow.is_empty() && snap.current_workflow != "None" {
+        parts.push(format!("Intent: {}", snap.current_workflow));
+    }
+    if !snap.selected_target.is_empty() && snap.selected_target != "None" {
+        parts.push(format!("Target: {}", snap.selected_target));
+    }
+    if let Some(res) = result {
+        parts.push(format!("Result: {res}"));
+    }
+    parts.join("   |   ")
 }
 
 fn format_pipeline_summary_line(snap: &RuntimeSnapshot) -> (COLORREF, String) {
-    let wf_hint = (!snap.current_workflow.is_empty() && snap.current_workflow != "None")
-        .then_some(snap.current_workflow.as_str());
-    let target_tag = (!snap.selected_target.is_empty() && snap.selected_target != "None")
-        .then_some(snap.selected_target.as_str());
-
+    if snap.dictating {
+        let line = push_pipeline_fields(snap, Some("Dictating".to_string()));
+        return (rgb(216, 180, 254), line);
+    }
     if snap.phase == RuntimePhase::ConfirmationRequired
         && let Some(conf) = &snap.pending_confirmation
     {
@@ -3700,56 +4698,60 @@ fn format_pipeline_summary_line(snap: &RuntimeSnapshot) -> (COLORREF, String) {
         );
     }
     if snap.phase == RuntimePhase::WaitingForClarification {
-        return (
-            CLR_WARN_TEXT,
-            format!("Needs clarification: {}", snap.current_step),
+        let line = push_pipeline_fields(
+            snap,
+            Some(format!("Awaiting selection — {}", snap.current_step)),
         );
+        return (CLR_WARN_TEXT, line);
     }
     if snap.phase == RuntimePhase::Blocked {
         let reason = snap.last_error.as_deref().unwrap_or(&snap.current_step);
-        return (
-            rgb(251, 146, 60),
-            if snap.live_transcript.is_empty() {
-                format!("Blocked: {reason}")
-            } else {
-                format!(
-                    "Heard: \"{}\"   |   Blocked: {reason}",
-                    snap.live_transcript
-                )
-            },
-        );
+        let line = push_pipeline_fields(snap, Some(format!("Blocked — {reason}")));
+        return (rgb(251, 146, 60), line);
     }
     if let Some(err) = &snap.last_error {
-        let mut parts = Vec::new();
-        if !snap.live_transcript.is_empty() {
-            parts.push(format!("Heard: \"{}\"", snap.live_transcript));
-        }
-        if !snap.interpreted_command.is_empty() {
-            parts.push(format!("Intent: {}", snap.interpreted_command));
-        }
-        if let Some(t) = target_tag {
-            parts.push(format!("Target: {t}"));
-        }
-        parts.push(format!("Result: Error — {err}"));
-        return (CLR_ERR_TEXT, parts.join("   |   "));
+        let line = push_pipeline_fields(snap, Some(format!("Error — {err}")));
+        return (CLR_ERR_TEXT, line);
     }
     if let Some(loading_lbl) = &snap.loading_model_label
         && snap.live_transcript.is_empty()
     {
         return (CLR_DOT_WARN, loading_lbl.clone());
     }
-    if is_overlay_active_phase(snap) {
-        let wf_txt = wf_hint.unwrap_or(snap.interpreted_command.as_str());
+    if matches!(
+        snap.phase,
+        RuntimePhase::Recognizing | RuntimePhase::Interpreting
+    ) {
+        let line = push_pipeline_fields(snap, Some(format!("Processing — {}", snap.current_step)));
+        return (CLR_CYAN, line);
+    }
+    if matches!(
+        snap.phase,
+        RuntimePhase::WaitingForApplication | RuntimePhase::Executing
+    ) {
+        let line = push_pipeline_fields(snap, Some(format!("Executing — {}", snap.current_step)));
+        return (rgb(103, 232, 249), line);
+    }
+    if snap.listening || snap.phase == RuntimePhase::Listening {
+        let line = push_pipeline_fields(snap, Some("Listening".to_string()));
+        return (rgb(96, 165, 250), line);
+    }
+    if snap.tts_status.state == TtsPlaybackState::Speaking {
+        let res = if snap.tts_status.active_chars > 0 {
+            format!("Speaking ({} chars)", snap.tts_status.active_chars)
+        } else {
+            "Speaking".to_string()
+        };
+        return (rgb(45, 212, 191), push_pipeline_fields(snap, Some(res)));
+    }
+    if snap.tts_status.state == TtsPlaybackState::Paused {
         return (
-            CLR_CYAN,
-            format!(
-                "Active [{}]: {}   |   {}",
-                snap.phase.label(),
-                snap.current_step,
-                wf_txt
-            ),
+            rgb(251, 191, 36),
+            push_pipeline_fields(snap, Some("Paused".to_string())),
         );
     }
+    let wf_hint = (!snap.current_workflow.is_empty() && snap.current_workflow != "None")
+        .then_some(snap.current_workflow.as_str());
     if !snap.live_transcript.is_empty() || !snap.interpreted_command.is_empty() || wf_hint.is_some()
     {
         let body_clr = match snap.phase {
@@ -3757,14 +4759,8 @@ fn format_pipeline_summary_line(snap: &RuntimeSnapshot) -> (COLORREF, String) {
             RuntimePhase::Completed => rgb(52, 211, 153),
             _ => CLR_TEXT_BODY,
         };
-        let right_part = wf_hint.unwrap_or(snap.interpreted_command.as_str());
-        return (
-            body_clr,
-            format!(
-                "Heard: \"{}\"   ->   {}   [{}]",
-                snap.live_transcript, right_part, snap.current_step
-            ),
-        );
+        let line = push_pipeline_fields(snap, Some(snap.current_step.clone()));
+        return (body_clr, line);
     }
 
     let p = &snap.privacy;
@@ -3790,7 +4786,7 @@ fn format_pipeline_summary_line(snap: &RuntimeSnapshot) -> (COLORREF, String) {
 mod stage_e_gui_tests {
     use super::*;
     use crate::config::VcaConfig;
-    use crate::runtime::FirstRunDiagnostics;
+    use crate::runtime::{ActivityEntry, ErrorEntry, FirstRunDiagnostics};
 
     #[test]
     fn pipeline_summary_keeps_heard_intent_and_target_when_action_fails() {
@@ -3811,5 +4807,120 @@ mod stage_e_gui_tests {
         assert!(summary.contains("Intent: OpenApplication(calculator)"));
         assert!(summary.contains("Target: Calculator"));
         assert!(summary.contains("Result: Error — executable spawn failed"));
+    }
+
+    #[test]
+    fn hero_and_badge_distinguish_speaking_dictating_paused_and_selection_states() {
+        let mut snap = RuntimeSnapshot::new(&VcaConfig::default(), FirstRunDiagnostics::default());
+        assert_eq!(visual_state_badge(&snap).0, "Idle");
+        assert!(format_hero_status_line(&snap).starts_with("Idle"));
+
+        snap.dictating = true;
+        snap.selected_target = "Notepad".to_string();
+        assert_eq!(visual_state_badge(&snap).0, "Dictating");
+        let dict_hero = format_hero_status_line(&snap);
+        assert!(dict_hero.starts_with("Dictating"));
+        assert!(dict_hero.contains("Target: Notepad"));
+        let (_clr, dict_sum) = format_pipeline_summary_line(&snap);
+        assert!(dict_sum.contains("Result: Dictating"));
+
+        snap.dictating = false;
+        snap.tts_status.state = TtsPlaybackState::Speaking;
+        snap.tts_status.active_chars = 142;
+        assert_eq!(visual_state_badge(&snap).0, "Speaking");
+        let speak_hero = format_hero_status_line(&snap);
+        assert!(speak_hero.starts_with("Speaking"));
+        assert!(speak_hero.contains("142 chars"));
+
+        snap.tts_status.state = TtsPlaybackState::Paused;
+        assert_eq!(visual_state_badge(&snap).0, "Paused");
+        assert!(format_hero_status_line(&snap).starts_with("Paused"));
+
+        snap.tts_status.state = TtsPlaybackState::Idle;
+        snap.phase = RuntimePhase::WaitingForClarification;
+        snap.current_step = "Choose 1) Chrome or 2) Edge".to_string();
+        assert_eq!(visual_state_badge(&snap).0, "Awaiting selection");
+        assert!(format_hero_status_line(&snap).starts_with("Awaiting selection"));
+    }
+
+    #[test]
+    fn redacted_diagnostics_copy_includes_build_and_status_without_sensitive_text() {
+        let mut snap = RuntimeSnapshot::new(
+            &VcaConfig::default(),
+            FirstRunDiagnostics {
+                version: "0.1.0".to_string(),
+                mic_ready: true,
+                stt_ready: true,
+                reasoning_enabled: true,
+                reasoning_backend: "ollama".to_string(),
+                reasoning_ready: false,
+                chrome_manifest_present: true,
+                chrome_bridge_connected: true,
+                registered_apps_count: 10,
+                registered_folders_count: 2,
+                ..Default::default()
+            },
+        );
+        snap.live_transcript = "CANARY_DICTATED_SECRET_TEXT".to_string();
+        snap.interpreted_command = "Type(CANARY_API_KEY_VALUE)".to_string();
+        snap.selected_target = "CANARY_WINDOW_TITLE_SECRET".to_string();
+        snap.current_step = "CANARY_PAGE_CONTENT_BODY".to_string();
+        snap.last_error = Some("timeout while typing CANARY_PASSWORD_123".to_string());
+        snap.privacy.extracted_source_label = Some("https://secret.example/CANARY_URL".to_string());
+        snap.recent_activity.push_back(ActivityEntry {
+            seq: 1,
+            phase: RuntimePhase::Completed,
+            text: "Dictated CANARY_CLIPBOARD_SECRET".to_string(),
+        });
+        snap.recent_errors.push_back(ErrorEntry {
+            seq: 2,
+            source: "clipboard".to_string(),
+            message: "permission denied for CANARY_CREDENTIAL".to_string(),
+        });
+
+        let copied = format_redacted_diagnostics_copy(&snap);
+        assert!(copied.contains(&build_identifier()));
+        assert!(copied.contains("Mic: ready=true"));
+        assert!(copied.contains("STT: ready=true"));
+        assert!(copied.contains("Chrome Bridge: manifest=true connected=true"));
+        assert!(copied.contains("TTS: state=Idle"));
+        assert!(copied.contains("permission_or_policy"));
+        assert!(copied.contains("Last Error Category: timeout"));
+
+        for canary in [
+            "CANARY_DICTATED_SECRET_TEXT",
+            "CANARY_API_KEY_VALUE",
+            "CANARY_WINDOW_TITLE_SECRET",
+            "CANARY_PAGE_CONTENT_BODY",
+            "CANARY_PASSWORD_123",
+            "CANARY_URL",
+            "CANARY_CLIPBOARD_SECRET",
+            "CANARY_CREDENTIAL",
+        ] {
+            assert!(
+                !copied.contains(canary),
+                "redacted diagnostics leaked sensitive canary: {canary}"
+            );
+        }
+    }
+
+    #[test]
+    fn filter_command_catalog_matches_multi_token_case_insensitively() {
+        let catalog = default_command_catalog();
+        assert!(!catalog.is_empty());
+
+        let all = filter_command_catalog(&catalog, "   ");
+        assert_eq!(all.len(), catalog.len());
+
+        let tts = filter_command_catalog(&catalog, "SPEAK SLOWER");
+        assert!(!tts.is_empty());
+        assert!(tts.iter().all(|e| {
+            format!("{} {} {}", e.category, e.command, e.description)
+                .to_ascii_lowercase()
+                .contains("speak")
+        }));
+
+        let none = filter_command_catalog(&catalog, "zzzz-nonexistent-command");
+        assert!(none.is_empty());
     }
 }

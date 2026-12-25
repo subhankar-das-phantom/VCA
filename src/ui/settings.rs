@@ -1,10 +1,24 @@
+use crate::config::preferences::{MAX_TTS_RATE, MAX_TTS_VOLUME, MIN_TTS_RATE};
 use crate::config::{
-    ApplicationsConfig, FolderConfigEntry, ReasoningBackend, VcaConfig,
-    resolve_user_applications_save_path, resolve_user_config_save_path,
+    ApplicationsConfig, FolderConfigEntry, ReasoningBackend, ResponseStyle, UserPreferences,
+    VcaConfig, resolve_user_applications_save_path, resolve_user_config_save_path,
     save_applications_config_to, save_vca_config_to,
 };
 use anyhow::{Context, Result, anyhow};
 use std::path::{Path, PathBuf};
+
+/// Parses a human-entered response style label into `ResponseStyle`.
+pub fn parse_response_style(raw: &str) -> Result<ResponseStyle> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "silent" => Ok(ResponseStyle::Silent),
+        "brief" => Ok(ResponseStyle::Brief),
+        "conversational" | "conv" => Ok(ResponseStyle::Conversational),
+        "detailed" | "detail" | "det" => Ok(ResponseStyle::Detailed),
+        other => Err(anyhow!(
+            "Unsupported response style '{other}'; use 'silent', 'brief', 'conversational', or 'detailed'."
+        )),
+    }
+}
 
 /// Editable settings draft synchronized between the Win32 Settings window and `VcaConfig`.
 /// Intentionally exposes NO option to bypass `SafetyPolicy`.
@@ -29,6 +43,10 @@ pub struct SettingsDraft {
     pub log_level: String,
     pub start_minimized: bool,
     pub launch_on_windows_startup: bool,
+    pub response_style: ResponseStyle,
+    pub clipboard_history_enabled: bool,
+    pub tts_rate: i32,
+    pub tts_volume: u32,
     pub new_folder_name: String,
     pub new_folder_path: String,
 }
@@ -60,9 +78,50 @@ impl SettingsDraft {
             log_level: cfg.diagnostics.log_level.clone(),
             start_minimized: cfg.general.start_minimized,
             launch_on_windows_startup: cfg.general.launch_on_windows_startup,
+            response_style: ResponseStyle::Brief,
+            clipboard_history_enabled: cfg.general.clipboard_history_enabled,
+            tts_rate: 0,
+            tts_volume: 100,
             new_folder_name: String::new(),
             new_folder_path: String::new(),
         }
+    }
+
+    pub fn from_config_and_preferences(cfg: &VcaConfig, prefs: &UserPreferences) -> Self {
+        let mut draft = Self::from_config(cfg);
+        draft.response_style = prefs.response_style;
+        draft.clipboard_history_enabled =
+            cfg.general.clipboard_history_enabled || prefs.clipboard_history_enabled;
+        draft.tts_rate = prefs.tts_rate.clamp(MIN_TTS_RATE, MAX_TTS_RATE);
+        draft.tts_volume = prefs.tts_volume.min(MAX_TTS_VOLUME);
+        draft
+    }
+
+    /// Validates user edits without mutating config or preferences.
+    pub fn validate(&self) -> Result<()> {
+        let _ = self.apply_to_config(&VcaConfig::default())?;
+        let _ = self.apply_to_preferences(&UserPreferences::default())?;
+        Ok(())
+    }
+
+    /// Validates TTS and preference fields and applies them to a cloned `UserPreferences`.
+    pub fn apply_to_preferences(&self, base: &UserPreferences) -> Result<UserPreferences> {
+        if !(MIN_TTS_RATE..=MAX_TTS_RATE).contains(&self.tts_rate) {
+            return Err(anyhow!(
+                "TTS rate must be between {MIN_TTS_RATE} and {MAX_TTS_RATE}."
+            ));
+        }
+        if self.tts_volume > MAX_TTS_VOLUME {
+            return Err(anyhow!(
+                "TTS volume must be between 0 and {MAX_TTS_VOLUME}."
+            ));
+        }
+        let mut next = base.clone();
+        next.response_style = self.response_style;
+        next.clipboard_history_enabled = self.clipboard_history_enabled;
+        next.tts_rate = self.tts_rate;
+        next.tts_volume = self.tts_volume;
+        next.normalized()
     }
 
     /// Validates user edits and applies them to a cloned `VcaConfig` without touching `SafetyConfig`.
@@ -198,6 +257,18 @@ impl SettingsDraft {
         next.diagnostics.log_level = log_lvl;
         next.general.start_minimized = self.start_minimized;
         next.general.launch_on_windows_startup = self.launch_on_windows_startup;
+        next.general.clipboard_history_enabled = self.clipboard_history_enabled;
+
+        if !(MIN_TTS_RATE..=MAX_TTS_RATE).contains(&self.tts_rate) {
+            return Err(anyhow!(
+                "TTS rate must be between {MIN_TTS_RATE} and {MAX_TTS_RATE}."
+            ));
+        }
+        if self.tts_volume > MAX_TTS_VOLUME {
+            return Err(anyhow!(
+                "TTS volume must be between 0 and {MAX_TTS_VOLUME}."
+            ));
+        }
 
         Ok(next)
     }
@@ -333,5 +404,85 @@ mod tests {
         assert!(bad_ctx.apply_to_config(&base).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_draft_validates_preferences_and_tts_bounds() {
+        let base_cfg = VcaConfig {
+            safety: SafetyConfig {
+                require_confirm_for_close: true,
+                require_confirm_for_submit: true,
+                allow_unregistered_folder_paths: false,
+            },
+            ..Default::default()
+        };
+        let base_prefs = UserPreferences::default();
+
+        let defaults = SettingsDraft::from_config(&base_cfg);
+        assert_eq!(defaults.response_style, ResponseStyle::Brief);
+        assert!(!defaults.clipboard_history_enabled);
+        assert_eq!(defaults.tts_rate, 0);
+        assert_eq!(defaults.tts_volume, 100);
+
+        let mut draft = SettingsDraft::from_config_and_preferences(&base_cfg, &base_prefs);
+        draft.response_style = ResponseStyle::Detailed;
+        draft.clipboard_history_enabled = true;
+        draft.tts_rate = -3;
+        draft.tts_volume = 75;
+        draft.validate().expect("valid draft");
+
+        let updated_cfg = draft.apply_to_config(&base_cfg).expect("apply config");
+        assert!(updated_cfg.general.clipboard_history_enabled);
+        assert!(updated_cfg.safety.require_confirm_for_close);
+        assert!(updated_cfg.safety.require_confirm_for_submit);
+        assert!(!updated_cfg.safety.allow_unregistered_folder_paths);
+
+        let updated_prefs = draft
+            .apply_to_preferences(&base_prefs)
+            .expect("apply preferences");
+        assert_eq!(updated_prefs.response_style, ResponseStyle::Detailed);
+        assert!(updated_prefs.clipboard_history_enabled);
+        assert_eq!(updated_prefs.tts_rate, -3);
+        assert_eq!(updated_prefs.tts_volume, 75);
+
+        let mut bad_rate = draft.clone();
+        bad_rate.tts_rate = 6;
+        assert!(bad_rate.validate().is_err());
+        assert!(bad_rate.apply_to_config(&base_cfg).is_err());
+        assert!(bad_rate.apply_to_preferences(&base_prefs).is_err());
+
+        let mut bad_rate_low = draft.clone();
+        bad_rate_low.tts_rate = -6;
+        assert!(bad_rate_low.validate().is_err());
+
+        let mut bad_volume = draft.clone();
+        bad_volume.tts_volume = 101;
+        assert!(bad_volume.validate().is_err());
+        assert!(bad_volume.apply_to_config(&base_cfg).is_err());
+        assert!(bad_volume.apply_to_preferences(&base_prefs).is_err());
+
+        let clamped_prefs = UserPreferences {
+            tts_rate: 99,
+            tts_volume: 250,
+            ..UserPreferences::default()
+        };
+        let clamped_draft = SettingsDraft::from_config_and_preferences(&base_cfg, &clamped_prefs);
+        assert_eq!(clamped_draft.tts_rate, MAX_TTS_RATE);
+        assert_eq!(clamped_draft.tts_volume, MAX_TTS_VOLUME);
+
+        assert_eq!(
+            parse_response_style("silent").unwrap(),
+            ResponseStyle::Silent
+        );
+        assert_eq!(parse_response_style("brief").unwrap(), ResponseStyle::Brief);
+        assert_eq!(
+            parse_response_style("conversational").unwrap(),
+            ResponseStyle::Conversational
+        );
+        assert_eq!(
+            parse_response_style("det").unwrap(),
+            ResponseStyle::Detailed
+        );
+        assert!(parse_response_style("verbose_invalid").is_err());
     }
 }

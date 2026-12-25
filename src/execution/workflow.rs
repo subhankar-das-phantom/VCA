@@ -1264,6 +1264,12 @@ fn is_retryable_readiness_action(action: &ActionKind) -> bool {
             | ActionKind::InspectOpenContext
             | ActionKind::ReadSelectedText { .. }
             | ActionKind::VerifyFileSaved { .. }
+            | ActionKind::QueryHistory
+            | ActionKind::BrowserListTabs { .. }
+            | ActionKind::ShowHelp { .. }
+            | ActionKind::ListRoutines
+            | ActionKind::ShowRoutineSteps { .. }
+            | ActionKind::ReadNextSection
     )
 }
 

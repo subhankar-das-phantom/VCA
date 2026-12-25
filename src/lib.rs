@@ -1,6 +1,7 @@
 pub mod audio;
 pub mod automation;
 pub mod browser;
+pub mod build_info;
 pub mod config;
 pub mod conversation;
 pub mod diagnostics;

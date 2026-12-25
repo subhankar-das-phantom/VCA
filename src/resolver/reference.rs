@@ -1,5 +1,7 @@
 use crate::automation::application::ApplicationRegistry;
-use crate::conversation::{AiDestination, ConversationTurn, TaskContext, TaskHistoryEntry};
+use crate::conversation::{
+    AiDestination, ConversationTurn, TaskContext, TaskHistoryEntry, TaskHistoryStatus,
+};
 use crate::execution::action::ActionKind;
 use crate::intent::{ParsedIntent, ReferenceKind};
 
@@ -634,13 +636,29 @@ fn resolve_repeat_last(
     context: &TaskContext,
     default_browser: &str,
 ) -> ResolutionResult<ResolvedCommand> {
-    if let Some(turn) = context.last_non_cancelled_turn()
-        && let Some(cmd) = command_from_turn(turn, context, default_browser)
+    if let Some(turn) = context.turns().iter().rev().find(|t| {
+        if t.was_cancelled {
+            return false;
+        }
+        if let Some(tid) = t.task_id
+            && context
+                .history()
+                .iter()
+                .any(|h| h.task_id == tid && h.status != TaskHistoryStatus::Succeeded)
+        {
+            return false;
+        }
+        true
+    }) && let Some(cmd) = command_from_turn(turn, context, default_browser)
     {
         return ResolutionResult::Resolved(cmd);
     }
 
-    if let Some(entry) = context.history().iter().rev().find(|h| !h.was_cancelled)
+    if let Some(entry) = context
+        .history()
+        .iter()
+        .rev()
+        .find(|h| !h.was_cancelled && h.status == TaskHistoryStatus::Succeeded)
         && let Some(cmd) = command_from_history(entry, context, default_browser)
     {
         return ResolutionResult::Resolved(cmd);
@@ -1710,6 +1728,7 @@ mod tests {
             query: None,
             destination: None,
             was_cancelled: false,
+            status: TaskHistoryStatus::Succeeded,
         });
 
         let res = resolve_reference(&ReferenceKind::RepeatLast, &ctx, &reg, "chrome");
@@ -1846,5 +1865,89 @@ mod tests {
 
         ctx.reset();
         assert!(ctx.last_extracted_content.is_none());
+    }
+
+    #[test]
+    fn repeat_last_skips_failed_and_cancelled_history_and_turns() {
+        let reg = test_registry();
+        let mut ctx = TaskContext::default();
+        ctx.record_turn(
+            "Open Notepad",
+            Some(1),
+            vec!["notepad".to_string()],
+            None,
+            None,
+            false,
+        );
+        ctx.push_history(TaskHistoryEntry {
+            task_id: 1,
+            utterance: "Open Notepad".to_string(),
+            app_id: Some("notepad".to_string()),
+            browser_id: None,
+            query: None,
+            destination: None,
+            was_cancelled: false,
+            status: TaskHistoryStatus::Succeeded,
+        });
+        ctx.record_turn(
+            "Open VS Code",
+            Some(2),
+            vec!["vscode".to_string()],
+            None,
+            None,
+            false,
+        );
+        ctx.push_history(TaskHistoryEntry {
+            task_id: 2,
+            utterance: "Open VS Code".to_string(),
+            app_id: Some("vscode".to_string()),
+            browser_id: None,
+            query: None,
+            destination: None,
+            was_cancelled: false,
+            status: TaskHistoryStatus::Failed,
+        });
+        ctx.push_history(TaskHistoryEntry {
+            task_id: 3,
+            utterance: "Open Chrome".to_string(),
+            app_id: Some("chrome".to_string()),
+            browser_id: Some("chrome".to_string()),
+            query: None,
+            destination: None,
+            was_cancelled: false,
+            status: TaskHistoryStatus::Cancelled,
+        });
+
+        let res = resolve_reference(&ReferenceKind::RepeatLast, &ctx, &reg, "chrome");
+        assert_eq!(
+            res,
+            ResolutionResult::Resolved(ResolvedCommand {
+                actions: vec![ActionKind::OpenApplication {
+                    app_id: "notepad".to_string(),
+                    args: Vec::new(),
+                }],
+                supersedes_active: false,
+                summary: "repeat opening notepad".to_string(),
+                clarified_browser: None,
+                clarified_destination: None,
+            })
+        );
+
+        // When the only history entries are Failed or Cancelled, RepeatLast returns NotFound.
+        let mut only_failed = TaskContext::default();
+        only_failed.push_history(TaskHistoryEntry {
+            task_id: 10,
+            utterance: "Open Chrome".to_string(),
+            app_id: Some("chrome".to_string()),
+            browser_id: Some("chrome".to_string()),
+            query: None,
+            destination: None,
+            was_cancelled: false,
+            status: TaskHistoryStatus::Failed,
+        });
+        assert_eq!(
+            resolve_reference(&ReferenceKind::RepeatLast, &only_failed, &reg, "chrome"),
+            ResolutionResult::NotFound
+        );
     }
 }

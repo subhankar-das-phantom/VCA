@@ -1,8 +1,9 @@
 use crate::automation::application::{ApplicationRegistry, RegisteredApp, RegisteredFolder};
-use crate::config::DictationConfig;
+use crate::config::{DictationConfig, ResponseStyle};
 use crate::conversation::{AiDestination, TaskContext};
 use crate::execution::action::{
-    ActionKind, ExpandDesiredState, KeyChord, ScrollDirection, ToggleDesiredState,
+    ActionKind, ClipboardHistoryOp, DictationEditOp, ExpandDesiredState, KeyChord,
+    MonitorDirection, ScrollDirection, ToggleDesiredState, TtsControlOp, WindowLayoutOp,
 };
 
 /// Contextual reference or correction shape detected by the deterministic parser.
@@ -116,12 +117,18 @@ impl DeterministicParser {
                     supersedes_active: false,
                 };
             }
-            if is_cancel_phrase(&norm) {
+            if norm == "cancel dictation" || is_cancel_phrase(&norm) {
                 return ParsedIntent::Actions {
                     actions: vec![ActionKind::CancelTask {
                         reason: "user cancelled dictation".to_string(),
                     }],
                     supersedes_active: true,
+                };
+            }
+            if let Some(op) = parse_dictation_edit_op(&norm) {
+                return ParsedIntent::Actions {
+                    actions: vec![ActionKind::DictationEdit { op }],
+                    supersedes_active: false,
                 };
             }
             return ParsedIntent::DictationText(trimmed.to_string());
@@ -288,6 +295,27 @@ fn parse_single_clause(
 
     if is_finish_dictation_phrase(&norm) {
         return Some(vec![ActionKind::ExitDictation]);
+    }
+    if matches!(norm.as_str(), "pause dictation" | "resume dictation")
+        && let Some(op) = parse_dictation_edit_op(&norm)
+    {
+        return Some(vec![ActionKind::DictationEdit { op }]);
+    }
+
+    if let Some(actions) = parse_history_help_and_retry_command(&norm) {
+        return Some(actions);
+    }
+
+    if let Some(actions) = parse_routine_command(&norm) {
+        return Some(actions);
+    }
+
+    if let Some(actions) = parse_clipboard_productivity_command(&norm) {
+        return Some(actions);
+    }
+
+    if let Some(actions) = parse_desktop_productivity_command(&norm, active_browser, registry) {
+        return Some(actions);
     }
 
     if matches!(
@@ -505,8 +533,11 @@ fn parse_single_clause(
             | "keep reading"
     ) {
         return Some(vec![ActionKind::ControlReadAloud {
-            op: crate::execution::action::TtsControlOp::Resume,
+            op: TtsControlOp::Resume,
         }]);
+    }
+    if let Some(actions) = parse_tts_and_style_command(&norm) {
+        return Some(actions);
     }
     if matches!(
         norm.as_str(),
@@ -692,24 +723,42 @@ fn parse_single_clause(
         return Some(actions);
     }
 
-    // Browser scrolling ("scroll down", "scroll up", "scroll left", "scroll right").
+    // Browser scrolling ("scroll down", "scroll up", "scroll left", "scroll right", "scroll a little", "scroll further").
+    if let Some(actions) = parse_browser_assistant_command(&norm, active_browser) {
+        return Some(actions);
+    }
     if let Some(rest) = strip_any_prefix(&norm, &["scroll "]) {
-        let dir = if rest.starts_with("down") {
-            Some(ScrollDirection::Down)
+        let (dir, amount) = if rest.starts_with("down a little")
+            || rest.starts_with("a little")
+            || rest.starts_with("slightly")
+        {
+            (Some(ScrollDirection::Down), 180)
+        } else if rest.starts_with("up a little") || rest.starts_with("up slightly") {
+            (Some(ScrollDirection::Up), 180)
+        } else if rest.starts_with("down further")
+            || rest.starts_with("further")
+            || rest.starts_with("more")
+            || rest.starts_with("a lot")
+        {
+            (Some(ScrollDirection::Down), 750)
+        } else if rest.starts_with("up further")
+            || rest.starts_with("up more")
+            || rest.starts_with("up a lot")
+        {
+            (Some(ScrollDirection::Up), 750)
+        } else if rest.starts_with("down") {
+            (Some(ScrollDirection::Down), 400)
         } else if rest.starts_with("up") {
-            Some(ScrollDirection::Up)
+            (Some(ScrollDirection::Up), 400)
         } else if rest.starts_with("left") {
-            Some(ScrollDirection::Left)
+            (Some(ScrollDirection::Left), 400)
         } else if rest.starts_with("right") {
-            Some(ScrollDirection::Right)
+            (Some(ScrollDirection::Right), 400)
         } else {
-            None
+            (None, 400)
         };
         if let Some(direction) = dir {
-            return Some(vec![ActionKind::Scroll {
-                direction,
-                amount: 400,
-            }]);
+            return Some(vec![ActionKind::Scroll { direction, amount }]);
         }
     }
 
@@ -830,6 +879,10 @@ fn parse_single_clause(
             target: Some(tab_query.trim().to_string()),
         }]);
     }
+    if let Some(actions) = parse_numbered_selection_command(&norm, context) {
+        return Some(actions);
+    }
+
     if let Some(tab_query) = strip_any_prefix(&norm, &["switch tab to ", "switch tab "])
         && !tab_query.trim().is_empty()
     {
@@ -3110,8 +3163,15 @@ fn parse_window_layout_command(
     in_chain: bool,
     registry: &ApplicationRegistry,
 ) -> Option<Vec<ActionKind>> {
-    use crate::execution::action::WindowLayoutOp;
-
+    if matches!(
+        norm,
+        "minimize all" | "minimize all windows" | "show desktop" | "hide all windows"
+    ) {
+        return Some(vec![ActionKind::ManageWindow {
+            app_id: None,
+            layout: WindowLayoutOp::MinimizeAll,
+        }]);
+    }
     if matches!(
         norm,
         "maximize"
@@ -4214,6 +4274,736 @@ fn is_browser_ui_element_phrase(raw: &str) -> bool {
         ]
         .iter()
         .any(|sfx| tail.ends_with(sfx))
+}
+
+fn parse_number_word_or_digit(raw: &str) -> Option<usize> {
+    let token = raw.trim().to_ascii_lowercase();
+    let idx = match token.as_str() {
+        "one" | "first" | "1st" => 1,
+        "two" | "second" | "2nd" => 2,
+        "three" | "third" | "3rd" => 3,
+        "four" | "fourth" | "4th" => 4,
+        "five" | "fifth" | "5th" => 5,
+        "six" | "sixth" | "6th" => 6,
+        "seven" | "seventh" | "7th" => 7,
+        "eight" | "eighth" | "8th" => 8,
+        "nine" | "ninth" | "9th" => 9,
+        digits if !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()) => digits
+            .parse::<usize>()
+            .ok()
+            .filter(|&n| (1..=99).contains(&n))?,
+        _ => return None,
+    };
+    Some(idx)
+}
+
+fn parse_dictation_edit_op(norm: &str) -> Option<DictationEditOp> {
+    match norm {
+        "pause dictation" => Some(DictationEditOp::Pause),
+        "resume dictation" => Some(DictationEditOp::Resume),
+        "new line" | "next line" => Some(DictationEditOp::NewLine),
+        "new paragraph" | "next paragraph" => Some(DictationEditOp::NewParagraph),
+        "delete last word" | "remove last word" | "scratch that word" => {
+            Some(DictationEditOp::DeleteLastWord)
+        }
+        "delete last sentence" | "remove last sentence" | "scratch that sentence" => {
+            Some(DictationEditOp::DeleteLastSentence)
+        }
+        _ => None,
+    }
+}
+
+fn parse_numbered_selection_command(norm: &str, context: &TaskContext) -> Option<Vec<ActionKind>> {
+    if matches!(norm, "cancel selection" | "clear selection") {
+        return Some(vec![ActionKind::CancelSelection]);
+    }
+    if matches!(
+        norm,
+        "show options" | "show options again" | "repeat options" | "what are the options"
+    ) {
+        return Some(vec![ActionKind::ShowSelectionOptions]);
+    }
+
+    // Explicit numbered selection phrases work even before active_selection is inspected.
+    if let Some(rest) = strip_any_prefix(norm, &["select ", "choose ", "pick ", "option "]) {
+        let candidate = rest
+            .strip_prefix("the ")
+            .unwrap_or(rest)
+            .strip_suffix(" one")
+            .unwrap_or(rest.strip_prefix("the ").unwrap_or(rest))
+            .trim();
+        if let Some(index) = parse_number_word_or_digit(candidate) {
+            return Some(vec![ActionKind::SelectNumberedTarget { index }]);
+        }
+    }
+    if let Some(rest) = strip_any_prefix(norm, &["switch to the ", "switch to "]) {
+        let candidate = rest.strip_suffix(" one").unwrap_or(rest).trim();
+        if let Some(index) = parse_number_word_or_digit(candidate) {
+            return Some(vec![ActionKind::SelectNumberedTarget { index }]);
+        }
+    }
+    if let Some(rest) = strip_any_prefix(norm, &["open the ", "open "])
+        && let Some(num_part) = rest.strip_suffix(" one")
+        && let Some(index) = parse_number_word_or_digit(num_part.trim())
+    {
+        return Some(vec![ActionKind::SelectNumberedTarget { index }]);
+    }
+
+    let has_active_selection = context
+        .active_selection
+        .as_ref()
+        .is_some_and(|s| !s.is_expired());
+    if has_active_selection {
+        let candidate = norm
+            .strip_prefix("the ")
+            .unwrap_or(norm)
+            .strip_suffix(" one")
+            .unwrap_or(norm.strip_prefix("the ").unwrap_or(norm))
+            .trim();
+        if let Some(index) = parse_number_word_or_digit(candidate) {
+            return Some(vec![ActionKind::SelectNumberedTarget { index }]);
+        }
+    }
+
+    None
+}
+
+fn parse_tts_and_style_command(norm: &str) -> Option<Vec<ActionKind>> {
+    let op = match norm {
+        "say that again"
+        | "repeat what you said"
+        | "repeat response"
+        | "repeat last response"
+        | "repeat the response" => Some(TtsControlOp::RepeatLast),
+        "speak slower" | "talk slower" | "read slower" | "slower" => Some(TtsControlOp::Slower),
+        "speak faster" | "talk faster" | "read faster" | "faster" => Some(TtsControlOp::Faster),
+        "increase voice volume"
+        | "volume up"
+        | "speak louder"
+        | "louder"
+        | "turn volume up"
+        | "raise voice volume" => Some(TtsControlOp::VolumeUp),
+        "decrease voice volume"
+        | "volume down"
+        | "speak quieter"
+        | "quieter"
+        | "turn volume down"
+        | "lower voice volume" => Some(TtsControlOp::VolumeDown),
+        "be quiet"
+        | "mute voice"
+        | "mute responses"
+        | "silent mode"
+        | "turn voice responses off"
+        | "disable voice responses" => Some(TtsControlOp::MuteResponses),
+        "turn voice responses on"
+        | "unmute voice"
+        | "unmute responses"
+        | "enable voice responses" => Some(TtsControlOp::UnmuteResponses),
+        _ => None,
+    };
+    if let Some(op) = op {
+        return Some(vec![ActionKind::ControlReadAloud { op }]);
+    }
+
+    let style = match norm {
+        "brief mode" | "response style brief" | "set response style to brief" => {
+            Some(ResponseStyle::Brief)
+        }
+        "conversational mode"
+        | "response style conversational"
+        | "set response style to conversational" => Some(ResponseStyle::Conversational),
+        "detailed mode" | "response style detailed" | "set response style to detailed" => {
+            Some(ResponseStyle::Detailed)
+        }
+        "response style silent" | "set response style to silent" => Some(ResponseStyle::Silent),
+        _ => None,
+    };
+    style.map(|style| vec![ActionKind::SetResponseStyle { style }])
+}
+
+fn parse_browser_assistant_command(norm: &str, active_browser: &str) -> Option<Vec<ActionKind>> {
+    if matches!(
+        norm,
+        "next tab"
+            | "switch to next tab"
+            | "switch to the next tab"
+            | "go to next tab"
+            | "go to the next tab"
+    ) {
+        return Some(vec![ActionKind::BrowserCycleTab {
+            browser_id: active_browser.to_string(),
+            delta: 1,
+        }]);
+    }
+    if matches!(
+        norm,
+        "previous tab"
+            | "prev tab"
+            | "switch to previous tab"
+            | "switch to the previous tab"
+            | "go to previous tab"
+            | "go to the previous tab"
+    ) {
+        return Some(vec![ActionKind::BrowserCycleTab {
+            browser_id: active_browser.to_string(),
+            delta: -1,
+        }]);
+    }
+    if let Some(rest) = strip_any_prefix(norm, &["switch to tab ", "go to tab ", "tab "])
+        && let Some(index) = parse_number_word_or_digit(rest)
+    {
+        return Some(vec![ActionKind::BrowserSwitchTabIndex {
+            browser_id: active_browser.to_string(),
+            index,
+        }]);
+    }
+    if let Some(rest) = strip_any_prefix(norm, &["switch to the ", "go to the "])
+        && let Some(num_part) = rest.strip_suffix(" tab")
+        && let Some(index) = parse_number_word_or_digit(num_part.trim())
+    {
+        return Some(vec![ActionKind::BrowserSwitchTabIndex {
+            browser_id: active_browser.to_string(),
+            index,
+        }]);
+    }
+    if matches!(
+        norm,
+        "show open tabs" | "list tabs" | "list open tabs" | "what tabs are open" | "show tabs"
+    ) {
+        return Some(vec![ActionKind::BrowserListTabs {
+            browser_id: active_browser.to_string(),
+        }]);
+    }
+    if matches!(
+        norm,
+        "reopen last closed tab"
+            | "reopen closed tab"
+            | "reopen the last closed tab"
+            | "reopen the closed tab"
+            | "restore closed tab"
+            | "restore last closed tab"
+    ) {
+        return Some(vec![ActionKind::BrowserReopenClosedTab {
+            browser_id: active_browser.to_string(),
+        }]);
+    }
+    if matches!(
+        norm,
+        "go to the top"
+            | "go to top"
+            | "scroll to top"
+            | "scroll to the top"
+            | "top of page"
+            | "top of the page"
+    ) {
+        return Some(vec![ActionKind::BrowserScrollEdge {
+            browser_id: active_browser.to_string(),
+            to_bottom: false,
+        }]);
+    }
+    if matches!(
+        norm,
+        "go to the bottom"
+            | "go to bottom"
+            | "scroll to bottom"
+            | "scroll to the bottom"
+            | "bottom of page"
+            | "bottom of the page"
+    ) {
+        return Some(vec![ActionKind::BrowserScrollEdge {
+            browser_id: active_browser.to_string(),
+            to_bottom: true,
+        }]);
+    }
+    if norm == "stop scrolling" {
+        return Some(vec![ActionKind::BrowserStopScrolling {
+            browser_id: active_browser.to_string(),
+        }]);
+    }
+    if matches!(
+        norm,
+        "read the next section" | "read next section" | "next section"
+    ) {
+        return Some(vec![ActionKind::ReadNextSection]);
+    }
+    None
+}
+
+fn parse_desktop_productivity_command(
+    norm: &str,
+    active_browser: &str,
+    registry: &ApplicationRegistry,
+) -> Option<Vec<ActionKind>> {
+    if matches!(
+        norm,
+        "previous window" | "switch to previous window" | "switch to the previous window"
+    ) {
+        return Some(vec![ActionKind::CycleWindow { forward: false }]);
+    }
+    if matches!(
+        norm,
+        "next window" | "switch to next window" | "switch to the next window"
+    ) {
+        return Some(vec![ActionKind::CycleWindow { forward: true }]);
+    }
+    if matches!(
+        norm,
+        "restore the previous workspace" | "restore previous workspace" | "restore workspace"
+    ) {
+        return Some(vec![ActionKind::RestoreWorkspace]);
+    }
+    if let Some(rest) = strip_any_prefix(norm, &["move "]) {
+        for (suffix, direction) in [
+            ("to the left monitor", MonitorDirection::Left),
+            ("to left monitor", MonitorDirection::Left),
+            ("to the right monitor", MonitorDirection::Right),
+            ("to right monitor", MonitorDirection::Right),
+            ("to another monitor", MonitorDirection::Next),
+            ("to the other monitor", MonitorDirection::Next),
+            ("to the next monitor", MonitorDirection::Next),
+            ("to next monitor", MonitorDirection::Next),
+        ] {
+            if let Some(subject_raw) = rest.strip_suffix(suffix) {
+                let subject = subject_raw.trim();
+                let app_id = if subject.is_empty()
+                    || matches!(
+                        subject,
+                        "window"
+                            | "the window"
+                            | "this window"
+                            | "active window"
+                            | "current window"
+                            | "it"
+                    ) {
+                    None
+                } else {
+                    Some(
+                        resolve_app_target(subject, active_browser, registry)?
+                            .id
+                            .clone(),
+                    )
+                };
+                return Some(vec![ActionKind::MoveWindowToMonitor { app_id, direction }]);
+            }
+        }
+    }
+    None
+}
+
+fn parse_routine_command(norm: &str) -> Option<Vec<ActionKind>> {
+    if matches!(
+        norm,
+        "list routines"
+            | "show routines"
+            | "show available routines"
+            | "what routines do i have"
+            | "available routines"
+    ) {
+        return Some(vec![ActionKind::ListRoutines]);
+    }
+    if let Some(name_raw) = strip_any_prefix(
+        norm,
+        &[
+            "show routine steps for ",
+            "show steps for routine ",
+            "show steps for ",
+            "routine steps for ",
+        ],
+    ) {
+        let name = clean_routine_name(name_raw);
+        if !name.is_empty() {
+            return Some(vec![ActionKind::ShowRoutineSteps { name }]);
+        }
+    }
+    if let Some(name_raw) = strip_any_prefix(
+        norm,
+        &["start routine ", "run routine ", "execute routine "],
+    ) {
+        let name = clean_routine_name(name_raw);
+        if !name.is_empty() {
+            return Some(vec![ActionKind::RunRoutine { name }]);
+        }
+    }
+    if let Some(rest) = strip_any_prefix(norm, &["start ", "run "])
+        && let Some(name_raw) = rest
+            .strip_suffix(" workspace")
+            .or_else(|| rest.strip_suffix(" mode"))
+    {
+        let name = clean_routine_name(name_raw);
+        if !name.is_empty() {
+            return Some(vec![ActionKind::RunRoutine { name }]);
+        }
+    }
+    None
+}
+
+fn clean_routine_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    trimmed
+        .strip_prefix("the ")
+        .or_else(|| trimmed.strip_prefix("my "))
+        .unwrap_or(trimmed)
+        .trim()
+        .to_string()
+}
+
+fn parse_clipboard_productivity_command(norm: &str) -> Option<Vec<ActionKind>> {
+    if matches!(
+        norm,
+        "show clipboard history"
+            | "clipboard history"
+            | "list clipboard history"
+            | "show clipboard items"
+    ) {
+        return Some(vec![ActionKind::ClipboardHistory {
+            op: ClipboardHistoryOp::Show,
+        }]);
+    }
+    if let Some(rest) = strip_any_prefix(
+        norm,
+        &["paste clipboard item ", "paste item ", "paste clipboard "],
+    ) && let Some(index) = parse_number_word_or_digit(rest)
+    {
+        return Some(vec![ActionKind::ClipboardHistory {
+            op: ClipboardHistoryOp::PasteItem { index },
+        }]);
+    }
+    if matches!(norm, "clear clipboard history" | "clear clipboard") {
+        return Some(vec![ActionKind::ClipboardHistory {
+            op: ClipboardHistoryOp::Clear,
+        }]);
+    }
+    if matches!(
+        norm,
+        "convert clipboard text to uppercase"
+            | "convert clipboard to uppercase"
+            | "clipboard to uppercase"
+            | "uppercase clipboard"
+            | "make clipboard uppercase"
+    ) {
+        return Some(vec![ActionKind::ClipboardHistory {
+            op: ClipboardHistoryOp::ToUppercase,
+        }]);
+    }
+    if matches!(
+        norm,
+        "convert clipboard text to lowercase"
+            | "convert clipboard to lowercase"
+            | "clipboard to lowercase"
+            | "lowercase clipboard"
+            | "make clipboard lowercase"
+    ) {
+        return Some(vec![ActionKind::ClipboardHistory {
+            op: ClipboardHistoryOp::ToLowercase,
+        }]);
+    }
+    None
+}
+
+fn parse_history_help_and_retry_command(norm: &str) -> Option<Vec<ActionKind>> {
+    if matches!(
+        norm,
+        "what happened" | "what just happened" | "last action status" | "what was the last action"
+    ) {
+        return Some(vec![ActionKind::QueryHistory]);
+    }
+    if matches!(
+        norm,
+        "retry that" | "retry" | "try again" | "retry last action" | "retry the last action"
+    ) {
+        return Some(vec![ActionKind::RetryLastFailed]);
+    }
+    if matches!(
+        norm,
+        "undo" | "undo that" | "undo last action" | "undo the last action"
+    ) {
+        return Some(vec![ActionKind::UndoLastAction]);
+    }
+    if matches!(
+        norm,
+        "what can i say"
+            | "help"
+            | "show commands"
+            | "list commands"
+            | "show help"
+            | "command reference"
+    ) {
+        return Some(vec![ActionKind::ShowHelp { category: None }]);
+    }
+    if let Some(category) = match norm {
+        "show browser commands" | "browser commands" => Some("browser"),
+        "show window commands" | "window commands" => Some("windows"),
+        "show dictation commands" | "dictation commands" => Some("dictation"),
+        "show clipboard commands" | "clipboard commands" => Some("clipboard"),
+        "show routine commands" | "routine commands" => Some("routines"),
+        "show voice commands" | "voice commands" | "show speech commands" | "speech commands" => {
+            Some("voice")
+        }
+        _ => None,
+    } {
+        return Some(vec![ActionKind::ShowHelp {
+            category: Some(category.to_string()),
+        }]);
+    }
+    if let Some(topic) = strip_any_prefix(norm, &["show help for ", "help for ", "commands for "]) {
+        let clean = topic.trim();
+        if !clean.is_empty() {
+            return Some(vec![ActionKind::ShowHelp {
+                category: Some(clean.to_string()),
+            }]);
+        }
+    }
+    None
+}
+
+/// Single entry in the built-in command reference catalog shared by voice help and the UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CommandDocEntry {
+    pub category: &'static str,
+    pub phrase: &'static str,
+    pub description: &'static str,
+}
+
+const BUILT_IN_COMMAND_CATALOG: &[CommandDocEntry] = &[
+    // Browser
+    CommandDocEntry {
+        category: "Browser",
+        phrase: "Next tab / Previous tab",
+        description: "Cycle to the next or previous browser tab.",
+    },
+    CommandDocEntry {
+        category: "Browser",
+        phrase: "Switch to tab 3",
+        description: "Switch directly to a numbered browser tab (1-based).",
+    },
+    CommandDocEntry {
+        category: "Browser",
+        phrase: "Show open tabs",
+        description: "List open browser tabs with numbered options.",
+    },
+    CommandDocEntry {
+        category: "Browser",
+        phrase: "Close tab",
+        description: "Close the active browser tab.",
+    },
+    CommandDocEntry {
+        category: "Browser",
+        phrase: "Reopen last closed tab",
+        description: "Restore the most recently closed browser tab.",
+    },
+    CommandDocEntry {
+        category: "Browser",
+        phrase: "Go to the top / Go to the bottom",
+        description: "Scroll to the top or bottom of the current page.",
+    },
+    CommandDocEntry {
+        category: "Browser",
+        phrase: "Scroll a little / Scroll further / Stop scrolling",
+        description: "Adjust page scroll distance or halt continuous scrolling.",
+    },
+    CommandDocEntry {
+        category: "Browser",
+        phrase: "Read the next section",
+        description: "Advance to the next section of the active page or document.",
+    },
+    // Windows & Desktop
+    CommandDocEntry {
+        category: "Windows",
+        phrase: "Minimize all / Show desktop",
+        description: "Minimize all open windows to reveal the desktop.",
+    },
+    CommandDocEntry {
+        category: "Windows",
+        phrase: "Next window / Previous window",
+        description: "Cycle focus between open desktop windows.",
+    },
+    CommandDocEntry {
+        category: "Windows",
+        phrase: "Move window to the left/right/next monitor",
+        description: "Move the active or named window to another display.",
+    },
+    CommandDocEntry {
+        category: "Windows",
+        phrase: "Restore the previous workspace",
+        description: "Restore the last saved window layout snapshot.",
+    },
+    // Selection
+    CommandDocEntry {
+        category: "Selection",
+        phrase: "Select 2 / Option two / Switch to 3 / Open the first one",
+        description: "Choose an item from the active numbered list.",
+    },
+    CommandDocEntry {
+        category: "Selection",
+        phrase: "Show options again / Cancel selection",
+        description: "Repeat or dismiss the active numbered selection list.",
+    },
+    // Dictation
+    CommandDocEntry {
+        category: "Dictation",
+        phrase: "Start dictation / Stop dictation / Cancel dictation",
+        description: "Enter, finish, or cancel literal dictation mode.",
+    },
+    CommandDocEntry {
+        category: "Dictation",
+        phrase: "Pause dictation / Resume dictation",
+        description: "Temporarily pause or resume accepting dictated text.",
+    },
+    CommandDocEntry {
+        category: "Dictation",
+        phrase: "New line / New paragraph",
+        description: "Insert a line break or paragraph break while dictating.",
+    },
+    CommandDocEntry {
+        category: "Dictation",
+        phrase: "Delete last word / Delete last sentence",
+        description: "Remove the most recently dictated word or sentence.",
+    },
+    // Voice & Response Style
+    CommandDocEntry {
+        category: "Voice",
+        phrase: "Say that again / Repeat response",
+        description: "Replay the last spoken assistant response.",
+    },
+    CommandDocEntry {
+        category: "Voice",
+        phrase: "Speak slower / Speak faster",
+        description: "Adjust text-to-speech playback speed.",
+    },
+    CommandDocEntry {
+        category: "Voice",
+        phrase: "Volume up / Volume down",
+        description: "Adjust assistant voice volume.",
+    },
+    CommandDocEntry {
+        category: "Voice",
+        phrase: "Mute responses / Unmute responses",
+        description: "Silence or re-enable spoken responses.",
+    },
+    CommandDocEntry {
+        category: "Voice",
+        phrase: "Brief mode / Conversational mode / Detailed mode",
+        description: "Switch assistant response verbosity style.",
+    },
+    // Clipboard
+    CommandDocEntry {
+        category: "Clipboard",
+        phrase: "Show clipboard history",
+        description: "List recent in-memory clipboard items (when enabled).",
+    },
+    CommandDocEntry {
+        category: "Clipboard",
+        phrase: "Paste item 2",
+        description: "Paste a numbered entry from clipboard history.",
+    },
+    CommandDocEntry {
+        category: "Clipboard",
+        phrase: "Clear clipboard history",
+        description: "Erase all entries from in-memory clipboard history.",
+    },
+    CommandDocEntry {
+        category: "Clipboard",
+        phrase: "Convert clipboard text to uppercase / lowercase",
+        description: "Transform the current clipboard text casing.",
+    },
+    // Routines
+    CommandDocEntry {
+        category: "Routines",
+        phrase: "List routines",
+        description: "Show all configured multi-step routines.",
+    },
+    CommandDocEntry {
+        category: "Routines",
+        phrase: "Show routine steps for <name>",
+        description: "Preview the allowlisted steps in a routine before running it.",
+    },
+    CommandDocEntry {
+        category: "Routines",
+        phrase: "Start routine <name> / Start <name> workspace",
+        description: "Execute a configured routine.",
+    },
+    // History & Control
+    CommandDocEntry {
+        category: "History & Control",
+        phrase: "What happened / Last action status",
+        description: "Summarize the most recent attempted action and outcome.",
+    },
+    CommandDocEntry {
+        category: "History & Control",
+        phrase: "Retry that / Try again",
+        description: "Retry the most recent failed action safely.",
+    },
+    CommandDocEntry {
+        category: "History & Control",
+        phrase: "Undo last action",
+        description: "Revert the last reversible focus, layout, or tab change.",
+    },
+    CommandDocEntry {
+        category: "History & Control",
+        phrase: "What can I say / Show <category> commands",
+        description: "Show this command catalog or filter by category.",
+    },
+];
+
+/// Returns the single-source-of-truth built-in command catalog used by voice help and UI docs.
+pub fn built_in_command_catalog() -> &'static [CommandDocEntry] {
+    BUILT_IN_COMMAND_CATALOG
+}
+
+fn category_matches_filter(entry_category: &str, filter: &str) -> bool {
+    let cat = entry_category.to_ascii_lowercase();
+    let f = filter.trim().to_ascii_lowercase();
+    if f.is_empty() {
+        return true;
+    }
+    let normalized = match f.as_str() {
+        "window" | "windows" | "desktop" => "windows",
+        "speech" | "tts" | "voice" | "audio" => "voice",
+        "routine" | "routines" | "workspace" => "routines",
+        "history" | "undo" | "retry" | "help" | "control" => "history & control",
+        other => other,
+    };
+    cat == normalized || cat.contains(normalized) || normalized.contains(&cat)
+}
+
+/// Formats the built-in command catalog optionally filtered by a topic/category name.
+pub fn format_command_catalog(category: Option<&str>) -> String {
+    let filter = category.map(str::trim).filter(|s| !s.is_empty());
+    let entries: Vec<&CommandDocEntry> = BUILT_IN_COMMAND_CATALOG
+        .iter()
+        .filter(|entry| match filter {
+            Some(f) => category_matches_filter(entry.category, f),
+            None => true,
+        })
+        .collect();
+
+    if entries.is_empty() {
+        let mut categories: Vec<&str> = Vec::new();
+        for entry in BUILT_IN_COMMAND_CATALOG {
+            if !categories.contains(&entry.category) {
+                categories.push(entry.category);
+            }
+        }
+        return format!(
+            "No commands found for '{}'. Available categories: {}.",
+            filter.unwrap_or(""),
+            categories.join(", ")
+        );
+    }
+
+    let mut lines: Vec<String> = Vec::new();
+    let mut current_category = "";
+    for entry in entries {
+        if entry.category != current_category {
+            if !lines.is_empty() {
+                lines.push(String::new());
+            }
+            current_category = entry.category;
+            lines.push(format!("{current_category}:"));
+        }
+        lines.push(format!("  - {}: {}", entry.phrase, entry.description));
+    }
+    lines.join("\n")
 }
 
 #[cfg(test)]
@@ -6305,5 +7095,502 @@ mod tests {
                 "failed phrase={phrase}"
             );
         }
+    }
+
+    #[test]
+    fn dictation_edit_and_lifecycle_commands_preserve_ordinary_text() {
+        let reg = test_registry();
+        let ctx = TaskContext::default();
+        let cfg = DictationConfig::default();
+
+        for (phrase, expected) in [
+            (
+                "pause dictation",
+                ActionKind::DictationEdit {
+                    op: DictationEditOp::Pause,
+                },
+            ),
+            (
+                "resume dictation",
+                ActionKind::DictationEdit {
+                    op: DictationEditOp::Resume,
+                },
+            ),
+            (
+                "new line",
+                ActionKind::DictationEdit {
+                    op: DictationEditOp::NewLine,
+                },
+            ),
+            (
+                "next line",
+                ActionKind::DictationEdit {
+                    op: DictationEditOp::NewLine,
+                },
+            ),
+            (
+                "new paragraph",
+                ActionKind::DictationEdit {
+                    op: DictationEditOp::NewParagraph,
+                },
+            ),
+            (
+                "next paragraph",
+                ActionKind::DictationEdit {
+                    op: DictationEditOp::NewParagraph,
+                },
+            ),
+            (
+                "delete last word",
+                ActionKind::DictationEdit {
+                    op: DictationEditOp::DeleteLastWord,
+                },
+            ),
+            (
+                "scratch that word",
+                ActionKind::DictationEdit {
+                    op: DictationEditOp::DeleteLastWord,
+                },
+            ),
+            (
+                "delete last sentence",
+                ActionKind::DictationEdit {
+                    op: DictationEditOp::DeleteLastSentence,
+                },
+            ),
+            (
+                "remove last sentence",
+                ActionKind::DictationEdit {
+                    op: DictationEditOp::DeleteLastSentence,
+                },
+            ),
+            ("stop dictation", ActionKind::ExitDictation),
+        ] {
+            assert_eq!(
+                DeterministicParser::parse_with_dictation(phrase, true, &cfg, &ctx, &reg, "chrome"),
+                ParsedIntent::Actions {
+                    actions: vec![expected],
+                    supersedes_active: false,
+                },
+                "failed dictation phrase='{phrase}'"
+            );
+        }
+
+        assert!(matches!(
+            DeterministicParser::parse_with_dictation(
+                "cancel dictation",
+                true,
+                &cfg,
+                &ctx,
+                &reg,
+                "chrome",
+            ),
+            ParsedIntent::Actions {
+                actions,
+                supersedes_active: true
+            } if matches!(actions.as_slice(), [ActionKind::CancelTask { .. }])
+        ));
+
+        for literal in ["save", "don't save", "toggle", "press enter"] {
+            assert_eq!(
+                DeterministicParser::parse_with_dictation(
+                    literal, true, &cfg, &ctx, &reg, "chrome"
+                ),
+                ParsedIntent::DictationText(literal.to_string())
+            );
+        }
+    }
+
+    #[test]
+    fn numbered_selection_commands_and_browser_result_isolation() {
+        use crate::conversation::NumberedSelectionList;
+        use crate::execution::action::SelectionKind;
+        use std::time::Duration;
+
+        let reg = test_registry();
+        let ctx = TaskContext::default();
+
+        for (phrase, expected) in [
+            ("select 2", ActionKind::SelectNumberedTarget { index: 2 }),
+            ("select two", ActionKind::SelectNumberedTarget { index: 2 }),
+            ("option 2", ActionKind::SelectNumberedTarget { index: 2 }),
+            ("choose 1", ActionKind::SelectNumberedTarget { index: 1 }),
+            ("pick three", ActionKind::SelectNumberedTarget { index: 3 }),
+            ("switch to 3", ActionKind::SelectNumberedTarget { index: 3 }),
+            (
+                "switch to the third one",
+                ActionKind::SelectNumberedTarget { index: 3 },
+            ),
+            (
+                "open the first one",
+                ActionKind::SelectNumberedTarget { index: 1 },
+            ),
+            ("cancel selection", ActionKind::CancelSelection),
+            ("clear selection", ActionKind::CancelSelection),
+            ("show options", ActionKind::ShowSelectionOptions),
+            ("show options again", ActionKind::ShowSelectionOptions),
+            ("repeat options", ActionKind::ShowSelectionOptions),
+            ("what are the options", ActionKind::ShowSelectionOptions),
+        ] {
+            assert_eq!(
+                DeterministicParser::parse(phrase, false, &ctx, &reg, "chrome"),
+                ParsedIntent::Actions {
+                    actions: vec![expected],
+                    supersedes_active: false,
+                },
+                "failed selection phrase='{phrase}'"
+            );
+        }
+
+        // Must NOT hijack browser search result ordinal clicks.
+        assert_eq!(
+            DeterministicParser::parse("open the second result", false, &ctx, &reg, "chrome"),
+            ParsedIntent::Actions {
+                actions: vec![ActionKind::ClickElement {
+                    target: "second result".to_string(),
+                }],
+                supersedes_active: false,
+            }
+        );
+
+        // Bare number only triggers selection when an unexpired active_selection is present.
+        assert!(matches!(
+            DeterministicParser::parse("two", false, &ctx, &reg, "chrome"),
+            ParsedIntent::Unresolved { .. }
+        ));
+        let mut active_ctx = TaskContext::default();
+        active_ctx.active_selection = Some(NumberedSelectionList {
+            kind: SelectionKind::Tab,
+            items: Vec::new(),
+            created_at: Instant::now(),
+            ttl: Duration::from_secs(60),
+            generation: 1,
+        });
+        assert_eq!(
+            DeterministicParser::parse("two", false, &active_ctx, &reg, "chrome"),
+            ParsedIntent::Actions {
+                actions: vec![ActionKind::SelectNumberedTarget { index: 2 }],
+                supersedes_active: false,
+            }
+        );
+    }
+
+    #[test]
+    fn tts_controls_and_response_styles_parse_cleanly() {
+        let reg = test_registry();
+        let ctx = TaskContext::default();
+
+        for (phrase, expected) in [
+            (
+                "say that again",
+                ActionKind::ControlReadAloud {
+                    op: TtsControlOp::RepeatLast,
+                },
+            ),
+            (
+                "repeat what you said",
+                ActionKind::ControlReadAloud {
+                    op: TtsControlOp::RepeatLast,
+                },
+            ),
+            (
+                "speak slower",
+                ActionKind::ControlReadAloud {
+                    op: TtsControlOp::Slower,
+                },
+            ),
+            (
+                "faster",
+                ActionKind::ControlReadAloud {
+                    op: TtsControlOp::Faster,
+                },
+            ),
+            (
+                "volume up",
+                ActionKind::ControlReadAloud {
+                    op: TtsControlOp::VolumeUp,
+                },
+            ),
+            (
+                "speak quieter",
+                ActionKind::ControlReadAloud {
+                    op: TtsControlOp::VolumeDown,
+                },
+            ),
+            (
+                "silent mode",
+                ActionKind::ControlReadAloud {
+                    op: TtsControlOp::MuteResponses,
+                },
+            ),
+            (
+                "turn voice responses on",
+                ActionKind::ControlReadAloud {
+                    op: TtsControlOp::UnmuteResponses,
+                },
+            ),
+            (
+                "brief mode",
+                ActionKind::SetResponseStyle {
+                    style: ResponseStyle::Brief,
+                },
+            ),
+            (
+                "conversational mode",
+                ActionKind::SetResponseStyle {
+                    style: ResponseStyle::Conversational,
+                },
+            ),
+            (
+                "detailed mode",
+                ActionKind::SetResponseStyle {
+                    style: ResponseStyle::Detailed,
+                },
+            ),
+            (
+                "response style silent",
+                ActionKind::SetResponseStyle {
+                    style: ResponseStyle::Silent,
+                },
+            ),
+        ] {
+            assert_eq!(
+                DeterministicParser::parse(phrase, false, &ctx, &reg, "chrome"),
+                ParsedIntent::Actions {
+                    actions: vec![expected],
+                    supersedes_active: false,
+                },
+                "failed tts/style phrase='{phrase}'"
+            );
+        }
+
+        // Preserve existing "repeat that" -> ReferenceKind::RepeatLast contract.
+        assert!(matches!(
+            DeterministicParser::parse("repeat that", false, &ctx, &reg, "chrome"),
+            ParsedIntent::ReferenceRequest {
+                kind: ReferenceKind::RepeatLast,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn browser_desktop_routine_clipboard_and_help_commands_parse() {
+        let reg = test_registry();
+        let ctx = TaskContext::default();
+
+        for (phrase, expected) in [
+            (
+                "next tab",
+                ActionKind::BrowserCycleTab {
+                    browser_id: "chrome".to_string(),
+                    delta: 1,
+                },
+            ),
+            (
+                "switch to the previous tab",
+                ActionKind::BrowserCycleTab {
+                    browser_id: "chrome".to_string(),
+                    delta: -1,
+                },
+            ),
+            (
+                "switch to tab 3",
+                ActionKind::BrowserSwitchTabIndex {
+                    browser_id: "chrome".to_string(),
+                    index: 3,
+                },
+            ),
+            (
+                "go to tab three",
+                ActionKind::BrowserSwitchTabIndex {
+                    browser_id: "chrome".to_string(),
+                    index: 3,
+                },
+            ),
+            (
+                "show open tabs",
+                ActionKind::BrowserListTabs {
+                    browser_id: "chrome".to_string(),
+                },
+            ),
+            (
+                "reopen last closed tab",
+                ActionKind::BrowserReopenClosedTab {
+                    browser_id: "chrome".to_string(),
+                },
+            ),
+            (
+                "scroll to the top",
+                ActionKind::BrowserScrollEdge {
+                    browser_id: "chrome".to_string(),
+                    to_bottom: false,
+                },
+            ),
+            (
+                "go to the bottom",
+                ActionKind::BrowserScrollEdge {
+                    browser_id: "chrome".to_string(),
+                    to_bottom: true,
+                },
+            ),
+            (
+                "stop scrolling",
+                ActionKind::BrowserStopScrolling {
+                    browser_id: "chrome".to_string(),
+                },
+            ),
+            ("read the next section", ActionKind::ReadNextSection),
+            (
+                "scroll a little",
+                ActionKind::Scroll {
+                    direction: ScrollDirection::Down,
+                    amount: 180,
+                },
+            ),
+            (
+                "scroll further",
+                ActionKind::Scroll {
+                    direction: ScrollDirection::Down,
+                    amount: 750,
+                },
+            ),
+            (
+                "minimize all windows",
+                ActionKind::ManageWindow {
+                    app_id: None,
+                    layout: WindowLayoutOp::MinimizeAll,
+                },
+            ),
+            (
+                "show desktop",
+                ActionKind::ManageWindow {
+                    app_id: None,
+                    layout: WindowLayoutOp::MinimizeAll,
+                },
+            ),
+            (
+                "previous window",
+                ActionKind::CycleWindow { forward: false },
+            ),
+            ("next window", ActionKind::CycleWindow { forward: true }),
+            (
+                "move window to another monitor",
+                ActionKind::MoveWindowToMonitor {
+                    app_id: None,
+                    direction: MonitorDirection::Next,
+                },
+            ),
+            (
+                "move Chrome to the right monitor",
+                ActionKind::MoveWindowToMonitor {
+                    app_id: Some("chrome".to_string()),
+                    direction: MonitorDirection::Right,
+                },
+            ),
+            (
+                "move window to left monitor",
+                ActionKind::MoveWindowToMonitor {
+                    app_id: None,
+                    direction: MonitorDirection::Left,
+                },
+            ),
+            (
+                "restore the previous workspace",
+                ActionKind::RestoreWorkspace,
+            ),
+            ("list routines", ActionKind::ListRoutines),
+            (
+                "show routine steps for coding",
+                ActionKind::ShowRoutineSteps {
+                    name: "coding".to_string(),
+                },
+            ),
+            (
+                "start coding workspace",
+                ActionKind::RunRoutine {
+                    name: "coding".to_string(),
+                },
+            ),
+            (
+                "run routine morning",
+                ActionKind::RunRoutine {
+                    name: "morning".to_string(),
+                },
+            ),
+            (
+                "show clipboard history",
+                ActionKind::ClipboardHistory {
+                    op: ClipboardHistoryOp::Show,
+                },
+            ),
+            (
+                "paste item two",
+                ActionKind::ClipboardHistory {
+                    op: ClipboardHistoryOp::PasteItem { index: 2 },
+                },
+            ),
+            (
+                "clear clipboard history",
+                ActionKind::ClipboardHistory {
+                    op: ClipboardHistoryOp::Clear,
+                },
+            ),
+            (
+                "convert clipboard text to uppercase",
+                ActionKind::ClipboardHistory {
+                    op: ClipboardHistoryOp::ToUppercase,
+                },
+            ),
+            (
+                "lowercase clipboard",
+                ActionKind::ClipboardHistory {
+                    op: ClipboardHistoryOp::ToLowercase,
+                },
+            ),
+            ("what happened", ActionKind::QueryHistory),
+            ("retry that", ActionKind::RetryLastFailed),
+            ("undo last action", ActionKind::UndoLastAction),
+            ("what can I say", ActionKind::ShowHelp { category: None }),
+            (
+                "show browser commands",
+                ActionKind::ShowHelp {
+                    category: Some("browser".to_string()),
+                },
+            ),
+            (
+                "show help for dictation",
+                ActionKind::ShowHelp {
+                    category: Some("dictation".to_string()),
+                },
+            ),
+        ] {
+            assert_eq!(
+                DeterministicParser::parse(phrase, false, &ctx, &reg, "chrome"),
+                ParsedIntent::Actions {
+                    actions: vec![expected],
+                    supersedes_active: false,
+                },
+                "failed command phrase='{phrase}'"
+            );
+        }
+
+        // Routine phrases must NOT hijack app launches like "start Chrome".
+        assert_eq!(
+            DeterministicParser::parse("start Chrome", false, &ctx, &reg, "chrome"),
+            ParsedIntent::Actions {
+                actions: vec![ActionKind::OpenApplication {
+                    app_id: "chrome".to_string(),
+                    args: Vec::new(),
+                }],
+                supersedes_active: false,
+            }
+        );
+
+        assert!(!built_in_command_catalog().is_empty());
+        assert!(format_command_catalog(None).contains("Browser:"));
+        assert!(format_command_catalog(Some("dictation")).contains("Delete last word"));
+        assert!(!format_command_catalog(Some("window")).contains("Browser:"));
+        assert!(format_command_catalog(Some("nonexistent")).contains("Available categories:"));
     }
 }

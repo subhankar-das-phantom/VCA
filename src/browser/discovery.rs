@@ -114,6 +114,26 @@ impl BrowserElementDiscovery {
     ) -> Result<BrowserElement, BrowserError> {
         resolve_elements(elements, hint, expected_target)
     }
+
+    /// Extracts primary organic search-result links from the active page via CDP
+    /// `Accessibility` + `DOM` domains (never `Runtime.evaluate`), prioritizing
+    /// heading-associated external links and filtering out navbar/header/footer chrome.
+    pub async fn extract_search_result_links(
+        &self,
+        session_id: Option<&str>,
+        target: &BrowserTargetIdentity,
+        token: Option<&TaskToken>,
+        timeout: Duration,
+    ) -> Result<Vec<BrowserElement>, BrowserError> {
+        extract_search_result_links_with_transport(
+            self.transport.as_ref(),
+            session_id,
+            target,
+            token,
+            timeout,
+        )
+        .await
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -2237,6 +2257,425 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
     text.chars().take(max_chars).collect()
 }
 
+/// Returns true when `url` looks like a search engine results page (SERP).
+pub fn is_search_results_url(url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(url.trim()) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str().map(|h| h.to_ascii_lowercase()) else {
+        return false;
+    };
+    let path = parsed.path().to_ascii_lowercase();
+    let has_query_param = parsed
+        .query_pairs()
+        .any(|(k, v)| matches!(k.as_ref(), "q" | "p" | "query") && !v.trim().is_empty());
+    if !has_query_param {
+        return false;
+    }
+
+    (host.contains("google.") && path.starts_with("/search"))
+        || (host.contains("bing.com") && path.starts_with("/search"))
+        || (host.contains("duckduckgo.com") && (path == "/" || path.is_empty()))
+        || (host.contains("search.yahoo.com") && path.starts_with("/search"))
+        || (host.contains("search.brave.com") && path.starts_with("/search"))
+        || (host.contains("startpage.com") && path.contains("/search"))
+        || (host.contains("ecosia.org") && path.starts_with("/search"))
+        || (host.contains("kagi.com") && path.starts_with("/search"))
+}
+
+pub(crate) async fn extract_search_result_links_with_transport(
+    transport: &dyn CdpTransport,
+    session_id: Option<&str>,
+    target: &BrowserTargetIdentity,
+    token: Option<&TaskToken>,
+    timeout: Duration,
+) -> Result<Vec<BrowserElement>, BrowserError> {
+    check_token(token, "before extract_search_result_links")?;
+    let ax_resp = transport
+        .send_command(
+            session_id,
+            "Accessibility.getFullAXTree",
+            json!({}),
+            token,
+            timeout,
+        )
+        .await?;
+
+    check_token(
+        token,
+        "before DOM.getDocument in extract_search_result_links",
+    )?;
+    let dom_resp = transport
+        .send_command(
+            session_id,
+            "DOM.getDocument",
+            json!({ "depth": 2, "pierce": true }),
+            token,
+            timeout,
+        )
+        .await?;
+
+    let mut dom_by_backend = HashMap::new();
+    let mut frame_origins = HashMap::new();
+    if let Some(root) = dom_resp.get("root").filter(|v| v.is_object()) {
+        let default_origin = if target.origin.is_empty() {
+            root.get("documentURL")
+                .and_then(Value::as_str)
+                .map(extract_origin)
+                .unwrap_or_default()
+        } else {
+            target.origin.clone()
+        };
+        let default_frame = root
+            .get("frameId")
+            .and_then(Value::as_str)
+            .unwrap_or("main")
+            .to_string();
+        collect_dom_metadata(
+            root,
+            &default_frame,
+            &default_origin,
+            &mut dom_by_backend,
+            &mut frame_origins,
+        );
+    }
+
+    let ax_nodes = parse_ax_nodes(&ax_resp);
+    let ax_by_id: HashMap<&str, &AxNodeInfo> =
+        ax_nodes.iter().map(|n| (n.node_id.as_str(), n)).collect();
+    let on_serp = is_search_results_url(&target.url);
+
+    let mut primary = Vec::new();
+    let mut fallback = Vec::new();
+    let mut seen_keys = HashSet::new();
+
+    for ax in &ax_nodes {
+        if ax.ignored || ax.hidden {
+            continue;
+        }
+        let role_lower = ax.raw_role.trim().to_ascii_lowercase();
+        if !matches!(role_lower.as_str(), "link" | "anchor") {
+            continue;
+        }
+        if is_inside_chrome_landmark(ax, &ax_by_id) {
+            continue;
+        }
+
+        let mut dom_meta = ax
+            .backend_node_id
+            .filter(|id| *id > 0)
+            .and_then(|id| dom_by_backend.get(&id).cloned());
+
+        if dom_meta.is_none()
+            && let Some(backend_id) = ax.backend_node_id.filter(|id| *id > 0)
+        {
+            check_token(
+                token,
+                "before DOM.describeNode in extract_search_result_links",
+            )?;
+            match transport
+                .send_command(
+                    session_id,
+                    "DOM.describeNode",
+                    json!({ "backendNodeId": backend_id, "depth": 1 }),
+                    token,
+                    timeout,
+                )
+                .await
+            {
+                Ok(desc) => {
+                    if let Some(node) = desc.get("node").filter(|v| v.is_object()) {
+                        let meta = parse_single_dom_node(
+                            node,
+                            ax.frame_id.as_deref().unwrap_or("main"),
+                            &target.origin,
+                        );
+                        if !meta.frame_id.is_empty() && !meta.origin.is_empty() {
+                            frame_origins
+                                .entry(meta.frame_id.clone())
+                                .or_insert_with(|| meta.origin.clone());
+                        }
+                        dom_meta = Some(meta);
+                    }
+                }
+                Err(err @ (BrowserError::Cancelled(_) | BrowserError::Disconnected(_))) => {
+                    return Err(err);
+                }
+                Err(_) => {}
+            }
+        }
+
+        let href_opt = dom_meta
+            .as_ref()
+            .and_then(|d| d.attributes.get("href"))
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty());
+
+        if let Some(href) = href_opt {
+            let lower_href = href.to_ascii_lowercase();
+            if lower_href == "#"
+                || lower_href.starts_with("javascript:")
+                || lower_href.starts_with("mailto:")
+                || lower_href.starts_with("tel:")
+            {
+                continue;
+            }
+        }
+
+        let mut box_rect: Option<(f64, f64, f64, f64)> = None;
+        let mut box_visible = !ax.ignored && !ax.hidden;
+        if box_visible && let Some(backend_id) = ax.backend_node_id.filter(|id| *id > 0) {
+            check_token(
+                token,
+                "before DOM.getBoxModel in extract_search_result_links",
+            )?;
+            match transport
+                .send_command(
+                    session_id,
+                    "DOM.getBoxModel",
+                    json!({ "backendNodeId": backend_id }),
+                    token,
+                    timeout,
+                )
+                .await
+            {
+                Ok(val) => {
+                    if let Some(model) = val.get("model").filter(|v| v.is_object()) {
+                        if let Some(rect) = parse_box_model_rect(model) {
+                            if rect.2 <= 0.0 || rect.3 <= 0.0 {
+                                box_visible = false;
+                            } else {
+                                box_rect = Some(rect);
+                            }
+                        } else {
+                            box_visible = false;
+                        }
+                    }
+                }
+                Err(BrowserError::ProtocolError { .. }) => {
+                    box_visible = false;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+
+        let elem = build_browser_element(
+            ax,
+            dom_meta.as_ref(),
+            &ax_by_id,
+            &frame_origins,
+            target,
+            box_rect,
+            box_visible,
+        );
+        if !elem.visible || !elem.enabled {
+            continue;
+        }
+
+        let chrome_label = is_serp_chrome_label(&elem.name) || is_serp_chrome_label(&elem.text);
+        if chrome_label {
+            continue;
+        }
+        if elem.name.trim().is_empty() && elem.text.trim().is_empty() {
+            continue;
+        }
+
+        let external_ok = match (on_serp, href_opt) {
+            (true, Some(href)) => is_external_non_chrome_href(href, &target.url),
+            (true, None) => true,
+            (false, Some(href)) => is_http_href(href, &target.url),
+            (false, None) => true,
+        };
+        if !external_ok {
+            continue;
+        }
+
+        let dedup_key = if let Some(href) = href_opt {
+            format!("href:{}", href.trim_end_matches('/'))
+        } else if elem.backend_node_id > 0 {
+            format!("be:{}", elem.backend_node_id)
+        } else {
+            format!("ax:{}", ax.node_id)
+        };
+        if !seen_keys.insert(dedup_key) {
+            continue;
+        }
+
+        if has_heading_association(ax, &ax_by_id) {
+            primary.push(elem);
+        } else {
+            fallback.push(elem);
+        }
+    }
+
+    if !primary.is_empty() {
+        Ok(primary)
+    } else {
+        Ok(fallback)
+    }
+}
+
+fn is_inside_chrome_landmark(ax: &AxNodeInfo, ax_by_id: &HashMap<&str, &AxNodeInfo>) -> bool {
+    let mut cur_parent = ax.parent_id.as_deref();
+    for _ in 0..32 {
+        let Some(pid) = cur_parent else {
+            break;
+        };
+        let Some(parent) = ax_by_id.get(pid) else {
+            break;
+        };
+        let role_lower = parent.raw_role.trim().to_ascii_lowercase();
+        if matches!(
+            role_lower.as_str(),
+            "navigation"
+                | "banner"
+                | "contentinfo"
+                | "menubar"
+                | "tablist"
+                | "complementary"
+                | "menu"
+                | "toolbar"
+                | "dialog"
+                | "alertdialog"
+                | "search"
+                | "status"
+        ) {
+            return true;
+        }
+        cur_parent = parent.parent_id.as_deref();
+    }
+    false
+}
+
+fn has_heading_association(ax: &AxNodeInfo, ax_by_id: &HashMap<&str, &AxNodeInfo>) -> bool {
+    // Check ancestors (Bing/DuckDuckGo: <h2><a href="...">Title</a></h2>)
+    let mut cur_parent = ax.parent_id.as_deref();
+    for _ in 0..4 {
+        let Some(pid) = cur_parent else {
+            break;
+        };
+        let Some(parent) = ax_by_id.get(pid) else {
+            break;
+        };
+        if parent.raw_role.trim().eq_ignore_ascii_case("heading") {
+            return true;
+        }
+        cur_parent = parent.parent_id.as_deref();
+    }
+
+    // Check descendants (Google: <a href="..."><h3>Result Title</h3></a>)
+    let mut stack: Vec<(&str, u8)> = ax.child_ids.iter().map(|id| (id.as_str(), 1)).collect();
+    while let Some((cid, depth)) = stack.pop() {
+        let Some(child) = ax_by_id.get(cid) else {
+            continue;
+        };
+        if child.raw_role.trim().eq_ignore_ascii_case("heading") {
+            return true;
+        }
+        if depth < 4 {
+            for next in &child.child_ids {
+                stack.push((next.as_str(), depth + 1));
+            }
+        }
+    }
+    false
+}
+
+fn is_serp_chrome_label(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "sign in"
+            | "log in"
+            | "login"
+            | "images"
+            | "videos"
+            | "news"
+            | "maps"
+            | "shopping"
+            | "books"
+            | "flights"
+            | "finance"
+            | "more"
+            | "tools"
+            | "settings"
+            | "privacy"
+            | "terms"
+            | "help"
+            | "feedback"
+            | "next"
+            | "previous"
+            | "prev"
+            | "all"
+            | "web"
+            | "short videos"
+            | "perspectives"
+            | "forums"
+            | "skip to main content"
+            | "accessibility help"
+            | "search settings"
+            | "change to english"
+    )
+}
+
+fn is_http_href(href: &str, page_url: &str) -> bool {
+    let resolved = url::Url::parse(page_url)
+        .ok()
+        .and_then(|base| base.join(href).ok())
+        .or_else(|| url::Url::parse(href).ok());
+    resolved.is_some_and(|u| matches!(u.scheme(), "http" | "https"))
+}
+
+fn is_external_non_chrome_href(href: &str, page_url: &str) -> bool {
+    let Ok(base) = url::Url::parse(page_url.trim()) else {
+        return is_http_href(href, page_url);
+    };
+    let resolved = base.join(href).ok().or_else(|| url::Url::parse(href).ok());
+    let Some(target_url) = resolved else {
+        return false;
+    };
+    if !matches!(target_url.scheme(), "http" | "https") {
+        return false;
+    }
+
+    let base_host = base.host_str().unwrap_or("").to_ascii_lowercase();
+    let target_host = target_url.host_str().unwrap_or("").to_ascii_lowercase();
+    let target_path = target_url.path().to_ascii_lowercase();
+
+    // Google redirect wrappers like /url?q=https://example.com/... point to external results.
+    if base_host.contains("google.")
+        && target_host == base_host
+        && target_path == "/url"
+        && target_url
+            .query_pairs()
+            .any(|(k, v)| k == "q" && (v.starts_with("http://") || v.starts_with("https://")))
+    {
+        return true;
+    }
+
+    if target_host == base_host {
+        return false;
+    }
+
+    let is_chrome_subdomain = [
+        "accounts.google.",
+        "support.google.",
+        "policies.google.",
+        "maps.google.",
+        "myaccount.google.",
+        "preferences.google.",
+        "translate.google.",
+        "login.live.com",
+        "account.microsoft.com",
+        "go.microsoft.com",
+        "support.microsoft.com",
+    ]
+    .iter()
+    .any(|prefix| target_host.starts_with(prefix));
+
+    !is_chrome_subdomain
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3043,5 +3482,88 @@ mod tests {
         assert!(text.contains("rustup update stable\n"));
         assert!(text.contains("cargo install vca"));
         assert!(!text.contains("secret-jwt-token-123"));
+    }
+
+    #[tokio::test]
+    async fn extract_search_result_links_skips_chrome_nav_and_prioritizes_heading_results() {
+        let mock = Arc::new(MockCdpTransport::new());
+        mock.set_handler(|_sid, method, params| match method {
+            "Accessibility.getFullAXTree" => Ok(json!({
+                "nodes": [
+                    { "nodeId": "root", "role": { "value": "RootWebArea" }, "name": { "value": "rust - Google Search" }, "childIds": ["nav", "main", "footer"] },
+                    { "nodeId": "nav", "parentId": "root", "role": { "value": "navigation" }, "childIds": ["n1", "n2"] },
+                    { "nodeId": "n1", "parentId": "nav", "role": { "value": "link" }, "name": { "value": "Images" }, "backendDOMNodeId": 10 },
+                    { "nodeId": "n2", "parentId": "nav", "role": { "value": "link" }, "name": { "value": "Sign in" }, "backendDOMNodeId": 11 },
+                    { "nodeId": "main", "parentId": "root", "role": { "value": "main" }, "childIds": ["chrome_link", "r1_link", "r2_heading", "dup_r1"] },
+                    { "nodeId": "chrome_link", "parentId": "main", "role": { "value": "link" }, "name": { "value": "Search settings" }, "backendDOMNodeId": 12 },
+                    { "nodeId": "r1_link", "parentId": "main", "role": { "value": "link" }, "name": { "value": "The Rust Programming Language" }, "childIds": ["r1_h3"], "backendDOMNodeId": 20 },
+                    { "nodeId": "r1_h3", "parentId": "r1_link", "role": { "value": "heading" }, "name": { "value": "The Rust Programming Language" } },
+                    { "nodeId": "r2_heading", "parentId": "main", "role": { "value": "heading" }, "childIds": ["r2_link"] },
+                    { "nodeId": "r2_link", "parentId": "r2_heading", "role": { "value": "link" }, "name": { "value": "Rust Book" }, "backendDOMNodeId": 21 },
+                    { "nodeId": "dup_r1", "parentId": "main", "role": { "value": "link" }, "name": { "value": "Rust Home" }, "childIds": ["dup_h3"], "backendDOMNodeId": 22 },
+                    { "nodeId": "dup_h3", "parentId": "dup_r1", "role": { "value": "heading" }, "name": { "value": "Rust Home" } },
+                    { "nodeId": "footer", "parentId": "root", "role": { "value": "contentinfo" }, "childIds": ["f1"] },
+                    { "nodeId": "f1", "parentId": "footer", "role": { "value": "link" }, "name": { "value": "Privacy" }, "backendDOMNodeId": 30 }
+                ]
+            })),
+            "DOM.getDocument" => Ok(json!({
+                "root": {
+                    "nodeId": 1,
+                    "backendNodeId": 1,
+                    "documentURL": "https://www.google.com/search?q=rust",
+                    "frameId": "main",
+                    "children": []
+                }
+            })),
+            "DOM.describeNode" => {
+                let id = params["backendNodeId"].as_i64().unwrap_or(0);
+                let href = match id {
+                    10 => "https://www.google.com/imghp",
+                    11 => "https://accounts.google.com/ServiceLogin",
+                    12 => "https://www.google.com/preferences",
+                    20 | 22 => "https://www.rust-lang.org/",
+                    21 => "https://doc.rust-lang.org/book/",
+                    30 => "https://policies.google.com/privacy",
+                    _ => "",
+                };
+                Ok(json!({
+                    "node": {
+                        "localName": "a",
+                        "attributes": ["href", href]
+                    }
+                }))
+            }
+            "DOM.getBoxModel" => Ok(json!({
+                "model": { "content": [10.0, 10.0, 210.0, 10.0, 210.0, 34.0, 10.0, 34.0] }
+            })),
+            other => panic!("unexpected CDP method '{other}'"),
+        });
+
+        let discovery = BrowserElementDiscovery::new(mock.clone());
+        let target = BrowserTargetIdentity {
+            target_id: "tab-serp".to_string(),
+            session_id: Some("sess-1".to_string()),
+            origin: "https://www.google.com".to_string(),
+            url: "https://www.google.com/search?q=rust".to_string(),
+            title: "rust - Google Search".to_string(),
+        };
+
+        assert!(is_search_results_url(&target.url));
+        assert!(!is_search_results_url("https://www.rust-lang.org/"));
+
+        let results = discovery
+            .extract_search_result_links(Some("sess-1"), &target, None, Duration::from_secs(2))
+            .await
+            .expect("extract_search_result_links should succeed");
+
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].name, "The Rust Programming Language");
+        assert_eq!(results[1].name, "Rust Book");
+        assert!(
+            !mock
+                .take_commands()
+                .iter()
+                .any(|(_, m, _)| m == "Runtime.evaluate")
+        );
     }
 }

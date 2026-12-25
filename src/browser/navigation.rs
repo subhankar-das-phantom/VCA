@@ -2,14 +2,17 @@
 
 use crate::browser::errors::BrowserError;
 use crate::browser::models::{
-    BrowserOperationResult, BrowserTab, CdpTransport, extract_origin, validate_navigation_url,
+    BrowserOperationResult, BrowserTab, BrowserTarget, CdpTransport, extract_origin,
+    validate_navigation_url,
 };
 use crate::browser::readiness::BrowserReadinessWaiter;
 use crate::browser::targets::BrowserTargetManager;
 use crate::execution::cancellation::TaskToken;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Deserialize)]
@@ -464,6 +467,328 @@ impl BrowserNavigator {
                 )))
             }
         }
+    }
+
+    /// Lists open browser tabs scoped to the requested incognito isolation context,
+    /// accurately marking the active tab and preserving each tab's `incognito` flag.
+    pub async fn list_tabs_detailed(
+        &self,
+        active_target_id: Option<&str>,
+        expected_incognito: Option<bool>,
+        token: &TaskToken,
+    ) -> Result<Vec<BrowserTab>, BrowserError> {
+        ensure_not_stale(token, "list_tabs_detailed cancelled before dispatch")?;
+
+        let targets = self
+            .targets
+            .list_targets(Some(token), self.op_timeout)
+            .await?;
+
+        let tabs = targets
+            .into_iter()
+            .filter(|t| expected_incognito.is_none_or(|incog| t.incognito == incog))
+            .map(|target| {
+                let active = match active_target_id {
+                    Some(expected_id) => expected_id == target.identity.target_id,
+                    None => target.active,
+                };
+                BrowserTab {
+                    tab_id: target.identity.target_id,
+                    session_id: target.identity.session_id,
+                    title: target.identity.title,
+                    url: target.identity.url,
+                    origin: target.identity.origin,
+                    active,
+                    incognito: target.incognito,
+                }
+            })
+            .collect();
+
+        Ok(tabs)
+    }
+
+    /// Cycles to the next (`delta > 0`) or previous (`delta < 0`) tab within the current
+    /// incognito/normal isolation boundary, wrapping cleanly around the open tab list.
+    pub async fn cycle_tab(
+        &self,
+        active_target_id: Option<&str>,
+        expected_incognito: Option<bool>,
+        delta: i8,
+        token: &TaskToken,
+    ) -> Result<(BrowserTab, String), BrowserError> {
+        ensure_not_stale(token, "cycle_tab cancelled before dispatch")?;
+        if delta == 0 {
+            return Err(BrowserError::ProtocolError {
+                method: "cycle_tab".to_string(),
+                code: -32602,
+                message: "cycle_tab delta must be non-zero".to_string(),
+            });
+        }
+
+        let targets = self
+            .targets
+            .list_targets(Some(token), self.op_timeout)
+            .await?;
+        let scoped: Vec<BrowserTarget> = targets
+            .into_iter()
+            .filter(|t| expected_incognito.is_none_or(|incog| t.incognito == incog))
+            .collect();
+
+        if scoped.len() < 2 {
+            return Err(BrowserError::TargetNotFound(format!(
+                "cannot cycle tabs: only {} tab(s) open in this context",
+                scoped.len()
+            )));
+        }
+
+        let current_idx = active_target_id
+            .and_then(|id| scoped.iter().position(|t| t.identity.target_id == id))
+            .or_else(|| scoped.iter().position(|t| t.active))
+            .unwrap_or(0);
+        let next_idx =
+            ((current_idx as isize) + (delta as isize)).rem_euclid(scoped.len() as isize) as usize;
+
+        self.activate_and_attach_target(&scoped[next_idx], token)
+            .await
+    }
+
+    /// Switches to the 1-based tab index within the current incognito/normal isolation boundary,
+    /// returning an explicit error when `index_1based` is 0 or out of bounds.
+    pub async fn switch_tab_index(
+        &self,
+        index_1based: usize,
+        expected_incognito: Option<bool>,
+        token: &TaskToken,
+    ) -> Result<(BrowserTab, String), BrowserError> {
+        ensure_not_stale(token, "switch_tab_index cancelled before dispatch")?;
+
+        let targets = self
+            .targets
+            .list_targets(Some(token), self.op_timeout)
+            .await?;
+        let scoped: Vec<BrowserTarget> = targets
+            .into_iter()
+            .filter(|t| expected_incognito.is_none_or(|incog| t.incognito == incog))
+            .collect();
+
+        if index_1based == 0 || index_1based > scoped.len() {
+            return Err(BrowserError::TargetNotFound(format!(
+                "tab index {index_1based} is out of bounds ({} tab(s) open in this context)",
+                scoped.len()
+            )));
+        }
+
+        self.activate_and_attach_target(&scoped[index_1based - 1], token)
+            .await
+    }
+
+    /// Attempts to reopen the last closed tab by dispatching a safe `Ctrl+Shift+T` key chord
+    /// via CDP `Input.dispatchKeyEvent` (no `Runtime.evaluate` or broad `sessions` permission).
+    /// Returns an honest error in incognito mode or when disconnected.
+    pub async fn reopen_closed_tab(
+        &self,
+        session_id: &str,
+        is_incognito: bool,
+        token: &TaskToken,
+    ) -> Result<String, BrowserError> {
+        ensure_not_stale(token, "reopen_closed_tab cancelled before dispatch")?;
+        if is_incognito {
+            return Err(BrowserError::ProtocolError {
+                method: "reopen_closed_tab".to_string(),
+                code: -32000,
+                message: "reopening closed tabs is not supported in incognito context".to_string(),
+            });
+        }
+
+        let probe_timeout = self.op_timeout.min(Duration::from_millis(600));
+        let before_ids: Option<HashSet<String>> = self
+            .targets
+            .list_targets(Some(token), probe_timeout)
+            .await
+            .ok()
+            .map(|list| list.into_iter().map(|t| t.identity.target_id).collect());
+
+        // CDP modifier bitmask: Alt=1, Ctrl=2, Meta=4, Shift=8 => Ctrl+Shift = 10.
+        let key_events = [
+            json!({
+                "type": "rawKeyDown",
+                "key": "Control",
+                "code": "ControlLeft",
+                "modifiers": 2,
+                "windowsVirtualKeyCode": 17,
+                "nativeVirtualKeyCode": 17,
+            }),
+            json!({
+                "type": "rawKeyDown",
+                "key": "Shift",
+                "code": "ShiftLeft",
+                "modifiers": 10,
+                "windowsVirtualKeyCode": 16,
+                "nativeVirtualKeyCode": 16,
+            }),
+            json!({
+                "type": "rawKeyDown",
+                "key": "T",
+                "code": "KeyT",
+                "modifiers": 10,
+                "windowsVirtualKeyCode": 84,
+                "nativeVirtualKeyCode": 84,
+            }),
+            json!({
+                "type": "keyUp",
+                "key": "T",
+                "code": "KeyT",
+                "modifiers": 10,
+                "windowsVirtualKeyCode": 84,
+                "nativeVirtualKeyCode": 84,
+            }),
+            json!({
+                "type": "keyUp",
+                "key": "Shift",
+                "code": "ShiftLeft",
+                "modifiers": 2,
+                "windowsVirtualKeyCode": 16,
+                "nativeVirtualKeyCode": 16,
+            }),
+            json!({
+                "type": "keyUp",
+                "key": "Control",
+                "code": "ControlLeft",
+                "modifiers": 0,
+                "windowsVirtualKeyCode": 17,
+                "nativeVirtualKeyCode": 17,
+            }),
+        ];
+
+        for params in key_events {
+            ensure_not_stale(token, "reopen_closed_tab cancelled during key dispatch")?;
+            self.transport
+                .send_command(
+                    Some(session_id),
+                    "Input.dispatchKeyEvent",
+                    params,
+                    Some(token),
+                    self.op_timeout,
+                )
+                .await?;
+        }
+
+        if let Some(prev_ids) = before_ids
+            && !prev_ids.is_empty()
+            && let Ok(after_targets) = self.targets.list_targets(Some(token), probe_timeout).await
+            && let Some(reopened) = after_targets
+                .into_iter()
+                .find(|t| !t.incognito && !prev_ids.contains(&t.identity.target_id))
+        {
+            return Ok(format!(
+                "Reopened closed tab '{}' ({})",
+                reopened.identity.title, reopened.identity.url
+            ));
+        }
+
+        Ok("Sent Ctrl+Shift+T to reopen the last closed tab (browser-level shortcuts may be ignored if the tab is unfocused or chrome.sessions permission is unavailable)".to_string())
+    }
+
+    /// Scrolls the focused page directly to the bottom (`End`) or top (`Home`) using safe CDP
+    /// `Input.dispatchKeyEvent` commands without JavaScript evaluation. Interruptible via
+    /// both `token` and `stop_flag`.
+    pub async fn scroll_to_edge(
+        &self,
+        session_id: &str,
+        to_bottom: bool,
+        stop_flag: &AtomicBool,
+        token: &TaskToken,
+    ) -> Result<String, BrowserError> {
+        ensure_not_stale(token, "scroll_to_edge cancelled before dispatch")?;
+        if stop_flag.swap(false, Ordering::SeqCst) {
+            return Err(BrowserError::Cancelled(
+                "scrolling stopped by user".to_string(),
+            ));
+        }
+
+        let (key, code, vk, label) = if to_bottom {
+            ("End", "End", 35, "bottom")
+        } else {
+            ("Home", "Home", 36, "top")
+        };
+
+        self.transport
+            .send_command(
+                Some(session_id),
+                "Input.dispatchKeyEvent",
+                json!({
+                    "type": "rawKeyDown",
+                    "key": key,
+                    "code": code,
+                    "windowsVirtualKeyCode": vk,
+                    "nativeVirtualKeyCode": vk,
+                }),
+                Some(token),
+                self.op_timeout,
+            )
+            .await?;
+
+        // Always attempt keyUp after keyDown so the key cannot get stuck, then check stop state.
+        let key_up_res = self
+            .transport
+            .send_command(
+                Some(session_id),
+                "Input.dispatchKeyEvent",
+                json!({
+                    "type": "keyUp",
+                    "key": key,
+                    "code": code,
+                    "windowsVirtualKeyCode": vk,
+                    "nativeVirtualKeyCode": vk,
+                }),
+                Some(token),
+                self.op_timeout,
+            )
+            .await;
+
+        if stop_flag.swap(false, Ordering::SeqCst) {
+            return Err(BrowserError::Cancelled(
+                "scrolling stopped by user".to_string(),
+            ));
+        }
+        key_up_res?;
+
+        Ok(format!("Scrolled to {label} of page"))
+    }
+
+    async fn activate_and_attach_target(
+        &self,
+        target: &BrowserTarget,
+        token: &TaskToken,
+    ) -> Result<(BrowserTab, String), BrowserError> {
+        self.transport
+            .send_command(
+                None,
+                "Target.activateTarget",
+                json!({ "targetId": target.identity.target_id }),
+                Some(token),
+                self.op_timeout,
+            )
+            .await?;
+
+        let session_id = self
+            .targets
+            .attach_to_target(&target.identity.target_id, Some(token), self.op_timeout)
+            .await?;
+
+        let _ = self.enable_page_domain(&session_id, token).await;
+        Ok((
+            BrowserTab {
+                tab_id: target.identity.target_id.clone(),
+                session_id: Some(session_id.clone()),
+                title: target.identity.title.clone(),
+                url: target.identity.url.clone(),
+                origin: target.identity.origin.clone(),
+                active: true,
+                incognito: target.incognito,
+            },
+            session_id,
+        ))
     }
 
     /// Closes `tab_id` via `Target.closeTarget` and verifies `success: true` when present.
@@ -1139,6 +1464,152 @@ mod tests {
             .await
             .expect_err("stale token must abort switch_tab");
         assert!(matches!(stale_err, BrowserError::Cancelled(_)));
+        assert!(transport.take_commands().is_empty());
+    }
+
+    #[tokio::test]
+    async fn list_tabs_detailed_cycle_tab_and_switch_tab_index_respect_incognito_and_bounds() {
+        let transport = Arc::new(MockCdpTransport::new());
+        let navigator = BrowserNavigator::new(transport.clone(), Duration::from_secs(2));
+        let cancel = CancellationController::new();
+        let token = cancel.begin_task(None);
+
+        let mixed_targets = json!({
+            "targetInfos": [
+                { "targetId": "t1", "type": "page", "title": "Docs", "url": "https://docs.example/", "attached": true, "active": false, "incognito": false },
+                { "targetId": "ti", "type": "page", "title": "Secret", "url": "https://secret.example/", "attached": false, "active": true, "incognito": true },
+                { "targetId": "t2", "type": "page", "title": "Mail", "url": "https://mail.example/", "attached": false, "active": true, "incognito": false },
+                { "targetId": "t3", "type": "page", "title": "Repo", "url": "https://repo.example/", "attached": false, "active": false, "incognito": false }
+            ]
+        });
+
+        transport.push_response("Target.getTargets", Ok(mixed_targets.clone()));
+        let normal_tabs = navigator
+            .list_tabs_detailed(Some("t2"), Some(false), &token)
+            .await
+            .expect("list_tabs_detailed should succeed");
+        assert_eq!(normal_tabs.len(), 3);
+        assert!(normal_tabs.iter().all(|t| !t.incognito));
+        assert!(normal_tabs[1].active);
+        assert!(!normal_tabs[0].active);
+
+        // cycle_tab +1 wraps t3 -> t1
+        transport.push_response("Target.getTargets", Ok(mixed_targets.clone()));
+        transport.push_response("Target.attachToTarget", Ok(json!({ "sessionId": "s-t1" })));
+        let (next_tab, next_sid) = navigator
+            .cycle_tab(Some("t3"), Some(false), 1, &token)
+            .await
+            .expect("cycle_tab +1 should wrap");
+        assert_eq!(next_tab.tab_id, "t1");
+        assert_eq!(next_sid, "s-t1");
+
+        // cycle_tab -1 wraps t1 -> t3
+        transport.push_response("Target.getTargets", Ok(mixed_targets.clone()));
+        transport.push_response("Target.attachToTarget", Ok(json!({ "sessionId": "s-t3" })));
+        let (prev_tab, prev_sid) = navigator
+            .cycle_tab(Some("t1"), Some(false), -1, &token)
+            .await
+            .expect("cycle_tab -1 should wrap");
+        assert_eq!(prev_tab.tab_id, "t3");
+        assert_eq!(prev_sid, "s-t3");
+
+        // cycle_tab errors cleanly when < 2 tabs in context
+        transport.push_response("Target.getTargets", Ok(mixed_targets.clone()));
+        let single_err = navigator
+            .cycle_tab(Some("ti"), Some(true), 1, &token)
+            .await
+            .expect_err("single incognito tab cannot cycle");
+        assert!(matches!(single_err, BrowserError::TargetNotFound(_)));
+
+        // switch_tab_index 1-based valid + out-of-bounds
+        transport.push_response("Target.getTargets", Ok(mixed_targets.clone()));
+        transport.push_response("Target.attachToTarget", Ok(json!({ "sessionId": "s-t2" })));
+        let (idx_tab, _) = navigator
+            .switch_tab_index(2, Some(false), &token)
+            .await
+            .expect("2nd normal tab should switch cleanly");
+        assert_eq!(idx_tab.tab_id, "t2");
+
+        for bad_idx in [0, 4] {
+            transport.push_response("Target.getTargets", Ok(mixed_targets.clone()));
+            let err = navigator
+                .switch_tab_index(bad_idx, Some(false), &token)
+                .await
+                .expect_err("out of bounds index must error");
+            assert!(matches!(err, BrowserError::TargetNotFound(_)));
+        }
+    }
+
+    #[tokio::test]
+    async fn reopen_closed_tab_and_scroll_to_edge_dispatch_safe_key_events() {
+        let transport = Arc::new(MockCdpTransport::new());
+        let navigator = BrowserNavigator::new(transport.clone(), Duration::from_secs(2));
+        let cancel = CancellationController::new();
+        let token = cancel.begin_task(None);
+
+        // Incognito refused honestly
+        let incog_err = navigator
+            .reopen_closed_tab("s1", true, &token)
+            .await
+            .expect_err("incognito reopen_closed_tab must fail honestly");
+        assert!(matches!(incog_err, BrowserError::ProtocolError { .. }));
+        assert!(transport.take_commands().is_empty());
+
+        // Normal reopen sends Ctrl+Shift+T without Runtime.evaluate
+        transport.push_response(
+            "Target.getTargets",
+            Ok(target_payload("t1", "Page", "https://example.com")),
+        );
+        transport.push_response(
+            "Target.getTargets",
+            Ok(json!({
+                "targetInfos": [
+                    { "targetId": "t1", "type": "page", "title": "Page", "url": "https://example.com", "attached": true },
+                    { "targetId": "t-reopened", "type": "page", "title": "Restored Tab", "url": "https://restored.example", "attached": false }
+                ]
+            })),
+        );
+        let msg = navigator
+            .reopen_closed_tab("s1", false, &token)
+            .await
+            .expect("reopen_closed_tab should succeed");
+        assert!(msg.contains("Restored Tab"));
+        let cmds = transport.take_commands();
+        assert!(!cmds.iter().any(|(_, m, _)| m == "Runtime.evaluate"));
+        assert!(cmds.iter().any(|(_, m, p)| {
+            m == "Input.dispatchKeyEvent" && p["key"] == "T" && p["modifiers"] == 10
+        }));
+
+        // scroll_to_edge sends End/Home and respects stop flag
+        let stop = AtomicBool::new(false);
+        let bottom_msg = navigator
+            .scroll_to_edge("s1", true, &stop, &token)
+            .await
+            .expect("scroll to bottom should succeed");
+        assert!(bottom_msg.contains("bottom"));
+        let top_msg = navigator
+            .scroll_to_edge("s1", false, &stop, &token)
+            .await
+            .expect("scroll to top should succeed");
+        assert!(top_msg.contains("top"));
+        let scroll_cmds = transport.take_commands();
+        assert!(
+            scroll_cmds
+                .iter()
+                .any(|(_, m, p)| m == "Input.dispatchKeyEvent" && p["key"] == "End")
+        );
+        assert!(
+            scroll_cmds
+                .iter()
+                .any(|(_, m, p)| m == "Input.dispatchKeyEvent" && p["key"] == "Home")
+        );
+
+        stop.store(true, Ordering::SeqCst);
+        let stopped_err = navigator
+            .scroll_to_edge("s1", true, &stop, &token)
+            .await
+            .expect_err("stop flag must cancel scroll_to_edge immediately");
+        assert!(matches!(stopped_err, BrowserError::Cancelled(_)));
         assert!(transport.take_commands().is_empty());
     }
 }

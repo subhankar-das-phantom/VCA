@@ -1,9 +1,14 @@
+use crate::execution::action::SelectionKind;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 pub const MAX_HISTORY_ENTRIES: usize = 8;
 pub const MAX_FIELD_CHARS: usize = 512;
+pub const DEFAULT_CONTEXT_TTL_SECS: u64 = 300;
+pub const MAX_UNDO_STACK: usize = 8;
+pub const MAX_CLIPBOARD_HISTORY: usize = 16;
+pub const MAX_CLIPBOARD_ENTRY_CHARS: usize = 8192;
 
 /// Monotonic identifier for a spoken or typed conversation turn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -72,6 +77,121 @@ pub struct ExtractedContentSnapshot {
     pub has_injection_signals: bool,
 }
 
+/// Completion status of a recorded task history entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum TaskHistoryStatus {
+    #[default]
+    Succeeded,
+    Failed,
+    Cancelled,
+}
+
+/// Candidate item inside a temporary numbered selection list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SelectionCandidate {
+    pub index: usize,
+    pub label: String,
+    pub hwnd: Option<isize>,
+    pub pid: Option<u32>,
+    pub app_id: Option<String>,
+    pub tab_id: Option<String>,
+    pub url: Option<String>,
+    pub result_index: Option<usize>,
+}
+
+/// Ephemeral numbered selection menu bound to a TTL and workflow generation.
+#[derive(Debug, Clone)]
+pub struct NumberedSelectionList {
+    pub kind: SelectionKind,
+    pub items: Vec<SelectionCandidate>,
+    pub created_at: Instant,
+    pub ttl: Duration,
+    pub generation: u64,
+}
+
+impl NumberedSelectionList {
+    pub fn is_expired(&self) -> bool {
+        self.created_at.elapsed() >= self.ttl
+    }
+
+    pub fn get(&self, index: usize) -> Option<&SelectionCandidate> {
+        if self.is_expired() {
+            return None;
+        }
+        self.items.iter().find(|item| item.index == index)
+    }
+
+    pub fn format_numbered(&self) -> String {
+        self.items
+            .iter()
+            .map(|item| format!("{}. {}", item.index, item.label))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
+/// Reversible desktop/browser action captured for `UndoLastAction`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UndoEntry {
+    RestoreWindowFocus {
+        hwnd: isize,
+        app_id: Option<String>,
+        title_hint: String,
+    },
+    RestoreWindowLayout {
+        hwnd: isize,
+        was_minimized: bool,
+        was_maximized: bool,
+        rect: Option<(i32, i32, i32, i32)>,
+    },
+    SwitchBackTab {
+        browser_id: String,
+        tab_id: String,
+        title: String,
+    },
+}
+
+/// Bounded, opt-in, in-memory-only clipboard history buffer (never persisted or logged).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ClipboardHistoryBuffer {
+    items: Vec<String>,
+}
+
+impl ClipboardHistoryBuffer {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push(&mut self, text: String, enabled: bool) {
+        if !enabled || text.trim().is_empty() {
+            return;
+        }
+        let bounded = clamp_text_to(&text, MAX_CLIPBOARD_ENTRY_CHARS);
+        if self.items.first().is_some_and(|head| head == &bounded) {
+            return;
+        }
+        self.items.insert(0, bounded);
+        if self.items.len() > MAX_CLIPBOARD_HISTORY {
+            self.items.truncate(MAX_CLIPBOARD_HISTORY);
+        }
+    }
+
+    pub fn list(&self) -> &[String] {
+        &self.items
+    }
+
+    pub fn get(&self, index_1based: usize) -> Option<&str> {
+        if index_1based == 0 {
+            return None;
+        }
+        self.items.get(index_1based - 1).map(String::as_str)
+    }
+
+    pub fn clear(&mut self) {
+        self.items.clear();
+    }
+}
+
 /// Bounded record of a recently planned or executed task.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskHistoryEntry {
@@ -82,6 +202,8 @@ pub struct TaskHistoryEntry {
     pub query: Option<String>,
     pub destination: Option<AiDestination>,
     pub was_cancelled: bool,
+    #[serde(default)]
+    pub status: TaskHistoryStatus,
 }
 
 /// Bounded structured conversation context (never retains an unlimited raw transcript).
@@ -108,6 +230,28 @@ pub struct TaskContext {
     pub live_foreground_is_vca: bool,
     #[serde(skip)]
     pub live_browser_connected: Option<String>,
+    #[serde(skip)]
+    pub last_successful_action: Option<String>,
+    #[serde(skip)]
+    pub last_attempted_action: Option<String>,
+    #[serde(skip)]
+    pub last_failed_action: Option<String>,
+    #[serde(skip)]
+    pub last_action_result: Option<String>,
+    #[serde(skip)]
+    pub last_target_verification_failed: bool,
+    #[serde(skip)]
+    pub active_selection: Option<NumberedSelectionList>,
+    #[serde(skip)]
+    pub cached_search_results: Vec<SelectionCandidate>,
+    #[serde(skip)]
+    pub cached_search_url: Option<String>,
+    #[serde(skip)]
+    pub reading_section_offset: usize,
+    #[serde(skip)]
+    pub undo_stack: Vec<UndoEntry>,
+    #[serde(skip)]
+    pub clipboard_history: ClipboardHistoryBuffer,
     history: VecDeque<TaskHistoryEntry>,
     turns: VecDeque<ConversationTurn>,
     recent_apps: VecDeque<String>,
@@ -176,6 +320,17 @@ impl TaskContext {
         self.live_fallback_window = None;
         self.live_foreground_is_vca = false;
         self.live_browser_connected = None;
+        self.last_successful_action = None;
+        self.last_attempted_action = None;
+        self.last_failed_action = None;
+        self.last_action_result = None;
+        self.last_target_verification_failed = false;
+        self.active_selection = None;
+        self.cached_search_results.clear();
+        self.cached_search_url = None;
+        self.reading_section_offset = 0;
+        self.undo_stack.clear();
+        self.clipboard_history.clear();
         self.history.clear();
         self.turns.clear();
         self.recent_apps.clear();
@@ -183,7 +338,7 @@ impl TaskContext {
     }
 
     /// Clears transient active-task and extracted-content state while preserving
-    /// conversation history, recent app context, and separate persistent user preferences.
+    /// conversation history, recent app context, clipboard history, and separate persistent user preferences.
     pub fn clear_task_and_extracted_context(&mut self) {
         self.active_workflow_id = None;
         self.active_query = None;
@@ -196,6 +351,43 @@ impl TaskContext {
         self.live_fallback_window = None;
         self.live_foreground_is_vca = false;
         self.live_browser_connected = None;
+        self.last_successful_action = None;
+        self.last_attempted_action = None;
+        self.last_failed_action = None;
+        self.last_action_result = None;
+        self.last_target_verification_failed = false;
+        self.active_selection = None;
+        self.cached_search_results.clear();
+        self.cached_search_url = None;
+        self.reading_section_offset = 0;
+        self.undo_stack.clear();
+        self.touch();
+    }
+
+    /// Records the latest attempted action summary and updates last-successful/last-failed fields.
+    pub fn record_action_outcome(&mut self, summary: impl Into<String>, status: TaskHistoryStatus) {
+        let bounded = clamp_text(&summary.into());
+        self.last_attempted_action = Some(bounded.clone());
+        self.last_action_result = Some(bounded.clone());
+        match status {
+            TaskHistoryStatus::Succeeded => {
+                self.last_successful_action = Some(bounded);
+                self.last_target_verification_failed = false;
+            }
+            TaskHistoryStatus::Failed => {
+                self.last_failed_action = Some(bounded);
+            }
+            TaskHistoryStatus::Cancelled => {}
+        }
+        self.touch();
+    }
+
+    /// Pushes a reversible action onto the bounded undo stack (max `MAX_UNDO_STACK`).
+    pub fn push_undo(&mut self, entry: UndoEntry) {
+        if self.undo_stack.len() >= MAX_UNDO_STACK {
+            self.undo_stack.remove(0);
+        }
+        self.undo_stack.push(entry);
         self.touch();
     }
 
@@ -378,11 +570,24 @@ impl TaskContext {
         self.touch();
     }
 
+    pub fn mark_task_status(&mut self, task_id: u64, status: TaskHistoryStatus) {
+        for item in self.history.iter_mut().rev() {
+            if item.task_id == task_id {
+                item.status = status;
+                if status == TaskHistoryStatus::Cancelled {
+                    item.was_cancelled = true;
+                }
+            }
+        }
+        self.touch();
+    }
+
     pub fn mark_task_cancelled(&mut self, task_id: u64) {
         let mut cancelled_apps = Vec::new();
         for item in self.history.iter_mut().rev() {
             if item.task_id == task_id {
                 item.was_cancelled = true;
+                item.status = TaskHistoryStatus::Cancelled;
                 self.interrupted_utterance = Some(clamp_text(&item.utterance));
                 if let Some(ref app) = item.app_id {
                     cancelled_apps.push(app.clone());
@@ -416,6 +621,7 @@ impl TaskContext {
             for item in self.history.iter_mut().rev() {
                 if item.task_id == task_id {
                     item.was_cancelled = true;
+                    item.status = TaskHistoryStatus::Cancelled;
                     if let Some(ref app) = item.app_id {
                         cancelled_apps.push(app.clone());
                     }
@@ -512,10 +718,14 @@ impl TaskContext {
 }
 
 fn clamp_text(input: &str) -> String {
-    if input.len() <= MAX_FIELD_CHARS {
+    clamp_text_to(input, MAX_FIELD_CHARS)
+}
+
+fn clamp_text_to(input: &str, max_chars: usize) -> String {
+    if input.len() <= max_chars {
         return input.to_string();
     }
-    match input.char_indices().nth(MAX_FIELD_CHARS) {
+    match input.char_indices().nth(max_chars) {
         Some((byte_idx, _)) => input[..byte_idx].to_string(),
         None => input.to_string(),
     }
@@ -575,6 +785,7 @@ mod tests {
                 query: Some(long_utf8_query.clone()),
                 destination: Some(AiDestination::SearchEngine),
                 was_cancelled: false,
+                status: TaskHistoryStatus::Succeeded,
             });
         }
 
@@ -618,6 +829,7 @@ mod tests {
             query: None,
             destination: None,
             was_cancelled: false,
+            status: TaskHistoryStatus::Succeeded,
         });
 
         let t2 = ctx.record_turn(
@@ -636,6 +848,7 @@ mod tests {
             query: None,
             destination: None,
             was_cancelled: false,
+            status: TaskHistoryStatus::Succeeded,
         });
         ctx.active_app = Some("edge".to_string());
 

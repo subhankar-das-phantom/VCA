@@ -65,6 +65,7 @@ pub enum WindowLayoutOp {
     Restore,
     SnapLeft,
     SnapRight,
+    MinimizeAll,
 }
 
 impl WindowLayoutOp {
@@ -75,8 +76,43 @@ impl WindowLayoutOp {
             Self::Restore => "Restored",
             Self::SnapLeft => "Snapped left",
             Self::SnapRight => "Snapped right",
+            Self::MinimizeAll => "Minimized all windows",
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum MonitorDirection {
+    Next,
+    Left,
+    Right,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ClipboardHistoryOp {
+    Show,
+    PasteItem { index: usize },
+    Clear,
+    ToUppercase,
+    ToLowercase,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum DictationEditOp {
+    Pause,
+    Resume,
+    NewLine,
+    NewParagraph,
+    DeleteLastWord,
+    DeleteLastSentence,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SelectionKind {
+    Window,
+    Tab,
+    SearchResult,
+    UiElement,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -336,6 +372,63 @@ pub enum ActionKind {
     CancelTask {
         reason: String,
     },
+    SelectNumberedTarget {
+        index: usize,
+    },
+    CancelSelection,
+    ShowSelectionOptions,
+    BrowserCycleTab {
+        browser_id: String,
+        delta: i8,
+    },
+    BrowserSwitchTabIndex {
+        browser_id: String,
+        index: usize,
+    },
+    BrowserListTabs {
+        browser_id: String,
+    },
+    BrowserReopenClosedTab {
+        browser_id: String,
+    },
+    BrowserScrollEdge {
+        browser_id: String,
+        to_bottom: bool,
+    },
+    BrowserStopScrolling {
+        browser_id: String,
+    },
+    ReadNextSection,
+    CycleWindow {
+        forward: bool,
+    },
+    MoveWindowToMonitor {
+        app_id: Option<String>,
+        direction: MonitorDirection,
+    },
+    RestoreWorkspace,
+    ClipboardHistory {
+        op: ClipboardHistoryOp,
+    },
+    DictationEdit {
+        op: DictationEditOp,
+    },
+    QueryHistory,
+    RetryLastFailed,
+    UndoLastAction,
+    ShowHelp {
+        category: Option<String>,
+    },
+    ListRoutines,
+    ShowRoutineSteps {
+        name: String,
+    },
+    RunRoutine {
+        name: String,
+    },
+    SetResponseStyle {
+        style: crate::config::ResponseStyle,
+    },
     // Guarded high-risk primitives so parser + SafetyPolicy can detect and block/confirm cleanly:
     DeletePath {
         target: String,
@@ -378,6 +471,12 @@ impl ActionKind {
                 | ActionKind::WaitForElement { .. }
                 | ActionKind::ReadPage { .. }
                 | ActionKind::SubmitPrompt { .. }
+                | ActionKind::BrowserCycleTab { .. }
+                | ActionKind::BrowserSwitchTabIndex { .. }
+                | ActionKind::BrowserListTabs { .. }
+                | ActionKind::BrowserReopenClosedTab { .. }
+                | ActionKind::BrowserScrollEdge { .. }
+                | ActionKind::BrowserStopScrolling { .. }
         )
     }
 
@@ -404,7 +503,18 @@ impl ActionKind {
             | ActionKind::InspectControls { .. }
             | ActionKind::VerifyFileSaved { .. }
             | ActionKind::ReportContextSummary { .. }
-            | ActionKind::CancelTask { .. } => ActionSideEffectClass::ReadOnlyIdempotent,
+            | ActionKind::CancelTask { .. }
+            | ActionKind::CancelSelection
+            | ActionKind::ShowSelectionOptions
+            | ActionKind::BrowserListTabs { .. }
+            | ActionKind::ReadNextSection
+            | ActionKind::ClipboardHistory {
+                op: ClipboardHistoryOp::Show,
+            }
+            | ActionKind::QueryHistory
+            | ActionKind::ShowHelp { .. }
+            | ActionKind::ListRoutines
+            | ActionKind::ShowRoutineSteps { .. } => ActionSideEffectClass::ReadOnlyIdempotent,
 
             ActionKind::FocusApplication { .. }
             | ActionKind::FocusControl { .. }
@@ -419,11 +529,29 @@ impl ActionKind {
             | ActionKind::BrowserNavigateBack { .. }
             | ActionKind::BrowserNavigateForward { .. }
             | ActionKind::BrowserReload { .. }
+            | ActionKind::BrowserCycleTab { .. }
+            | ActionKind::BrowserSwitchTabIndex { .. }
+            | ActionKind::BrowserReopenClosedTab { .. }
+            | ActionKind::BrowserScrollEdge { .. }
+            | ActionKind::BrowserStopScrolling { .. }
             | ActionKind::NavigateBrowser { .. }
             | ActionKind::SearchWeb { .. }
             | ActionKind::Scroll { .. }
             | ActionKind::ManageWindow { .. }
+            | ActionKind::CycleWindow { .. }
+            | ActionKind::MoveWindowToMonitor { .. }
+            | ActionKind::RestoreWorkspace
+            | ActionKind::SelectNumberedTarget { .. }
             | ActionKind::WriteClipboard { .. }
+            | ActionKind::ClipboardHistory {
+                op:
+                    ClipboardHistoryOp::PasteItem { .. }
+                    | ClipboardHistoryOp::Clear
+                    | ClipboardHistoryOp::ToUppercase
+                    | ClipboardHistoryOp::ToLowercase,
+            }
+            | ActionKind::DictationEdit { .. }
+            | ActionKind::SetResponseStyle { .. }
             | ActionKind::ToggleControl { .. }
             | ActionKind::SelectOption { .. }
             | ActionKind::ExpandCollapseControl { .. }
@@ -439,6 +567,9 @@ impl ActionKind {
             | ActionKind::ClickElement { .. }
             | ActionKind::PressKey { .. }
             | ActionKind::SubmitPrompt { .. }
+            | ActionKind::RetryLastFailed
+            | ActionKind::UndoLastAction
+            | ActionKind::RunRoutine { .. }
             | ActionKind::DeletePath { .. }
             | ActionKind::OverwriteFile { .. }
             | ActionKind::RunShellCommand { .. }
@@ -495,6 +626,13 @@ pub enum TtsControlOp {
     Stop,
     Pause,
     Resume,
+    RepeatLast,
+    Slower,
+    Faster,
+    VolumeUp,
+    VolumeDown,
+    MuteResponses,
+    UnmuteResponses,
 }
 
 /// Full execution record for one action, including lifecycle trace and latency timings.

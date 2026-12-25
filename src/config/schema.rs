@@ -1,6 +1,252 @@
+use crate::safety::UntrustedDataGuard;
+use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+
+pub const MAX_ROUTINE_STEPS: usize = 12;
+const MAX_ROUTINE_FIELD_CHARS: usize = 256;
+const MAX_ROUTINE_NOTE_CHARS: usize = 512;
+
+/// Controls verbosity of spoken and status responses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ResponseStyle {
+    Silent,
+    #[default]
+    Brief,
+    Conversational,
+    Detailed,
+}
+
+impl ResponseStyle {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Silent => "Silent",
+            Self::Brief => "Brief",
+            Self::Conversational => "Conversational",
+            Self::Detailed => "Detailed",
+        }
+    }
+}
+
+/// Declarative, allowlisted step inside a user-configured routine (no shell or JS execution).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RoutineStepConfig {
+    OpenApp {
+        app_id: String,
+    },
+    FocusApp {
+        app_id: String,
+    },
+    OpenFolder {
+        folder: String,
+    },
+    Navigate {
+        url: String,
+        #[serde(default)]
+        browser_id: Option<String>,
+    },
+    WindowLayout {
+        #[serde(default)]
+        app_id: Option<String>,
+        layout: String,
+    },
+    Note {
+        text: String,
+    },
+}
+
+/// Declarative multi-step routine loaded from configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct RoutineConfig {
+    pub display_name: String,
+    pub aliases: Vec<String>,
+    pub description: String,
+    pub steps: Vec<RoutineStepConfig>,
+}
+
+impl RoutineConfig {
+    /// Validates step count, field bounds, allowlisted layout/URL rules, and rejects shell/script markers.
+    pub fn validate(&self) -> Result<()> {
+        if self.steps.is_empty() {
+            bail!("routine must define at least 1 step");
+        }
+        if self.steps.len() > MAX_ROUTINE_STEPS {
+            bail!(
+                "routine has {} steps; maximum allowed is {MAX_ROUTINE_STEPS}",
+                self.steps.len()
+            );
+        }
+        validate_routine_text(
+            "display_name",
+            &self.display_name,
+            MAX_ROUTINE_FIELD_CHARS,
+            false,
+        )?;
+        validate_routine_text(
+            "description",
+            &self.description,
+            MAX_ROUTINE_NOTE_CHARS,
+            true,
+        )?;
+        for alias in &self.aliases {
+            validate_routine_text("alias", alias, MAX_ROUTINE_FIELD_CHARS, false)?;
+        }
+        for (idx, step) in self.steps.iter().enumerate() {
+            match step {
+                RoutineStepConfig::OpenApp { app_id } | RoutineStepConfig::FocusApp { app_id } => {
+                    validate_routine_text(
+                        &format!("steps[{idx}].app_id"),
+                        app_id,
+                        MAX_ROUTINE_FIELD_CHARS,
+                        false,
+                    )?;
+                    let lower = app_id.trim().to_ascii_lowercase();
+                    if is_blocked_shell_runner(&lower) {
+                        bail!("steps[{idx}].app_id '{app_id}' is a blocked shell/script runner");
+                    }
+                }
+                RoutineStepConfig::OpenFolder { folder } => {
+                    validate_routine_text(
+                        &format!("steps[{idx}].folder"),
+                        folder,
+                        MAX_ROUTINE_FIELD_CHARS,
+                        false,
+                    )?;
+                }
+                RoutineStepConfig::Navigate { url, browser_id } => {
+                    validate_routine_text(
+                        &format!("steps[{idx}].url"),
+                        url,
+                        MAX_ROUTINE_FIELD_CHARS,
+                        false,
+                    )?;
+                    let trimmed = url.trim();
+                    let lower = trimmed.to_ascii_lowercase();
+                    let is_http = lower.starts_with("http://") || lower.starts_with("https://");
+                    let is_bare_domain = !trimmed.contains(':')
+                        && !trimmed.starts_with('/')
+                        && !trimmed.starts_with('\\')
+                        && !trimmed.contains(char::is_whitespace)
+                        && trimmed.split(['/', '?', '#']).next().is_some_and(|h| {
+                            h.contains('.') && !h.starts_with('.') && !h.ends_with('.')
+                        });
+                    if !is_http && !is_bare_domain {
+                        bail!(
+                            "steps[{idx}].url '{url}' must be an http:// or https:// web URL (or bare domain)"
+                        );
+                    }
+                    if let Some(bid) = browser_id {
+                        validate_routine_text(
+                            &format!("steps[{idx}].browser_id"),
+                            bid,
+                            MAX_ROUTINE_FIELD_CHARS,
+                            false,
+                        )?;
+                    }
+                }
+                RoutineStepConfig::WindowLayout { app_id, layout } => {
+                    if let Some(aid) = app_id {
+                        validate_routine_text(
+                            &format!("steps[{idx}].app_id"),
+                            aid,
+                            MAX_ROUTINE_FIELD_CHARS,
+                            false,
+                        )?;
+                    }
+                    let l = layout.trim().to_ascii_lowercase();
+                    if !matches!(
+                        l.as_str(),
+                        "maximize"
+                            | "minimize"
+                            | "restore"
+                            | "snap_left"
+                            | "snap_right"
+                            | "minimize_all"
+                    ) {
+                        bail!("steps[{idx}].layout '{layout}' is not an allowlisted window layout");
+                    }
+                }
+                RoutineStepConfig::Note { text } => {
+                    validate_routine_text(
+                        &format!("steps[{idx}].text"),
+                        text,
+                        MAX_ROUTINE_NOTE_CHARS,
+                        false,
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn is_blocked_shell_runner(lower: &str) -> bool {
+    matches!(
+        lower,
+        "cmd"
+            | "cmd.exe"
+            | "powershell"
+            | "powershell.exe"
+            | "pwsh"
+            | "pwsh.exe"
+            | "wscript"
+            | "wscript.exe"
+            | "cscript"
+            | "cscript.exe"
+            | "mshta"
+            | "mshta.exe"
+    )
+}
+
+fn validate_routine_text(
+    field: &str,
+    value: &str,
+    max_chars: usize,
+    allow_empty: bool,
+) -> Result<()> {
+    let trimmed = value.trim();
+    if !allow_empty && trimmed.is_empty() {
+        bail!("routine {field} must not be empty");
+    }
+    if trimmed.chars().count() > max_chars {
+        bail!("routine {field} exceeds maximum {max_chars} characters");
+    }
+    if trimmed.chars().any(char::is_control) {
+        bail!("routine {field} must not contain control characters");
+    }
+    if UntrustedDataGuard::is_quarantined_payload(trimmed) {
+        bail!("routine {field} must not contain untrusted quarantine markers");
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    for marker in [
+        "javascript:",
+        "vbscript:",
+        "file://",
+        "data:",
+        "ms-msdt:",
+        "powershell",
+        "cmd.exe",
+        "cmd /c",
+        "pwsh",
+        "mshta",
+        "wscript",
+        "cscript",
+        "&&",
+        "||",
+        "$(",
+        "${",
+        "`",
+    ] {
+        if lower.contains(marker) {
+            bail!("routine {field} contains disallowed shell/script marker '{marker}'");
+        }
+    }
+    Ok(())
+}
 
 /// Root configuration loaded from `config/default.toml` (or user override).
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -14,6 +260,8 @@ pub struct VcaConfig {
     pub audio: AudioConfig,
     pub speech: SpeechConfig,
     pub reasoning: ReasoningConfig,
+    #[serde(default)]
+    pub routines: BTreeMap<String, RoutineConfig>,
 }
 
 /// Selects which local Phase 6 reasoning backend is used when `reasoning.enabled` is true.
@@ -200,6 +448,8 @@ pub struct GeneralConfig {
     pub start_minimized: bool,
     #[serde(default)]
     pub launch_on_windows_startup: bool,
+    #[serde(default)]
+    pub clipboard_history_enabled: bool,
 }
 
 impl Default for GeneralConfig {
@@ -213,6 +463,7 @@ impl Default for GeneralConfig {
             restore_clipboard_after_paste: true,
             start_minimized: false,
             launch_on_windows_startup: false,
+            clipboard_history_enabled: false,
         }
     }
 }

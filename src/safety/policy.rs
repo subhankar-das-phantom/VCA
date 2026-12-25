@@ -329,7 +329,36 @@ impl SafetyPolicy {
             | ActionKind::BrowserReload { .. }
             | ActionKind::EnterDictation { .. }
             | ActionKind::ExitDictation
-            | ActionKind::CancelTask { .. } => SafetyVerdict::Allowed,
+            | ActionKind::CancelTask { .. }
+            | ActionKind::SelectNumberedTarget { .. }
+            | ActionKind::CancelSelection
+            | ActionKind::ShowSelectionOptions
+            | ActionKind::BrowserCycleTab { .. }
+            | ActionKind::BrowserSwitchTabIndex { .. }
+            | ActionKind::BrowserListTabs { .. }
+            | ActionKind::BrowserReopenClosedTab { .. }
+            | ActionKind::BrowserScrollEdge { .. }
+            | ActionKind::BrowserStopScrolling { .. }
+            | ActionKind::ReadNextSection
+            | ActionKind::CycleWindow { .. }
+            | ActionKind::RestoreWorkspace
+            | ActionKind::ClipboardHistory { .. }
+            | ActionKind::DictationEdit { .. }
+            | ActionKind::QueryHistory
+            | ActionKind::RetryLastFailed
+            | ActionKind::UndoLastAction
+            | ActionKind::ListRoutines
+            | ActionKind::SetResponseStyle { .. } => SafetyVerdict::Allowed,
+
+            ActionKind::MoveWindowToMonitor { app_id, .. } => {
+                reject_optional_untrusted(&[app_id.as_deref()])
+            }
+
+            ActionKind::ShowHelp { category } => reject_optional_untrusted(&[category.as_deref()]),
+
+            ActionKind::ShowRoutineSteps { name } | ActionKind::RunRoutine { name } => {
+                reject_optional_untrusted(&[Some(name.as_str())])
+            }
 
             ActionKind::ReadActiveWindow { focus_query, .. } => {
                 reject_optional_untrusted(&[focus_query.as_deref()])
@@ -878,6 +907,29 @@ fn action_tag(action: &ActionKind) -> &'static str {
         ActionKind::EnterDictation { .. } => "ENTER_DICTATION",
         ActionKind::ExitDictation => "EXIT_DICTATION",
         ActionKind::CancelTask { .. } => "CANCEL_TASK",
+        ActionKind::SelectNumberedTarget { .. } => "SELECT_NUMBERED_TARGET",
+        ActionKind::CancelSelection => "CANCEL_SELECTION",
+        ActionKind::ShowSelectionOptions => "SHOW_SELECTION_OPTIONS",
+        ActionKind::BrowserCycleTab { .. } => "BROWSER_CYCLE_TAB",
+        ActionKind::BrowserSwitchTabIndex { .. } => "BROWSER_SWITCH_TAB_INDEX",
+        ActionKind::BrowserListTabs { .. } => "BROWSER_LIST_TABS",
+        ActionKind::BrowserReopenClosedTab { .. } => "BROWSER_REOPEN_CLOSED_TAB",
+        ActionKind::BrowserScrollEdge { .. } => "BROWSER_SCROLL_EDGE",
+        ActionKind::BrowserStopScrolling { .. } => "BROWSER_STOP_SCROLLING",
+        ActionKind::ReadNextSection => "READ_NEXT_SECTION",
+        ActionKind::CycleWindow { .. } => "CYCLE_WINDOW",
+        ActionKind::MoveWindowToMonitor { .. } => "MOVE_WINDOW_TO_MONITOR",
+        ActionKind::RestoreWorkspace => "RESTORE_WORKSPACE",
+        ActionKind::ClipboardHistory { .. } => "CLIPBOARD_HISTORY",
+        ActionKind::DictationEdit { .. } => "DICTATION_EDIT",
+        ActionKind::QueryHistory => "QUERY_HISTORY",
+        ActionKind::RetryLastFailed => "RETRY_LAST_FAILED",
+        ActionKind::UndoLastAction => "UNDO_LAST_ACTION",
+        ActionKind::ShowHelp { .. } => "SHOW_HELP",
+        ActionKind::ListRoutines => "LIST_ROUTINES",
+        ActionKind::ShowRoutineSteps { .. } => "SHOW_ROUTINE_STEPS",
+        ActionKind::RunRoutine { .. } => "RUN_ROUTINE",
+        ActionKind::SetResponseStyle { .. } => "SET_RESPONSE_STYLE",
         ActionKind::DeletePath { .. } => "DELETE_PATH",
         ActionKind::OverwriteFile { .. } => "OVERWRITE_FILE",
         ActionKind::RunShellCommand { .. } => "RUN_SHELL_COMMAND",

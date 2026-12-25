@@ -1,24 +1,30 @@
-use crate::automation::platform::{AutomationError, WindowInfo, WindowQuery};
+use crate::automation::platform::{
+    AutomationError, MonitorInfo, WindowInfo, WindowPlacementSnapshot, WindowQuery,
+};
 use crate::automation::windows::from_wide_slice;
 use crate::execution::action::WindowLayoutOp;
 use std::path::PathBuf;
 use windows::Win32::Foundation::{
-    CloseHandle, HANDLE, HWND, LPARAM, SetLastError, WIN32_ERROR, WPARAM,
+    CloseHandle, HANDLE, HWND, LPARAM, RECT, SetLastError, WIN32_ERROR, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+    MonitorFromWindow,
 };
 use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows::Win32::System::Threading::{
-    AttachThreadInput, GetCurrentProcess, GetCurrentThreadId, OpenProcess, OpenProcessToken,
-    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    AttachThreadInput, GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId, OpenProcess,
+    OpenProcessToken, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows::Win32::UI::WindowsAndMessaging::{
-    ASFW_ANY, AllowSetForegroundWindow, BringWindowToTop, EnumWindows, GetClassNameW,
-    GetForegroundWindow, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
-    IsWindow, IsWindowVisible, PostMessageW, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
-    SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow, SetWindowPos, ShowWindow, WM_CLOSE,
+    ASFW_ANY, AllowSetForegroundWindow, BringWindowToTop, EnumWindows, GWL_EXSTYLE, GetClassNameW,
+    GetForegroundWindow, GetWindowLongW, GetWindowPlacement, GetWindowRect, GetWindowTextLengthW,
+    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
+    MONITORINFOF_PRIMARY, PostMessageW, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
+    SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow, SetWindowPos, ShowWindow, WINDOWPLACEMENT,
+    WM_CLOSE, WS_EX_TOOLWINDOW,
 };
 use windows::core::{BOOL, PWSTR};
 
@@ -256,7 +262,10 @@ pub(crate) fn compute_snap_bounds(
             total_w.saturating_sub(half_w),
             total_h,
         )),
-        WindowLayoutOp::Maximize | WindowLayoutOp::Minimize | WindowLayoutOp::Restore => None,
+        WindowLayoutOp::Maximize
+        | WindowLayoutOp::Minimize
+        | WindowLayoutOp::Restore
+        | WindowLayoutOp::MinimizeAll => None,
     }
 }
 
@@ -294,6 +303,10 @@ pub fn set_window_layout(
         WindowLayoutOp::Restore => {
             let _ = unsafe { ShowWindow(hwnd, SW_RESTORE) };
         }
+        WindowLayoutOp::MinimizeAll => {
+            let _ = minimize_all_windows()?;
+            return Ok(initial_info);
+        }
         WindowLayoutOp::SnapLeft | WindowLayoutOp::SnapRight => {
             let _ = unsafe { ShowWindow(hwnd, SW_RESTORE) };
             let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
@@ -326,6 +339,462 @@ pub fn set_window_layout(
     inspect_hwnd(hwnd).ok_or_else(|| {
         AutomationError::WindowNotFound(format!("target HWND {hwnd_raw} closed during resize"))
     })
+}
+
+/// Enumerates attached display monitors sorted left-to-right by `(work_left, work_top)`.
+pub fn enumerate_monitors() -> Result<Vec<MonitorInfo>, AutomationError> {
+    let mut monitors: Vec<MonitorInfo> = Vec::with_capacity(4);
+    let ptr = (&raw mut monitors) as isize;
+
+    let ok = unsafe { EnumDisplayMonitors(None, None, Some(enum_monitor_proc), LPARAM(ptr)) };
+    if !ok.as_bool() && monitors.is_empty() {
+        return Err(AutomationError::NativeFailure {
+            op: "EnumDisplayMonitors",
+            detail: "failed to enumerate attached display monitors".to_string(),
+        });
+    }
+
+    sort_and_index_monitors(&mut monitors);
+    Ok(monitors)
+}
+
+unsafe extern "system" fn enum_monitor_proc(
+    hmon: HMONITOR,
+    _hdc: HDC,
+    _lprc: *mut RECT,
+    lparam: LPARAM,
+) -> BOOL {
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if unsafe { GetMonitorInfoW(hmon, &mut mi) }.as_bool() {
+        let list = unsafe { &mut *(lparam.0 as *mut Vec<MonitorInfo>) };
+        list.push(MonitorInfo {
+            index: 0,
+            is_primary: (mi.dwFlags & MONITORINFOF_PRIMARY) != 0,
+            work_left: mi.rcWork.left,
+            work_top: mi.rcWork.top,
+            work_right: mi.rcWork.right,
+            work_bottom: mi.rcWork.bottom,
+        });
+    }
+    BOOL(1)
+}
+
+pub(crate) fn sort_and_index_monitors(monitors: &mut [MonitorInfo]) {
+    monitors.sort_by_key(|m| (m.work_left, m.work_top, m.work_right, m.work_bottom));
+    for (idx, mon) in monitors.iter_mut().enumerate() {
+        mon.index = idx;
+    }
+}
+
+/// Selects the target monitor index from a left-to-right sorted slice.
+/// `direction`: `0` = next (wrap), `-1` = left (wrap), `+1` = right (wrap).
+pub(crate) fn select_target_monitor_index(
+    monitors: &[MonitorInfo],
+    current_index: usize,
+    direction: i8,
+) -> Result<usize, AutomationError> {
+    let len = monitors.len();
+    if len < 2 {
+        return Err(AutomationError::NativeFailure {
+            op: "move_window_to_monitor",
+            detail: "only one display monitor is connected; cannot move window to another monitor"
+                .to_string(),
+        });
+    }
+    let cur = current_index.min(len - 1);
+    let target = if direction < 0 {
+        (cur + len - 1) % len
+    } else {
+        (cur + 1) % len
+    };
+    Ok(target)
+}
+
+/// Finds the monitor index in `monitors` matching a window rectangle by largest intersection
+/// area, falling back to nearest monitor center when the rect does not intersect any work area.
+pub(crate) fn find_monitor_index_for_rect(
+    monitors: &[MonitorInfo],
+    rect: (i32, i32, i32, i32),
+) -> usize {
+    if monitors.is_empty() {
+        return 0;
+    }
+    let (l, t, r, b) = rect;
+    let mut best_idx = 0;
+    let mut best_area = 0i64;
+    for (idx, m) in monitors.iter().enumerate() {
+        let ix = (r.min(m.work_right) as i64 - l.max(m.work_left) as i64).max(0);
+        let iy = (b.min(m.work_bottom) as i64 - t.max(m.work_top) as i64).max(0);
+        let area = ix * iy;
+        if area > best_area {
+            best_area = area;
+            best_idx = idx;
+        }
+    }
+    if best_area > 0 {
+        return best_idx;
+    }
+
+    let cx = (l as i64 + r as i64) / 2;
+    let cy = (t as i64 + b as i64) / 2;
+    monitors
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, m)| {
+            let mcx = (m.work_left as i64 + m.work_right as i64) / 2;
+            let mcy = (m.work_top as i64 + m.work_bottom as i64) / 2;
+            let dx = cx - mcx;
+            let dy = cy - mcy;
+            dx * dx + dy * dy
+        })
+        .map(|(idx, _)| idx)
+        .unwrap_or(0)
+}
+
+/// Computes `(x, y, width, height)` for moving a window from `src_work` to `dst_work`,
+/// preserving relative size/position and clamping strictly inside destination `rcWork`.
+pub(crate) fn compute_moved_window_rect(
+    src_rect: (i32, i32, i32, i32),
+    src_work: &MonitorInfo,
+    dst_work: &MonitorInfo,
+) -> (i32, i32, i32, i32) {
+    let src_w = src_rect.2.saturating_sub(src_rect.0).max(1);
+    let src_h = src_rect.3.saturating_sub(src_rect.1).max(1);
+
+    let src_work_w = src_work
+        .work_right
+        .saturating_sub(src_work.work_left)
+        .max(1);
+    let src_work_h = src_work
+        .work_bottom
+        .saturating_sub(src_work.work_top)
+        .max(1);
+    let dst_work_w = dst_work
+        .work_right
+        .saturating_sub(dst_work.work_left)
+        .max(1);
+    let dst_work_h = dst_work
+        .work_bottom
+        .saturating_sub(dst_work.work_top)
+        .max(1);
+
+    let min_w = 200.min(dst_work_w);
+    let min_h = 150.min(dst_work_h);
+
+    let scaled_w = ((src_w as f64 / src_work_w as f64) * dst_work_w as f64).round() as i64;
+    let scaled_h = ((src_h as f64 / src_work_h as f64) * dst_work_h as f64).round() as i64;
+
+    let w = scaled_w.clamp(min_w as i64, dst_work_w as i64) as i32;
+    let h = scaled_h.clamp(min_h as i64, dst_work_h as i64) as i32;
+
+    let rel_x = (src_rect.0 as i64 - src_work.work_left as i64) as f64 / src_work_w as f64;
+    let rel_y = (src_rect.1 as i64 - src_work.work_top as i64) as f64 / src_work_h as f64;
+
+    let raw_x = dst_work.work_left as i64 + (rel_x * dst_work_w as f64).round() as i64;
+    let raw_y = dst_work.work_top as i64 + (rel_y * dst_work_h as f64).round() as i64;
+
+    let max_x = dst_work.work_right.saturating_sub(w);
+    let max_y = dst_work.work_bottom.saturating_sub(h);
+
+    let x = raw_x.clamp(dst_work.work_left as i64, max_x as i64) as i32;
+    let y = raw_y.clamp(dst_work.work_top as i64, max_y as i64) as i32;
+
+    (x, y, w, h)
+}
+
+/// Captures a window's current placement snapshot (`is_minimized`, `is_maximized`, bounds).
+pub fn window_placement(
+    hwnd_raw: isize,
+) -> Result<Option<WindowPlacementSnapshot>, AutomationError> {
+    let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
+    if hwnd_raw == 0 || !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+        return Ok(None);
+    }
+
+    let is_minimized = unsafe { IsIconic(hwnd) }.as_bool();
+    let is_maximized = unsafe { IsZoomed(hwnd) }.as_bool();
+
+    let rect = if !is_minimized && !is_maximized {
+        let mut r = RECT::default();
+        if unsafe { GetWindowRect(hwnd, &mut r) }.is_ok() && r.right > r.left && r.bottom > r.top {
+            Some((r.left, r.top, r.right, r.bottom))
+        } else {
+            None
+        }
+    } else {
+        let mut wp = WINDOWPLACEMENT {
+            length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        if unsafe { GetWindowPlacement(hwnd, &mut wp) }.is_ok() {
+            let r = wp.rcNormalPosition;
+            if r.right > r.left && r.bottom > r.top {
+                Some((r.left, r.top, r.right, r.bottom))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+
+    Ok(Some(WindowPlacementSnapshot {
+        hwnd: hwnd_raw,
+        is_minimized,
+        is_maximized,
+        rect,
+    }))
+}
+
+/// Restores a previously captured placement snapshot on a validated non-elevated window.
+pub fn restore_window_placement(
+    snap: &WindowPlacementSnapshot,
+) -> Result<WindowInfo, AutomationError> {
+    let hwnd = HWND(snap.hwnd as *mut core::ffi::c_void);
+    if snap.hwnd == 0 || !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+        return Err(AutomationError::WindowNotFound(format!(
+            "HWND {} is no longer valid",
+            snap.hwnd
+        )));
+    }
+
+    let info = inspect_hwnd(hwnd).ok_or_else(|| {
+        AutomationError::WindowNotFound(format!("failed to inspect target HWND {}", snap.hwnd))
+    })?;
+    verify_window_not_elevated(&info)?;
+
+    if snap.is_minimized {
+        let _ = unsafe { ShowWindow(hwnd, SW_MINIMIZE) };
+    } else if snap.is_maximized {
+        if let Some((l, t, r, b)) = snap.rect
+            && r > l
+            && b > t
+        {
+            let _ = unsafe { ShowWindow(hwnd, SW_RESTORE) };
+            unsafe {
+                SetWindowPos(
+                    hwnd,
+                    None,
+                    l,
+                    t,
+                    r - l,
+                    b - t,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                )
+            }
+            .map_err(|err| AutomationError::NativeFailure {
+                op: "SetWindowPos(Restore)",
+                detail: err.to_string(),
+            })?;
+        }
+        let _ = unsafe { ShowWindow(hwnd, SW_MAXIMIZE) };
+    } else {
+        let _ = unsafe { ShowWindow(hwnd, SW_RESTORE) };
+        if let Some((l, t, r, b)) = snap.rect
+            && r > l
+            && b > t
+        {
+            unsafe {
+                SetWindowPos(
+                    hwnd,
+                    None,
+                    l,
+                    t,
+                    r - l,
+                    b - t,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                )
+            }
+            .map_err(|err| AutomationError::NativeFailure {
+                op: "SetWindowPos(Restore)",
+                detail: err.to_string(),
+            })?;
+        }
+    }
+
+    inspect_hwnd(hwnd).ok_or_else(|| {
+        AutomationError::WindowNotFound(format!("target HWND {} closed during restore", snap.hwnd))
+    })
+}
+
+/// Moves a non-elevated window to another monitor (`0` = next, `-1` = left, `+1` = right),
+/// preserving relative size clamped cleanly inside the destination monitor's `rcWork`.
+pub fn move_window_to_monitor(
+    hwnd_raw: isize,
+    direction: i8,
+) -> Result<WindowInfo, AutomationError> {
+    let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
+    if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+        return Err(AutomationError::WindowNotFound(format!(
+            "HWND {hwnd_raw} is no longer valid"
+        )));
+    }
+
+    let initial_info = inspect_hwnd(hwnd).ok_or_else(|| {
+        AutomationError::WindowNotFound(format!("failed to inspect target HWND {hwnd_raw}"))
+    })?;
+    verify_window_not_elevated(&initial_info)?;
+
+    if !initial_info.is_visible {
+        return Err(AutomationError::WindowNotFound(format!(
+            "{} is hidden and cannot be moved",
+            window_label(&initial_info)
+        )));
+    }
+
+    let monitors = enumerate_monitors()?;
+    if monitors.len() < 2 {
+        return Err(AutomationError::NativeFailure {
+            op: "move_window_to_monitor",
+            detail: "only one display monitor is connected; cannot move window to another monitor"
+                .to_string(),
+        });
+    }
+
+    let was_maximized = unsafe { IsZoomed(hwnd) }.as_bool();
+    let was_minimized = unsafe { IsIconic(hwnd) }.as_bool();
+
+    let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    let has_current_mi = unsafe { GetMonitorInfoW(hmon, &mut mi) }.as_bool();
+
+    let mut win_rect = RECT::default();
+    let src_rect = if !was_minimized
+        && !was_maximized
+        && unsafe { GetWindowRect(hwnd, &mut win_rect) }.is_ok()
+        && win_rect.right > win_rect.left
+        && win_rect.bottom > win_rect.top
+    {
+        (win_rect.left, win_rect.top, win_rect.right, win_rect.bottom)
+    } else {
+        let mut wp = WINDOWPLACEMENT {
+            length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        if unsafe { GetWindowPlacement(hwnd, &mut wp) }.is_ok()
+            && wp.rcNormalPosition.right > wp.rcNormalPosition.left
+            && wp.rcNormalPosition.bottom > wp.rcNormalPosition.top
+        {
+            (
+                wp.rcNormalPosition.left,
+                wp.rcNormalPosition.top,
+                wp.rcNormalPosition.right,
+                wp.rcNormalPosition.bottom,
+            )
+        } else if has_current_mi {
+            (
+                mi.rcWork.left,
+                mi.rcWork.top,
+                mi.rcWork.right,
+                mi.rcWork.bottom,
+            )
+        } else {
+            (
+                monitors[0].work_left,
+                monitors[0].work_top,
+                monitors[0].work_right,
+                monitors[0].work_bottom,
+            )
+        }
+    };
+
+    let current_index = if has_current_mi {
+        monitors
+            .iter()
+            .position(|m| {
+                m.work_left == mi.rcWork.left
+                    && m.work_top == mi.rcWork.top
+                    && m.work_right == mi.rcWork.right
+                    && m.work_bottom == mi.rcWork.bottom
+            })
+            .unwrap_or_else(|| find_monitor_index_for_rect(&monitors, src_rect))
+    } else {
+        find_monitor_index_for_rect(&monitors, src_rect)
+    };
+
+    let target_index = select_target_monitor_index(&monitors, current_index, direction)?;
+    let src_work = &monitors[current_index];
+    let dst_work = &monitors[target_index];
+
+    let (x, y, w, h) = compute_moved_window_rect(src_rect, src_work, dst_work);
+
+    if was_minimized || was_maximized {
+        let _ = unsafe { ShowWindow(hwnd, SW_RESTORE) };
+    }
+
+    unsafe { SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE) }.map_err(
+        |err| AutomationError::NativeFailure {
+            op: "SetWindowPos(MoveMonitor)",
+            detail: err.to_string(),
+        },
+    )?;
+
+    if was_maximized {
+        let _ = unsafe { ShowWindow(hwnd, SW_MAXIMIZE) };
+    }
+
+    inspect_hwnd(hwnd).ok_or_else(|| {
+        AutomationError::WindowNotFound(format!("target HWND {hwnd_raw} closed during move"))
+    })
+}
+
+pub(crate) fn is_shell_window_class(class_name: &str) -> bool {
+    matches!(
+        class_name.to_ascii_lowercase().as_str(),
+        "shell_traywnd"
+            | "shell_secondarytraywnd"
+            | "progman"
+            | "workerw"
+            | "windows.ui.core.corewindow"
+    )
+}
+
+pub(crate) fn should_minimize_window(
+    win: &WindowInfo,
+    self_pid: u32,
+    self_elevated: bool,
+    is_tool_window: bool,
+) -> bool {
+    win.is_visible
+        && !win.is_minimized
+        && win.pid != 0
+        && win.pid != self_pid
+        && !(win.is_elevated && !self_elevated)
+        && !win.title.trim().is_empty()
+        && !is_shell_window_class(&win.class_name)
+        && !is_tool_window
+}
+
+/// Minimizes visible, non-minimized, non-elevated, non-VCA user top-level windows with titles.
+/// Skips shell windows (`Shell_TrayWnd`, `Progman`, `WorkerW`) and never closes or terminates apps.
+pub fn minimize_all_windows() -> Result<usize, AutomationError> {
+    let windows = enumerate_windows()?;
+    let self_pid = unsafe { GetCurrentProcessId() };
+    let self_elevated = is_current_process_elevated();
+
+    let mut minimized = 0usize;
+    for win in windows {
+        let hwnd = HWND(win.hwnd as *mut core::ffi::c_void);
+        if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+            continue;
+        }
+        let ex_style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
+        let is_tool_window = (ex_style & WS_EX_TOOLWINDOW.0) != 0;
+        if !should_minimize_window(&win, self_pid, self_elevated, is_tool_window) {
+            continue;
+        }
+        let _ = unsafe { ShowWindow(hwnd, SW_MINIMIZE) };
+        if unsafe { IsIconic(hwnd) }.as_bool() {
+            minimized += 1;
+        }
+    }
+    Ok(minimized)
 }
 
 /// Checks whether the current VCA process itself is running elevated.
@@ -685,5 +1154,126 @@ mod tests {
             compute_snap_bounds(0, 0, 1920, 1080, WindowLayoutOp::Maximize),
             None
         );
+    }
+
+    fn mon(
+        index: usize,
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+        primary: bool,
+    ) -> MonitorInfo {
+        MonitorInfo {
+            index,
+            is_primary: primary,
+            work_left: left,
+            work_top: top,
+            work_right: right,
+            work_bottom: bottom,
+        }
+    }
+
+    #[test]
+    fn select_target_monitor_index_handles_left_right_next_wrap_and_single_monitor() {
+        let single = vec![mon(0, 0, 0, 1920, 1040, true)];
+        assert!(matches!(
+            select_target_monitor_index(&single, 0, 0).unwrap_err(),
+            AutomationError::NativeFailure {
+                op: "move_window_to_monitor",
+                ..
+            }
+        ));
+        assert!(select_target_monitor_index(&single, 0, -1).is_err());
+        assert!(select_target_monitor_index(&single, 0, 1).is_err());
+
+        let three = vec![
+            mon(0, -1920, 0, 0, 1040, false),
+            mon(1, 0, 0, 1920, 1040, true),
+            mon(2, 1920, 0, 3840, 1040, false),
+        ];
+        // From center monitor
+        assert_eq!(select_target_monitor_index(&three, 1, -1).unwrap(), 0);
+        assert_eq!(select_target_monitor_index(&three, 1, 1).unwrap(), 2);
+        assert_eq!(select_target_monitor_index(&three, 1, 0).unwrap(), 2);
+        // Wrapping left from leftmost and right/next from rightmost
+        assert_eq!(select_target_monitor_index(&three, 0, -1).unwrap(), 2);
+        assert_eq!(select_target_monitor_index(&three, 2, 1).unwrap(), 0);
+        assert_eq!(select_target_monitor_index(&three, 2, 0).unwrap(), 0);
+    }
+
+    #[test]
+    fn sort_and_index_monitors_orders_left_to_right_with_negative_coords() {
+        let mut monitors = vec![
+            mon(9, 1920, 0, 3840, 1040, false),
+            mon(4, 0, 0, 1920, 1040, true),
+            mon(2, -1920, 0, 0, 1040, false),
+        ];
+        sort_and_index_monitors(&mut monitors);
+        assert_eq!(monitors[0].work_left, -1920);
+        assert_eq!(monitors[0].index, 0);
+        assert_eq!(monitors[1].work_left, 0);
+        assert_eq!(monitors[1].index, 1);
+        assert_eq!(monitors[2].work_left, 1920);
+        assert_eq!(monitors[2].index, 2);
+    }
+
+    #[test]
+    fn compute_moved_window_rect_clamps_into_negative_secondary_and_smaller_work_area() {
+        let primary = mon(1, 0, 0, 1920, 1040, true);
+        let left_neg = mon(0, -1920, 0, 0, 1040, false);
+
+        // Exact same work area: preserves size and relative position onto negative coordinates.
+        assert_eq!(
+            compute_moved_window_rect((100, 50, 900, 650), &primary, &left_neg),
+            (-1820, 50, 800, 600)
+        );
+
+        // Move back from negative left monitor to primary.
+        assert_eq!(
+            compute_moved_window_rect((-1820, 50, -1020, 650), &left_neg, &primary),
+            (100, 50, 800, 600)
+        );
+
+        // Larger/partially offscreen window moved to a smaller DPI-scaled monitor clamps inside rcWork.
+        let small = mon(0, -1280, 40, 0, 760, false);
+        let (x, y, w, h) = compute_moved_window_rect((-200, -100, 2200, 1200), &primary, &small);
+        assert!(x >= small.work_left);
+        assert!(y >= small.work_top);
+        assert!(x + w <= small.work_right);
+        assert!(y + h <= small.work_bottom);
+        assert_eq!((x, y, w, h), (-1280, 40, 1280, 720));
+    }
+
+    #[test]
+    fn should_minimize_window_skips_shell_self_elevated_and_tool_windows() {
+        let win = sample_window();
+        assert!(should_minimize_window(&win, 9999, false, false));
+        assert!(!should_minimize_window(&win, win.pid, false, false));
+        assert!(!should_minimize_window(&win, 9999, false, true));
+
+        let mut elevated = sample_window();
+        elevated.is_elevated = true;
+        assert!(!should_minimize_window(&elevated, 9999, false, false));
+        assert!(should_minimize_window(&elevated, 9999, true, false));
+
+        for shell_class in [
+            "Shell_TrayWnd",
+            "Progman",
+            "WorkerW",
+            "Shell_SecondaryTrayWnd",
+        ] {
+            let mut shell = sample_window();
+            shell.class_name = shell_class.to_string();
+            assert!(!should_minimize_window(&shell, 9999, false, false));
+        }
+
+        let mut untitled = sample_window();
+        untitled.title = "   ".to_string();
+        assert!(!should_minimize_window(&untitled, 9999, false, false));
+
+        let mut already_min = sample_window();
+        already_min.is_minimized = true;
+        assert!(!should_minimize_window(&already_min, 9999, false, false));
     }
 }
