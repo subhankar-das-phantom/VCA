@@ -1492,11 +1492,25 @@ async fn test8_failed_enter_dictation_never_traps_session_in_dictation_mode() {
         "failed EnterDictation must NOT enter DictationMode"
     );
 
-    // Repeating "Type the prompt" remains a command (not literal DictationText).
-    let retry_enter = session.handle_utterance("Type the prompt").await.unwrap();
-    assert!(matches!(
-        retry_enter.outcomes[0].record.kind,
-        ActionKind::EnterDictation { .. }
-    ));
+    // Repeating "Type the prompt" is refused while target verification failed (never treated as
+    // literal DictationText and never entering DictationMode).
+    let retry_err = session
+        .handle_utterance("Type the prompt")
+        .await
+        .expect_err("EnterDictation must remain refused after failed target verification");
+    let retry_err_lower = retry_err.to_ascii_lowercase();
+    assert!(
+        retry_err_lower.contains("verification failed")
+            && retry_err_lower.contains("start dictation"),
+        "expected unverified dictation refusal, got: {retry_err}"
+    );
     assert!(!session.state_machine.is_dictating());
+    assert!(
+        !platform
+            .inner
+            .take_calls()
+            .iter()
+            .any(|c| matches!(c, RecordedCall::TypeText(_))),
+        "refused EnterDictation must execute zero TypeText calls"
+    );
 }

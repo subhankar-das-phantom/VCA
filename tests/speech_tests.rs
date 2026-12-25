@@ -736,8 +736,10 @@ async fn voice_coordinator_preserves_dictation_mode_across_nospeech_and_recovere
     );
 
     // 5. Transient RecoveredError from STT inference failure must also preserve DictationMode.
+    // Use a fresh MockPlatform so launching Antigravity does not create a second ambiguous window.
+    let err_platform = MockPlatform::new();
     let mut err_session = VcaSession::new(
-        platform.clone(),
+        err_platform.clone(),
         default_test_config(),
         build_test_registry(None),
     );
@@ -749,7 +751,7 @@ async fn voice_coordinator_preserves_dictation_mode_across_nospeech_and_recovere
         .handle_utterance("Type the prompt.")
         .await
         .unwrap();
-    let _ = platform.take_calls();
+    let _ = err_platform.take_calls();
 
     let err_worker = SpeechPipelineWorker::spawn_with_backends(
         AudioConfig::default(),
@@ -778,7 +780,7 @@ async fn voice_coordinator_preserves_dictation_mode_across_nospeech_and_recovere
         err_coord.session.state_machine.state(),
         ConversationState::DictationMode
     );
-    assert!(platform.take_calls().is_empty());
+    assert!(err_platform.take_calls().is_empty());
 }
 
 #[test]

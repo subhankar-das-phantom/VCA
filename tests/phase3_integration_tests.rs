@@ -500,6 +500,7 @@ fn scenario_7_resolver_returns_needs_clarification_for_ambiguous_target_pronoun(
         query: None,
         destination: None,
         was_cancelled: false,
+        status: vca::conversation::TaskHistoryStatus::Succeeded,
     });
     ctx.record_turn(
         "Open Edge.",
@@ -517,6 +518,7 @@ fn scenario_7_resolver_returns_needs_clarification_for_ambiguous_target_pronoun(
         query: None,
         destination: None,
         was_cancelled: false,
+        status: vca::conversation::TaskHistoryStatus::Succeeded,
     });
     ctx.active_app = Some("edge".to_string());
     ctx.active_browser = Some("edge".to_string());
@@ -612,7 +614,7 @@ async fn scenario_8_focus_guard_mismatch_fails_safely_then_recovers() {
 
     // Exit dictation and execute a recoverable command.
     session.handle_utterance("Finish dictation.").await.unwrap();
-    let recovered = session.handle_utterance("Open Notepad.").await.unwrap();
+    let recovered = session.handle_utterance("Focus Notepad.").await.unwrap();
     assert!(recovered.outcomes[0].is_completed());
     assert_eq!(session.state_machine.state(), ConversationState::Idle);
 
