@@ -601,6 +601,81 @@ fn parse_single_clause(
         }]);
     }
 
+    // Topic-first summarize phrasing (e.g. "The anti-gravity EXE that is currently open, can you summarise that?")
+    if !norm.starts_with("summarize ")
+        && !norm.contains("summarize it in ")
+        && !norm.contains("summarize this in ")
+        && let Some((before, after)) = norm.split_once("summarize ")
+        && matches!(
+            after.trim(),
+            "that"
+                | "this"
+                | "it"
+                | "that window"
+                | "this window"
+                | "the window"
+                | "that app"
+                | "this app"
+                | "that page"
+                | "this page"
+        )
+    {
+        let cleaned_words: Vec<&str> = before
+            .split_whitespace()
+            .filter(|w| {
+                !matches!(
+                    *w,
+                    "the"
+                        | "this"
+                        | "that"
+                        | "current"
+                        | "currently"
+                        | "running"
+                        | "open"
+                        | "opened"
+                        | "active"
+                        | "my"
+                        | "window"
+                        | "app"
+                        | "application"
+                        | "exe"
+                        | "is"
+                        | "can"
+                        | "you"
+                        | "could"
+                        | "would"
+                        | "please"
+                        | "of"
+                        | "in"
+                        | "for"
+                )
+            })
+            .collect();
+        let candidate_raw = cleaned_words.join(" ");
+        let candidate = candidate_raw
+            .strip_suffix(".exe")
+            .unwrap_or(&candidate_raw)
+            .trim();
+        if !candidate.is_empty()
+            && let Some(app) = registry.resolve_app(candidate)
+        {
+            let read_action = if is_browser_id(&app.id) {
+                ActionKind::ReadPage { max_chars: 4000 }
+            } else {
+                ActionKind::ReadActiveWindow {
+                    max_chars: 4000,
+                    focus_query: None,
+                }
+            };
+            return Some(vec![
+                ActionKind::FocusApplication {
+                    app_id: app.id.clone(),
+                },
+                read_action,
+            ]);
+        }
+    }
+
     if let Some(target_raw) = norm.strip_prefix("summarize ")
         && !norm.starts_with("summarize it in ")
         && !norm.starts_with("summarize this in ")
@@ -624,6 +699,7 @@ fn parse_single_clause(
                         | "window"
                         | "app"
                         | "application"
+                        | "exe"
                         | "of"
                         | "in"
                         | "for"
@@ -3513,6 +3589,11 @@ fn strip_polite_prefixes(input: &str) -> &str {
         "hi",
         "so",
         "ok",
+        "umm",
+        "uhh",
+        "erm",
+        "uh",
+        "um",
     ];
 
     let mut cur = input.trim_start();
@@ -7815,6 +7896,38 @@ mod tests {
                         focus_query: None,
                     },
                 ],
+                supersedes_active: false,
+            }
+        );
+
+        assert_eq!(
+            DeterministicParser::parse(
+                "The anti-gravity EXE that is currently open, can you summarise that?",
+                false,
+                &ctx,
+                &reg,
+                "chrome",
+            ),
+            ParsedIntent::Actions {
+                actions: vec![
+                    ActionKind::FocusApplication {
+                        app_id: "antigravity".to_string(),
+                    },
+                    ActionKind::ReadActiveWindow {
+                        max_chars: 4000,
+                        focus_query: None,
+                    },
+                ],
+                supersedes_active: false,
+            }
+        );
+        assert_eq!(
+            DeterministicParser::parse("Uh open the anti-gravity", false, &ctx, &reg, "chrome"),
+            ParsedIntent::Actions {
+                actions: vec![ActionKind::OpenApplication {
+                    app_id: "antigravity".to_string(),
+                    args: vec![],
+                }],
                 supersedes_active: false,
             }
         );

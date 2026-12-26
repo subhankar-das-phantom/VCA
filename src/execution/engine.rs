@@ -1024,13 +1024,19 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                 let app = registry
                     .resolve_app(app_id)
                     .ok_or_else(|| AutomationError::ApplicationNotFound(app_id.clone()))?;
-                if self.browser.is_some()
-                    && args.is_empty()
-                    && BrowserKind::from_app_id(app_id).is_some()
+                let should_reuse_existing = args.is_empty()
+                    && ((self.browser.is_some() && BrowserKind::from_app_id(app_id).is_some())
+                        || matches!(
+                            app.id.as_str(),
+                            "antigravity" | "vscode" | "settings" | "calculator"
+                        ));
+                if should_reuse_existing
                     && let Ok(windows) = self.platform.enumerate_windows()
                     && let Some(existing) = {
                         let query = app.to_window_query(None);
-                        windows.into_iter().find(|w| query.matches(w))
+                        windows
+                            .into_iter()
+                            .find(|w| w.is_visible && query.matches(w))
                     }
                 {
                     match self.platform.focus_window(existing.hwnd) {
@@ -1048,7 +1054,7 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                                 format!("Focused existing {} window", app.display_name),
                                 VerificationStatus::Verified {
                                     detail: format!(
-                                        "focused '{}' (hwnd {}, pid {}) in your logged-in profile",
+                                        "focused '{}' (hwnd {}, pid {}) instead of launching a duplicate instance",
                                         focused.title, focused.hwnd, focused.pid
                                     ),
                                 },
@@ -1058,7 +1064,7 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                             tracing::debug!(
                                 app_id = %app_id,
                                 error = %err,
-                                "could not focus existing browser window; falling back to native launch"
+                                "could not focus existing application window; falling back to native launch"
                             );
                         }
                     }
@@ -2666,7 +2672,7 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                 let is_non_vca = |w: &WindowInfo| {
                     w.pid != own_pid
                         && !crate::interaction::coordinator::is_vca_process(&w.process_name)
-                        && !is_background_shell_proc(&w.process_name)
+                        && !is_background_shell_window(w)
                 };
                 let visible_user_windows: Vec<WindowInfo> = windows
                     .into_iter()
@@ -4981,7 +4987,7 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
         let is_non_vca = |w: &WindowInfo| {
             w.pid != own_pid
                 && !crate::interaction::coordinator::is_vca_process(&w.process_name)
-                && !is_background_shell_proc(&w.process_name)
+                && !is_background_shell_window(w)
         };
 
         if let Some(fg) = self.platform.foreground_window()?
@@ -5264,10 +5270,10 @@ fn safe_readable_lines_from_quarantined(quarantined: &QuarantinedText) -> Vec<St
         .collect()
 }
 
-fn is_background_shell_proc(proc_name: &str) -> bool {
-    let lower = proc_name.to_ascii_lowercase();
+fn is_background_shell_window(w: &WindowInfo) -> bool {
+    let lower = w.process_name.to_ascii_lowercase();
     let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
-    matches!(
+    if matches!(
         stem,
         "wdadesktopservice"
             | "textinputhost"
@@ -5281,7 +5287,40 @@ fn is_background_shell_proc(proc_name: &str) -> bool {
             | "securityhealthsystray"
             | "nvcontainer"
             | "applicationframehost"
-    )
+    ) {
+        return true;
+    }
+    // Filter Windows desktop/taskbar/widget chrome owned by explorer.exe while keeping real
+    // File Explorer folder windows (`CabinetWClass`).
+    if stem == "explorer" {
+        let cls = w.class_name.to_ascii_lowercase();
+        if matches!(
+            cls.as_str(),
+            "progman"
+                | "workerw"
+                | "shell_traywnd"
+                | "shell_secondarytraywnd"
+                | "notifyiconoverflowwindow"
+                | "windows.ui.core.corewindow"
+        ) {
+            return true;
+        }
+        let title = w.title.trim().to_ascii_lowercase();
+        if matches!(
+            title.as_str(),
+            "" | "explorer.exe"
+                | "program manager"
+                | "start"
+                | "taskbar"
+                | "desktop"
+                | "widgets"
+                | "news and interests"
+                | "windows input experience"
+        ) {
+            return true;
+        }
+    }
+    false
 }
 
 fn summarize_quarantined_content(

@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 const MAX_READ_ALOUD_CHARS: usize = 2_400;
@@ -83,9 +83,14 @@ pub struct LocalTtsController {
 }
 
 impl LocalTtsController {
-    /// Creates a platform-native strictly local offline TTS controller, preferring
-    /// Kokoro-82M INT8 ONNX when model files exist under `models_dir` and falling back
-    /// transparently to Windows SAPI 5 COM.
+    /// Creates a platform-native strictly local offline TTS controller.
+    ///
+    /// Engine selection via `VCA_TTS_ENGINE`:
+    /// - default / `""` / `"onecore"` / `"auto"`: fast `WindowsOneCoreBackend` with
+    ///   transparent fallback to Windows SAPI 5 COM
+    /// - `"kokoro"`: opt-in Kokoro-82M INT8 ONNX (if model files exist under `models_dir`),
+    ///   falling back to OneCore and then Windows SAPI 5
+    /// - `"sapi"`: Windows SAPI 5 COM directly
     pub fn new_system_with_models_dir(models_dir: &Path) -> Self {
         Self::with_backend(Arc::new(HybridTtsBackend::new(models_dir)))
     }
@@ -304,11 +309,39 @@ impl TtsBackend for UnavailableTtsBackend {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TtsEngineMode {
+    OneCore,
+    Kokoro,
+    Sapi,
+}
+
+fn parse_tts_engine_mode(raw: &str) -> TtsEngineMode {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "kokoro" => TtsEngineMode::Kokoro,
+        "sapi" => TtsEngineMode::Sapi,
+        _ => TtsEngineMode::OneCore,
+    }
+}
+
+fn configured_tts_engine() -> TtsEngineMode {
+    std::env::var("VCA_TTS_ENGINE")
+        .ok()
+        .map(|s| parse_tts_engine_mode(&s))
+        .unwrap_or(TtsEngineMode::OneCore)
+}
+
+const TIER_KOKORO: u8 = 0;
+const TIER_ONECORE: u8 = 1;
+const TIER_SAPI: u8 = 2;
+
 struct HybridTtsBackend {
     kokoro: Option<crate::speech::kokoro_tts::KokoroTtsBackend>,
-    fallback_active: AtomicBool,
-    warned_fallback: AtomicBool,
-    fallback: OnceLock<Box<dyn TtsBackend>>,
+    onecore: Option<crate::speech::onecore_tts::WindowsOneCoreBackend>,
+    sapi: OnceLock<Box<dyn TtsBackend>>,
+    active_tier: AtomicU8,
+    warned_kokoro_fallback: AtomicBool,
+    warned_onecore_fallback: AtomicBool,
     rate: AtomicI32,
     volume: AtomicU32,
     muted: AtomicBool,
@@ -316,22 +349,54 @@ struct HybridTtsBackend {
 
 impl HybridTtsBackend {
     fn new(models_dir: &Path) -> Self {
-        let kokoro = crate::speech::kokoro_tts::resolve_kokoro_paths(models_dir)
-            .map(crate::speech::kokoro_tts::KokoroTtsBackend::new);
-        let fallback_active = kokoro.is_none();
+        let mode = configured_tts_engine();
+        let (kokoro, onecore, initial_tier) = match mode {
+            TtsEngineMode::Kokoro => {
+                let kokoro = crate::speech::kokoro_tts::resolve_kokoro_paths(models_dir)
+                    .map(crate::speech::kokoro_tts::KokoroTtsBackend::new);
+                let has_kokoro = kokoro.is_some();
+                let onecore = Some(crate::speech::onecore_tts::WindowsOneCoreBackend::new());
+                let tier = if has_kokoro {
+                    TIER_KOKORO
+                } else {
+                    TIER_ONECORE
+                };
+                (kokoro, onecore, tier)
+            }
+            TtsEngineMode::Sapi => (None, None, TIER_SAPI),
+            TtsEngineMode::OneCore => (
+                None,
+                Some(crate::speech::onecore_tts::WindowsOneCoreBackend::new()),
+                TIER_ONECORE,
+            ),
+        };
         Self {
             kokoro,
-            fallback_active: AtomicBool::new(fallback_active),
-            warned_fallback: AtomicBool::new(false),
-            fallback: OnceLock::new(),
+            onecore,
+            sapi: OnceLock::new(),
+            active_tier: AtomicU8::new(initial_tier),
+            warned_kokoro_fallback: AtomicBool::new(false),
+            warned_onecore_fallback: AtomicBool::new(false),
             rate: AtomicI32::new(0),
             volume: AtomicU32::new(DEFAULT_SPEECH_VOLUME),
             muted: AtomicBool::new(false),
         }
     }
 
-    fn fallback_backend(&self) -> &dyn TtsBackend {
-        self.fallback
+    fn apply_saved_settings(&self, backend: &dyn TtsBackend) {
+        let rate = self.rate.load(Ordering::Relaxed);
+        if rate != 0 {
+            let _ = backend.set_rate(rate);
+        }
+        let volume = self.volume.load(Ordering::Relaxed);
+        if volume != DEFAULT_SPEECH_VOLUME {
+            let _ = backend.set_volume(volume);
+        }
+        backend.set_muted(self.muted.load(Ordering::Relaxed));
+    }
+
+    fn sapi_backend(&self) -> &dyn TtsBackend {
+        self.sapi
             .get_or_init(|| {
                 #[cfg(target_os = "windows")]
                 let backend: Box<dyn TtsBackend> =
@@ -340,26 +405,36 @@ impl HybridTtsBackend {
                 let backend: Box<dyn TtsBackend> = Box::new(UnavailableTtsBackend::new(
                     "native Windows SAPI speech synthesis is only available on Windows",
                 ));
-                let rate = self.rate.load(Ordering::Relaxed);
-                if rate != 0 {
-                    let _ = backend.set_rate(rate);
-                }
-                let volume = self.volume.load(Ordering::Relaxed);
-                if volume != DEFAULT_SPEECH_VOLUME {
-                    let _ = backend.set_volume(volume);
-                }
-                backend.set_muted(self.muted.load(Ordering::Relaxed));
+                self.apply_saved_settings(backend.as_ref());
                 backend
             })
             .as_ref()
     }
 
-    fn activate_fallback(&self, reason: &str) {
-        self.fallback_active.store(true, Ordering::Release);
-        if !self.warned_fallback.swap(true, Ordering::AcqRel) {
+    fn fallback_from_kokoro(&self, reason: &str) {
+        let next_tier = if self.onecore.is_some() {
+            TIER_ONECORE
+        } else {
+            TIER_SAPI
+        };
+        self.active_tier.store(next_tier, Ordering::Release);
+        if let Some(ref onecore) = self.onecore {
+            self.apply_saved_settings(onecore);
+        }
+        if !self.warned_kokoro_fallback.swap(true, Ordering::AcqRel) {
             tracing::warn!(
                 reason = %reason,
-                "Kokoro-82M ONNX TTS failed; falling back to Windows SAPI 5"
+                "Kokoro-82M ONNX TTS failed; falling back to Windows OneCore/SAPI"
+            );
+        }
+    }
+
+    fn fallback_from_onecore(&self, reason: &str) {
+        self.active_tier.store(TIER_SAPI, Ordering::Release);
+        if !self.warned_onecore_fallback.swap(true, Ordering::AcqRel) {
+            tracing::warn!(
+                reason = %reason,
+                "Windows OneCore TTS failed; falling back to Windows SAPI 5"
             );
         }
     }
@@ -367,72 +442,126 @@ impl HybridTtsBackend {
 
 impl TtsBackend for HybridTtsBackend {
     fn speak(&self, text: &str) -> Result<(), String> {
-        if !self.fallback_active.load(Ordering::Acquire)
+        if self.active_tier.load(Ordering::Acquire) == TIER_KOKORO
             && let Some(ref kokoro) = self.kokoro
         {
             match kokoro.speak(text) {
                 Ok(()) => return Ok(()),
-                Err(err) => {
-                    self.activate_fallback(&err);
-                }
+                Err(err) => self.fallback_from_kokoro(&err),
             }
         }
-        self.fallback_backend().speak(text)
+        if self.active_tier.load(Ordering::Acquire) == TIER_ONECORE
+            && let Some(ref onecore) = self.onecore
+        {
+            match onecore.speak(text) {
+                Ok(()) => return Ok(()),
+                Err(err) => self.fallback_from_onecore(&err),
+            }
+        }
+        self.sapi_backend().speak(text)
     }
 
     fn stop(&self) -> Result<(), String> {
-        if !self.fallback_active.load(Ordering::Acquire)
-            && let Some(ref kokoro) = self.kokoro
-        {
-            return kokoro.stop();
+        match self.active_tier.load(Ordering::Acquire) {
+            TIER_KOKORO => {
+                if let Some(ref kokoro) = self.kokoro {
+                    return kokoro.stop();
+                }
+            }
+            TIER_ONECORE => {
+                if let Some(ref onecore) = self.onecore {
+                    return onecore.stop();
+                }
+            }
+            _ => {}
         }
-        self.fallback_backend().stop()
+        self.sapi_backend().stop()
     }
 
     fn warm_up(&self) {
-        if !self.fallback_active.load(Ordering::Acquire)
-            && let Some(ref kokoro) = self.kokoro
-        {
-            kokoro.warm_up();
+        match self.active_tier.load(Ordering::Acquire) {
+            TIER_KOKORO => {
+                if let Some(ref kokoro) = self.kokoro {
+                    kokoro.warm_up();
+                }
+            }
+            TIER_ONECORE => {
+                if let Some(ref onecore) = self.onecore {
+                    onecore.warm_up();
+                }
+            }
+            _ => {}
         }
     }
 
     fn pause(&self) -> Result<(), String> {
-        if !self.fallback_active.load(Ordering::Acquire)
-            && let Some(ref kokoro) = self.kokoro
-        {
-            return kokoro.pause();
+        match self.active_tier.load(Ordering::Acquire) {
+            TIER_KOKORO => {
+                if let Some(ref kokoro) = self.kokoro {
+                    return kokoro.pause();
+                }
+            }
+            TIER_ONECORE => {
+                if let Some(ref onecore) = self.onecore {
+                    return onecore.pause();
+                }
+            }
+            _ => {}
         }
-        self.fallback_backend().pause()
+        self.sapi_backend().pause()
     }
 
     fn resume(&self) -> Result<(), String> {
-        if !self.fallback_active.load(Ordering::Acquire)
-            && let Some(ref kokoro) = self.kokoro
-        {
-            return kokoro.resume();
+        match self.active_tier.load(Ordering::Acquire) {
+            TIER_KOKORO => {
+                if let Some(ref kokoro) = self.kokoro {
+                    return kokoro.resume();
+                }
+            }
+            TIER_ONECORE => {
+                if let Some(ref onecore) = self.onecore {
+                    return onecore.resume();
+                }
+            }
+            _ => {}
         }
-        self.fallback_backend().resume()
+        self.sapi_backend().resume()
     }
 
     fn set_rate(&self, rate: i32) -> Result<(), String> {
         self.rate.store(rate, Ordering::Relaxed);
-        if !self.fallback_active.load(Ordering::Acquire)
-            && let Some(ref kokoro) = self.kokoro
-        {
-            return kokoro.set_rate(rate);
+        match self.active_tier.load(Ordering::Acquire) {
+            TIER_KOKORO => {
+                if let Some(ref kokoro) = self.kokoro {
+                    return kokoro.set_rate(rate);
+                }
+            }
+            TIER_ONECORE => {
+                if let Some(ref onecore) = self.onecore {
+                    return onecore.set_rate(rate);
+                }
+            }
+            _ => {}
         }
-        self.fallback_backend().set_rate(rate)
+        self.sapi_backend().set_rate(rate)
     }
 
     fn set_volume(&self, volume: u32) -> Result<(), String> {
         self.volume.store(volume, Ordering::Relaxed);
-        if !self.fallback_active.load(Ordering::Acquire)
-            && let Some(ref kokoro) = self.kokoro
-        {
-            return kokoro.set_volume(volume);
+        match self.active_tier.load(Ordering::Acquire) {
+            TIER_KOKORO => {
+                if let Some(ref kokoro) = self.kokoro {
+                    return kokoro.set_volume(volume);
+                }
+            }
+            TIER_ONECORE => {
+                if let Some(ref onecore) = self.onecore {
+                    return onecore.set_volume(volume);
+                }
+            }
+            _ => {}
         }
-        self.fallback_backend().set_volume(volume)
+        self.sapi_backend().set_volume(volume)
     }
 
     fn set_muted(&self, muted: bool) {
@@ -440,18 +569,29 @@ impl TtsBackend for HybridTtsBackend {
         if let Some(ref kokoro) = self.kokoro {
             kokoro.set_muted(muted);
         }
-        if let Some(fb) = self.fallback.get() {
-            fb.set_muted(muted);
+        if let Some(ref onecore) = self.onecore {
+            onecore.set_muted(muted);
+        }
+        if let Some(sapi) = self.sapi.get() {
+            sapi.set_muted(muted);
         }
     }
 
     fn status(&self) -> TtsStatusSnapshot {
-        if !self.fallback_active.load(Ordering::Acquire)
-            && let Some(ref kokoro) = self.kokoro
-        {
-            return kokoro.status();
+        match self.active_tier.load(Ordering::Acquire) {
+            TIER_KOKORO => {
+                if let Some(ref kokoro) = self.kokoro {
+                    return kokoro.status();
+                }
+            }
+            TIER_ONECORE => {
+                if let Some(ref onecore) = self.onecore {
+                    return onecore.status();
+                }
+            }
+            _ => {}
         }
-        self.fallback_backend().status()
+        self.sapi_backend().status()
     }
 }
 
@@ -1104,6 +1244,18 @@ mod tests {
         let unmuted = tts.speak_feedback("Now speaking feedback.").unwrap();
         assert!(unmuted > 0);
         assert_eq!(backend.spoken.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn parse_tts_engine_mode_defaults_to_onecore_and_supports_overrides() {
+        assert_eq!(parse_tts_engine_mode(""), TtsEngineMode::OneCore);
+        assert_eq!(parse_tts_engine_mode("onecore"), TtsEngineMode::OneCore);
+        assert_eq!(parse_tts_engine_mode("AUTO"), TtsEngineMode::OneCore);
+        assert_eq!(parse_tts_engine_mode("unknown"), TtsEngineMode::OneCore);
+        assert_eq!(parse_tts_engine_mode("kokoro"), TtsEngineMode::Kokoro);
+        assert_eq!(parse_tts_engine_mode("  KoKoRo "), TtsEngineMode::Kokoro);
+        assert_eq!(parse_tts_engine_mode("sapi"), TtsEngineMode::Sapi);
+        assert_eq!(parse_tts_engine_mode("SAPI"), TtsEngineMode::Sapi);
     }
 
     #[test]

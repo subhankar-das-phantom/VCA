@@ -16,7 +16,10 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+const IDLE_STREAM_CLOSE_TIMEOUT: Duration = Duration::from_millis(250);
+const WORKER_IDLE_POLL_INTERVAL: Duration = Duration::from_millis(120);
 
 const KOKORO_SAMPLE_RATE_HZ: u32 = 24_000;
 const KOKORO_SUBDIR: &str = "kokoro-v1.0";
@@ -936,6 +939,7 @@ enum KokoroCmd {
         generation: u64,
         speed: f32,
     },
+    Stop,
     Shutdown,
 }
 
@@ -1027,15 +1031,32 @@ impl KokoroTtsBackend {
                     };
 
                     let mut output_stream: Option<ActiveOutputStream> = None;
+                    let mut idle_since: Option<Instant> = None;
+                    let mut last_stream_generation: u64 = 0;
 
-                    while let Ok(cmd) = cmd_rx.recv() {
-                        match cmd {
-                            KokoroCmd::Shutdown => break,
-                            KokoroCmd::Speak {
+                    loop {
+                        let recv_res = if output_stream.is_some() {
+                            cmd_rx.recv_timeout(WORKER_IDLE_POLL_INTERVAL)
+                        } else {
+                            cmd_rx
+                                .recv()
+                                .map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+                        };
+
+                        match recv_res {
+                            Ok(KokoroCmd::Shutdown)
+                            | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                            Ok(KokoroCmd::Stop) => {
+                                // Release the output device immediately on explicit stop.
+                                output_stream = None;
+                                idle_since = None;
+                                continue;
+                            }
+                            Ok(KokoroCmd::Speak {
                                 text,
                                 generation,
                                 speed,
-                            } => {
+                            }) => {
                                 if state.generation.load(Ordering::Acquire) != generation {
                                     continue;
                                 }
@@ -1070,6 +1091,9 @@ impl KokoroTtsBackend {
                                         }
                                     }
                                 }
+
+                                last_stream_generation = generation;
+                                idle_since = None;
 
                                 let dst_rate = output_stream
                                     .as_ref()
@@ -1130,6 +1154,28 @@ impl KokoroTtsBackend {
                                 if state.generation.load(Ordering::Acquire) == generation {
                                     state.synthesizing.store(false, Ordering::Release);
                                 }
+                            }
+                            Err(mpsc::RecvTimeoutError::Timeout) => {}
+                        }
+
+                        if output_stream.is_some() {
+                            let cur_gen = state.generation.load(Ordering::Acquire);
+                            let synthesizing = state.synthesizing.load(Ordering::Acquire);
+                            let playing = state.playing.load(Ordering::Acquire);
+                            let paused = state.paused.load(Ordering::Acquire);
+                            let queue_empty = state.samples.lock().unwrap().is_empty();
+
+                            if cur_gen != last_stream_generation && queue_empty && !synthesizing {
+                                output_stream = None;
+                                idle_since = None;
+                            } else if !playing && !synthesizing && !paused && queue_empty {
+                                let start = *idle_since.get_or_insert_with(Instant::now);
+                                if start.elapsed() >= IDLE_STREAM_CLOSE_TIMEOUT {
+                                    output_stream = None;
+                                    idle_since = None;
+                                }
+                            } else {
+                                idle_since = None;
                             }
                         }
                     }
@@ -1218,6 +1264,9 @@ impl TtsBackend for KokoroTtsBackend {
         self.state.playing.store(false, Ordering::Release);
         self.state.synthesizing.store(false, Ordering::Release);
         self.state.active_chars.store(0, Ordering::Release);
+        if let Some(Ok(tx)) = self.worker_tx.get() {
+            let _ = tx.send(KokoroCmd::Stop);
+        }
         Ok(())
     }
 
