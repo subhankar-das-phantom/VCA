@@ -837,6 +837,9 @@ where
             &effective_config.speech.models_dir,
         ),
     );
+    if effective_config.speech.enabled && effective_config.speech.preload_on_startup {
+        tts.warm_up_async();
+    }
     session.engine.set_tts(Some(Arc::clone(&tts)));
     let _ = session.load_user_preferences(None);
     if let Some(provider) = reasoning_override {

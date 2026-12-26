@@ -55,9 +55,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SystemParametersInfoW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TrackPopupMenu, TranslateMessage,
     UnregisterClassW, WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DESTROY,
     WM_ERASEBKGND, WM_GETMINMAXINFO, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_PAINT,
-    WM_RBUTTONUP, WM_SIZE,
-    WM_TIMER, WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_POPUP,
+    WM_RBUTTONUP, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 use wry::dpi::{PhysicalPosition, PhysicalSize};
@@ -263,7 +262,9 @@ impl WebViewAppState {
         let title_w = wide("VCA minimized to system tray");
         let t_len = title_w.len().min(nid.szInfoTitle.len().saturating_sub(1));
         nid.szInfoTitle[..t_len].copy_from_slice(&title_w[..t_len]);
-        let body_w = wide("Click the blue VCA mic icon in the taskbar ^ tray (or click the voice pill) to reopen.");
+        let body_w = wide(
+            "Click the blue VCA mic icon in the taskbar ^ tray (or click the voice pill) to reopen.",
+        );
         let b_len = body_w.len().min(nid.szInfo.len().saturating_sub(1));
         nid.szInfo[..b_len].copy_from_slice(&body_w[..b_len]);
         unsafe {

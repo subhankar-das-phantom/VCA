@@ -77,33 +77,46 @@ impl OpenCaptureAttemptError {
             Self::Fatal(mapped)
         }
     }
-
-    fn into_audio_error(self) -> AudioError {
-        match self {
-            Self::Recoverable(err) | Self::Fatal(err) => err,
-        }
-    }
 }
 
-fn attempt_open_with_single_retry<T, F>(
+fn attempt_open_with_retries<T, F>(
     initial_recovery_attempts: u64,
-    retry_delay: Duration,
+    retry_delays: &[Duration],
     mut open_fn: F,
 ) -> Result<T, AudioError>
 where
     F: FnMut(u64) -> Result<T, OpenCaptureAttemptError>,
 {
-    match open_fn(initial_recovery_attempts) {
-        Ok(handle) => Ok(handle),
-        Err(OpenCaptureAttemptError::Fatal(err)) => Err(err),
-        Err(OpenCaptureAttemptError::Recoverable(_)) => {
-            if !retry_delay.is_zero() {
-                std::thread::sleep(retry_delay);
+    let mut attempt = initial_recovery_attempts;
+    let mut idx = 0usize;
+    loop {
+        match open_fn(attempt) {
+            Ok(handle) => return Ok(handle),
+            Err(OpenCaptureAttemptError::Fatal(err)) => return Err(err),
+            Err(OpenCaptureAttemptError::Recoverable(err)) => {
+                let Some(&delay) = retry_delays.get(idx) else {
+                    return Err(err);
+                };
+                if !delay.is_zero() {
+                    std::thread::sleep(delay);
+                }
+                attempt += 1;
+                idx += 1;
             }
-            open_fn(initial_recovery_attempts + 1)
-                .map_err(OpenCaptureAttemptError::into_audio_error)
         }
     }
+}
+
+#[cfg(test)]
+fn attempt_open_with_single_retry<T, F>(
+    initial_recovery_attempts: u64,
+    retry_delay: Duration,
+    open_fn: F,
+) -> Result<T, AudioError>
+where
+    F: FnMut(u64) -> Result<T, OpenCaptureAttemptError>,
+{
+    attempt_open_with_retries(initial_recovery_attempts, &[retry_delay], open_fn)
 }
 
 /// Native CPAL / Windows WASAPI audio capture backend.
@@ -178,8 +191,45 @@ impl CpalAudioCapture {
         recovery_attempts: u64,
     ) -> Result<ActiveAudioCapture, OpenCaptureAttemptError> {
         let host = cpal::default_host();
-        let device = Self::select_input_device(&host, config.preferred_device.as_deref())?;
-        let (stream_cfg, sample_format) = Self::negotiate_stream_config(&device)?;
+        let primary = Self::select_input_device(&host, config.preferred_device.as_deref())?;
+        let mut candidates = vec![primary];
+        if config.preferred_device.is_none()
+            && recovery_attempts > 0
+            && let Ok(all_devs) = host.input_devices()
+        {
+            let primary_name = candidates[0]
+                .description()
+                .ok()
+                .map(|d| d.name().to_string());
+            for dev in all_devs {
+                let name = dev.description().ok().map(|d| d.name().to_string());
+                if name != primary_name {
+                    candidates.push(dev);
+                }
+            }
+        }
+
+        let mut last_err: Option<OpenCaptureAttemptError> = None;
+        for device in candidates {
+            match Self::open_cpal_capture_on_device(&device, config, recovery_attempts) {
+                Ok(cap) => return Ok(cap),
+                Err(OpenCaptureAttemptError::Fatal(err)) => {
+                    return Err(OpenCaptureAttemptError::Fatal(err));
+                }
+                Err(err @ OpenCaptureAttemptError::Recoverable(_)) => {
+                    last_err = Some(err);
+                }
+            }
+        }
+        Err(last_err.unwrap_or(OpenCaptureAttemptError::Fatal(AudioError::NoInputDevice)))
+    }
+
+    fn open_cpal_capture_on_device(
+        device: &Device,
+        config: &AudioConfig,
+        recovery_attempts: u64,
+    ) -> Result<ActiveAudioCapture, OpenCaptureAttemptError> {
+        let (stream_cfg, sample_format) = Self::negotiate_stream_config(device)?;
         let format = AudioFormatSpec {
             sample_rate: stream_cfg.sample_rate,
             channels: stream_cfg.channels,
@@ -214,7 +264,7 @@ impl CpalAudioCapture {
             }
         };
 
-        let stream = build_typed_input_stream(&device, stream_cfg, sample_format, prod, err_cb)?;
+        let stream = build_typed_input_stream(device, stream_cfg, sample_format, prod, err_cb)?;
         stream.play().map_err(OpenCaptureAttemptError::from_cpal)?;
 
         let max_accum_samples = (u64::from(format.sample_rate)
@@ -300,9 +350,13 @@ impl AudioCaptureBackend for CpalAudioCapture {
         &self,
         config: &AudioConfig,
     ) -> Result<Box<dyn ActiveCaptureHandle>, AudioError> {
-        let capture = attempt_open_with_single_retry(0, Duration::from_millis(25), |attempts| {
-            Self::open_cpal_capture_once(config, attempts)
-        })?;
+        // Bluetooth headset connects on Windows trigger brief WASAPI endpoint transitions
+        // (~100-350 ms); retry smoothly before reporting failure.
+        let capture = attempt_open_with_retries(
+            0,
+            &[Duration::from_millis(120), Duration::from_millis(280)],
+            |attempts| Self::open_cpal_capture_once(config, attempts),
+        )?;
         Ok(Box::new(capture))
     }
 
@@ -310,9 +364,11 @@ impl AudioCaptureBackend for CpalAudioCapture {
         &self,
         config: &AudioConfig,
     ) -> Result<Box<dyn ActiveCaptureHandle>, AudioError> {
-        let capture = attempt_open_with_single_retry(1, Duration::from_millis(25), |attempts| {
-            Self::open_cpal_capture_once(config, attempts)
-        })?;
+        let capture = attempt_open_with_retries(
+            1,
+            &[Duration::from_millis(120), Duration::from_millis(280)],
+            |attempts| Self::open_cpal_capture_once(config, attempts),
+        )?;
         Ok(Box::new(capture))
     }
 }
@@ -471,12 +527,40 @@ where
 }
 
 fn is_recoverable_cpal_error(err: &cpal::Error) -> bool {
-    matches!(
+    let msg = err.to_string();
+    if err.kind() == cpal::ErrorKind::PermissionDenied
+        || msg.contains("Access is denied")
+        || msg.contains("-2147024891")
+    {
+        return false;
+    }
+    if matches!(
         err.kind(),
         cpal::ErrorKind::DeviceNotAvailable
             | cpal::ErrorKind::DeviceChanged
             | cpal::ErrorKind::StreamInvalidated
-    )
+            | cpal::ErrorKind::UnsupportedConfig
+    ) {
+        return true;
+    }
+    let lower = msg.to_ascii_lowercase();
+    [
+        "0x88890004", // AUDCLNT_E_DEVICE_INVALIDATED
+        "0x88890008", // AUDCLNT_E_UNSUPPORTED_FORMAT (Bluetooth HFP switch)
+        "0x8889000a", // AUDCLNT_E_DEVICE_IN_USE
+        "0x8889000f", // AUDCLNT_E_ENDPOINT_CREATE_FAILED
+        "0x80070490", // ERROR_NOT_FOUND
+        "-2004287484",
+        "-2004287480",
+        "-2004287478",
+        "-2004287473",
+        "device invalidated",
+        "device_invalidated",
+        "endpoint",
+        "os error",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
 }
 
 fn map_cpal_error(err: cpal::Error) -> AudioError {

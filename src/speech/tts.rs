@@ -70,6 +70,7 @@ pub trait TtsBackend: Send + Sync {
         Ok(())
     }
     fn set_muted(&self, _muted: bool) {}
+    fn warm_up(&self) {}
 }
 
 /// Thread-safe controller managing bounded, offline-only speech synthesis playback.
@@ -102,6 +103,17 @@ impl LocalTtsController {
             volume: AtomicU32::new(DEFAULT_SPEECH_VOLUME),
             muted: AtomicBool::new(false),
         }
+    }
+
+    /// Pre-loads the neural TTS model on a low-overhead background thread so the very first
+    /// spoken response has zero cold-start delay.
+    pub fn warm_up_async(self: &Arc<Self>) {
+        let controller = Arc::clone(self);
+        let _ = std::thread::Builder::new()
+            .name("vca-tts-warmup".to_string())
+            .spawn(move || {
+                controller.backend.warm_up();
+            });
     }
 
     /// Speaks sanitized, bounded text aloud even if passive feedback is muted.
@@ -375,6 +387,14 @@ impl TtsBackend for HybridTtsBackend {
             return kokoro.stop();
         }
         self.fallback_backend().stop()
+    }
+
+    fn warm_up(&self) {
+        if !self.fallback_active.load(Ordering::Acquire)
+            && let Some(ref kokoro) = self.kokoro
+        {
+            kokoro.warm_up();
+        }
     }
 
     fn pause(&self) -> Result<(), String> {

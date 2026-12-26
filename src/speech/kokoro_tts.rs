@@ -8,6 +8,7 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, Stream, StreamConfig};
 use misaki_rs::{G2P, Language};
 use ort::session::Session;
+use ort::session::builder::GraphOptimizationLevel;
 use ort::value::Tensor;
 use std::collections::VecDeque;
 use std::fs::File;
@@ -27,13 +28,14 @@ const FALLBACK_VOICES: &[&str] = &["af_heart", "af_bella", "am_michael"];
 const STYLE_DIM: usize = 256;
 const MAX_RAW_PHONEME_TOKENS: usize = 508;
 const SOFT_PHONEME_CHUNK_CHARS: usize = 400;
+const FIRST_STREAM_CHUNK_CHARS: usize = 65;
 const MAX_STREAM_CHUNK_CHARS: usize = 180;
-const SENTENCE_GAP_MS: u32 = 140;
+const SENTENCE_GAP_MS: u32 = 120;
 const MAX_QUEUED_SAMPLES: usize = 240_000;
 const SILENCE_TRIM_THRESHOLD: f32 = 0.002;
 const SILENCE_PAD_MS: u32 = 20;
 const FADE_MS: u32 = 5;
-const ORT_INTRA_THREADS: usize = 4;
+const ORT_INTRA_THREADS: usize = 6;
 
 /// Resolved local disk paths for Kokoro-82M ONNX weights, voice bank, and ORT DLL.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -513,7 +515,14 @@ pub fn split_sentences_for_streaming(text: &str) -> Vec<String> {
 fn push_bounded_sentence_chunks(sentence: &str, max_chars: usize, out: &mut Vec<String>) {
     let mut remaining = sentence.trim();
     while !remaining.is_empty() {
-        if remaining.chars().count() <= max_chars {
+        // Keep the very first spoken chunk compact (~65 chars) so time-to-first-audio is fast
+        // while subsequent chunks synthesize seamlessly behind playback.
+        let limit = if out.is_empty() {
+            max_chars.min(FIRST_STREAM_CHUNK_CHARS)
+        } else {
+            max_chars
+        };
+        if remaining.chars().count() <= limit {
             out.push(remaining.to_string());
             break;
         }
@@ -521,7 +530,7 @@ fn push_bounded_sentence_chunks(sentence: &str, max_chars: usize, out: &mut Vec<
         let mut last_space = None;
         let mut hard_cut = remaining.len();
         for (idx, (byte_idx, ch)) in remaining.char_indices().enumerate() {
-            if idx >= max_chars {
+            if idx >= limit {
                 hard_cut = byte_idx;
                 break;
             }
@@ -637,11 +646,12 @@ impl KokoroEngine {
         };
         let g2p = G2P::new(lang);
 
-        let builder = Session::builder()
+        let mut builder = Session::builder()
             .map_err(|e| format!("failed to create ORT session builder: {e}"))?
+            .with_optimization_level(GraphOptimizationLevel::Level3)
+            .map_err(|e| format!("failed to set ORT optimization level: {e}"))?
             .with_intra_threads(ORT_INTRA_THREADS)
             .map_err(|e| format!("failed to set ORT intra threads: {e}"))?;
-        let mut builder = builder;
         let session = builder.commit_from_file(&paths.onnx_path).map_err(|e| {
             format!(
                 "failed to load Kokoro ONNX {}: {e}",
@@ -768,6 +778,7 @@ struct AudioPlaybackState {
     volume_pct: AtomicU32,
     playing: AtomicBool,
     synthesizing: AtomicBool,
+    stream_errored: AtomicBool,
     active_chars: AtomicUsize,
     last_error: Mutex<Option<String>>,
 }
@@ -781,15 +792,23 @@ impl AudioPlaybackState {
             volume_pct: AtomicU32::new(100),
             playing: AtomicBool::new(false),
             synthesizing: AtomicBool::new(false),
+            stream_errored: AtomicBool::new(false),
             active_chars: AtomicUsize::new(0),
             last_error: Mutex::new(None),
         }
     }
 }
 
+fn current_default_output_device_name() -> Option<String> {
+    cpal::default_host()
+        .default_output_device()
+        .and_then(|d| d.description().ok().map(|desc| desc.name().to_string()))
+}
+
 struct ActiveOutputStream {
     stream: Stream,
     sample_rate: u32,
+    device_name: String,
 }
 
 impl ActiveOutputStream {
@@ -798,6 +817,11 @@ impl ActiveOutputStream {
         let device = host
             .default_output_device()
             .ok_or_else(|| "no default audio output device available".to_string())?;
+        let device_name = device
+            .description()
+            .ok()
+            .map(|d| d.name().to_string())
+            .unwrap_or_else(|| "default".to_string());
         let supported = device
             .default_output_config()
             .map_err(|e| format!("failed to query default audio output config: {e}"))?;
@@ -808,7 +832,8 @@ impl ActiveOutputStream {
 
         let err_state = Arc::clone(&state);
         let err_cb = move |err: cpal::Error| {
-            tracing::warn!(error = %err, "Kokoro CPAL output stream error");
+            tracing::warn!(error = %err, "Kokoro CPAL output stream error (will reopen on next speak)");
+            err_state.stream_errored.store(true, Ordering::Release);
             *err_state.last_error.lock().unwrap() = Some(format!("audio stream error: {err}"));
         };
 
@@ -863,6 +888,7 @@ impl ActiveOutputStream {
         Ok(Self {
             stream,
             sample_rate,
+            device_name,
         })
     }
 }
@@ -986,7 +1012,10 @@ impl KokoroTtsBackend {
                 .name("vca-tts-kokoro".to_string())
                 .spawn(move || {
                     let mut engine = match KokoroEngine::load(&paths, Some(&req_voice)) {
-                        Ok(eng) => {
+                        Ok(mut eng) => {
+                            // Prime ONNX Runtime CPU kernels with a tiny silent utterance so the
+                            // first real spoken response has zero JIT warm-up lag.
+                            let _ = eng.synthesize_sentence("Hi.", 1.05);
                             let _ = init_tx.send(Ok(eng.voice_name().to_string()));
                             eng
                         }
@@ -1017,7 +1046,15 @@ impl KokoroTtsBackend {
                                     continue;
                                 }
 
-                                if output_stream.is_none() {
+                                let active_out_name = current_default_output_device_name();
+                                let needs_reopen = output_stream.is_none()
+                                    || state.stream_errored.swap(false, Ordering::AcqRel)
+                                    || match (output_stream.as_ref(), active_out_name.as_deref()) {
+                                        (Some(cur), Some(live)) => cur.device_name != live,
+                                        _ => false,
+                                    };
+                                if needs_reopen {
+                                    output_stream = None;
                                     match ActiveOutputStream::open(Arc::clone(&state)) {
                                         Ok(s) => {
                                             *state.last_error.lock().unwrap() = None;
@@ -1143,6 +1180,10 @@ impl Drop for KokoroTtsBackend {
 }
 
 impl TtsBackend for KokoroTtsBackend {
+    fn warm_up(&self) {
+        let _ = self.ensure_worker();
+    }
+
     fn speak(&self, text: &str) -> Result<(), String> {
         let tx = self.ensure_worker()?;
         let generation = self.state.generation.fetch_add(1, Ordering::AcqRel) + 1;
