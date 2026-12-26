@@ -22,7 +22,7 @@ pub fn parse_response_style(raw: &str) -> Result<ResponseStyle> {
 
 /// Editable settings draft synchronized between the Win32 Settings window and `VcaConfig`.
 /// Intentionally exposes NO option to bypass `SafetyPolicy`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SettingsDraft {
     pub push_to_talk: String,
     pub cancel_hotkey: String,

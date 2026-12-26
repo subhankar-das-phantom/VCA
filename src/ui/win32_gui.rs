@@ -4132,7 +4132,7 @@ struct SetupDialogState {
     copied_ok: bool,
 }
 
-fn classify_error_category(msg: &str) -> &'static str {
+pub(crate) fn classify_error_category(msg: &str) -> &'static str {
     let lower = msg.to_ascii_lowercase();
     if lower.contains("timeout") || lower.contains("timed out") {
         "timeout"
@@ -4157,7 +4157,7 @@ fn classify_error_category(msg: &str) -> &'static str {
 
 /// Formats strictly technical diagnostics safe for clipboard sharing.
 /// NEVER includes raw dictated text, transcripts, clipboard contents, credentials, or page text.
-fn format_redacted_diagnostics_copy(snap: &RuntimeSnapshot) -> String {
+pub(crate) fn format_redacted_diagnostics_copy(snap: &RuntimeSnapshot) -> String {
     let d = &snap.diagnostics;
     let vt = &snap.voice_telemetry;
     let p = &snap.privacy;

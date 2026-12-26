@@ -81,6 +81,9 @@ windows = { version = "0.62.2", features = [
 ] }
 # Windows UI Automation wrapper sharing exact windows = 0.62.2 (Apache-2.0)
 uiautomation = "0.25.3"
+# Embedded Windows 11 Edge WebView2 GUI host (zero Node/Electron overhead; Apache-2.0 OR MIT)
+wry = { version = "0.58", default-features = false }
+raw-window-handle = "0.6"
 
 [dev-dependencies]
 tempfile = "3"

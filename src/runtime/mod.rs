@@ -20,7 +20,7 @@ use crate::reasoning::{
     ReasoningProvider, build_reasoning_provider, inspect_ollama_inventory, unload_ollama_model,
 };
 use crate::speech::{SpeechError, SpeechJobOutcome, SpeechPipelineWorker, inspect_models};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -129,7 +129,7 @@ pub struct ErrorEntry {
 }
 
 /// Category of locally discovered model assets surfaced in Diagnostics and UI.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ManagedModelKind {
     Speech,
