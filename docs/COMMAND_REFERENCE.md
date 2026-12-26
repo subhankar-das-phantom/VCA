@@ -72,6 +72,16 @@
 | `Brief mode / Conversational mode / Detailed mode` | Switch assistant response verbosity style. |
 
 > **Additional Parser Alias:** `"Set response style to silent"` / `"Response style silent"` switches response verbosity to `Silent`. `"Silent mode"` mutes spoken voice responses.
+>
+> **Summarization & Open-Context Fast Paths:** British `"summarise"` is normalized automatically alongside `"summarize"`. Direct phrases such as `"What's currently open?"`, `"Summarize this window"`, `"Summarize the currently open notepad"`, and topic-first `"<app> ... summarize that"` resolve deterministically (including when Parakeet captures conversational fillers like `"uh"`/`"um"` or a stray leading `"the "`/`"a "`/`"an "` before `"can you"`/`"please"`/`"summarize"`). Summaries use local Ollama (`summarize_text`) for concise plain-text output instead of reading raw window text aloud.
+
+## Runtime Environment Overrides (Optional)
+
+| Variable | Values | Effect |
+|---|---|---|
+| `VCA_TTS_ENGINE` | `onecore` / `auto` (default), `kokoro`, `sapi` | Selects local offline TTS backend. OneCore (`Windows.Media.SpeechSynthesis`) is default for fast CPU playback; `kokoro` opts into local Kokoro-82M INT8 ONNX (`models/kokoro-v1.0/`); `sapi` selects Windows SAPI 5 COM directly. |
+| `VCA_TTS_VOICE` | Voice display name (e.g., `Microsoft Mark`, `Microsoft Heera`, `af_heart`) | Overrides automatic voice selection for OneCore or Kokoro. |
+| `VCA_UI_BACKEND` | Default: WebView2; `gdi` | Forces the fallback native Win32 GDI interface instead of the embedded Windows 11 Edge WebView2 UI. |
 
 ## Clipboard
 
@@ -109,7 +119,8 @@
 
 - Total entries currently synchronized from `BUILT_IN_COMMAND_CATALOG`: **34** across **8** categories.
 - When adding or modifying built-in commands, update `BUILT_IN_COMMAND_CATALOG` in [src/intent/parser.rs](file:///d:/SIDE%20PROJECTS/VCA/src/intent/parser.rs) first, then keep this file aligned.
-- Automated verification totals for the next-generation release pass (`2026-12-26`, branch `main`, base `e56090b`):
-  - `cargo fmt --all -- --check`: PASS (`exit 0`); `node --check extension\background.js`: PASS (`exit 0`); `cargo clippy --all-targets -j 2 -- -D warnings`: PASS (`0 warnings`).
-  - `cargo test -j 2 -- --test-threads=1`: **531 passed; 0 failed; 17 ignored** across **29 targets** (`vca` lib `348/0/0`, `vca` bin `1/0/0`, `vca_setup` `3/0/0`, `nextgen_assistant_tests` `12/0/0`, `phase3_integration_tests` `18/0/0`, `phase4_integration_tests` `18/0/0`, `speech_tests` `11/0/0`, `windows_integration` `1/0/17`, `Doc-tests vca` `0/0/0`, all other targets green).
-  - Release build (`target/release_check`, built with running PID `13612` untouched): `vca.exe` = **14,391,808 bytes** (`26-12-2026 01:13:51`), `vca_setup.exe` = **852,992 bytes** (`26-12-2026 01:12:29`).
+- Latest verified code state (`2026-12-26`, branch `main`, commit `5c31a15`):
+  - `cargo fmt --all` clean, `cargo clippy --all-targets -j 2 -- -D warnings` clean (`0 warnings`), `cargo test -j 2 --lib intent::parser`: **28 passed; 0 failed; 0 ignored**.
+  - Prior full-suite baseline on `4293b71`: **557 passed; 0 failed; 19 ignored** across **29 targets**.
+  - Release binary rebuilt at [target/release/vca.exe](file:///d:/SIDE%20PROJECTS/VCA/target/release/vca.exe) (**35,875,328 bytes**, `26-12-2026 23:02:12`, smoke test `--smoke-ms 1500` exit `0`).
+  - Next-generation release baseline (`1e19379`, base `e56090b`): **531 passed; 0 failed; 17 ignored** across **29 targets**; `vca_setup.exe` = **852,992 bytes** (`26-12-2026 01:12:29`).

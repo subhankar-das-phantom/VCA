@@ -37,14 +37,15 @@ Verified on `2026-11-29` against `Cargo.lock` (`x86_64-pc-windows-msvc`, `rustc 
 
 ---
 
-## 3. Planned Phase 4–7 Crate Dependencies (Transitive Checks)
+## 3. Additional Phase 4–7 & Post-Next-Gen Crate Dependencies (Verified via `cargo metadata`)
 
-| Phase | Crate | Direct License | Key Transitive Check |
+| Area | Crate | Direct License | Key Transitive Check |
 |---|---|---|---|
-| 4 | `uiautomation` (`0.25.3`) | `Apache-2.0` | Depends on exact `windows 0.62.2` (`MIT OR Apache-2.0`) |
-| 5 | `tokio-tungstenite`, `reqwest` (`default-features = false, features = ["native-tls"]`) | `MIT` / `MIT OR Apache-2.0` | Uses Windows Schannel (`schannel 0.1.30`, `MIT`) — zero `aws-lc-rs`, zero NASM/CMake |
-| 6 | `llama-cpp-2` (or `llama-server` sidecar) | `MIT OR Apache-2.0` | `llama.cpp` upstream is `MIT`; gated behind optional feature/sidecar |
-| 7 | `eframe` / `egui`, `tray-icon` (`default-features = false`) | `MIT OR Apache-2.0` | Turning off `tray-icon` default features avoids Linux `libappindicator` on cross-check |
+| UIA (Phase 4) | `uiautomation` (`0.25.3`) | `Apache-2.0` | Depends on exact `windows 0.62.2` (`MIT OR Apache-2.0`) |
+| CDP / HTTP (Phase 5) | `tokio-tungstenite`, `reqwest` (`default-features = false, features = ["native-tls"]`) | `MIT` / `MIT OR Apache-2.0` | Uses Windows Schannel (`schannel 0.1.30`, `MIT`) — zero `aws-lc-rs`, zero NASM/CMake |
+| WebView2 GUI (`fb82aa1`) | `wry` (`0.58.2`), `webview2-com` (`0.39.1`), `raw-window-handle` (`0.6.2`) | `Apache-2.0 OR MIT` / `MIT` / `MIT OR Apache-2.0 OR Zlib` | Uses system Edge WebView2 runtime on Windows 11 (zero Node/Electron bundled) |
+| Neural TTS G2P (`58b2d9d`) | `misaki-rs` (`0.12.0`, `default-features = false, features = ["silver", "gb"]`) | `MIT` | Pure-Rust English G2P — zero `espeak-ng` / C++ / GPL dependencies |
+| Optional LLM (Phase 6) | `llama-server` sidecar / Ollama HTTP loopback | `MIT` (upstream `llama.cpp`) | External optional runtime; never statically linked into `vca.exe` |
 
 ---
 
@@ -60,9 +61,11 @@ Model weights and inference runtimes are **audited independently** from Rust cra
 | **Parakeet-TDT 0.6B v2** (`~600–670 MB` INT8) | Optional high-accuracy English STT | **CC-BY-4.0** (NVIDIA) | Optional user download; requires attribution (`CC-BY-4.0`) if redistributed, kept separate from VCA binary. |
 | **Parakeet-TDT 0.6B v3** (`~670 MB` INT8) | Optional multilingual STT | **NVIDIA Open Model License** | Optional user download; review upstream NVIDIA Open Model terms before bundling; not bundled in repo. |
 | **Whisper GGML** (`tiny.en`/`base.en`) | Optional fallback baseline | **MIT** (OpenAI) | Not bundled in repo; downloaded once if configured. |
+| **Windows OneCore TTS** (default) | Fast local offline TTS (`Windows.Media.SpeechSynthesis`) | **OS-provided** (Windows 11) | Zero extra downloads; voices such as `Microsoft Mark` / `Microsoft Heera` provided by Windows. |
+| **Kokoro-82M INT8 ONNX** (`models/kokoro-v1.0/`, opt-in via `VCA_TTS_ENGINE=kokoro`) | Optional local neural TTS | **Apache-2.0** (Kokoro-82M) | Optional local user download paired with pure-Rust MIT `misaki-rs` G2P (zero `espeak-ng` / GPL). |
 | **Phase 6 GGUF Small Models** (e.g. FunctionGemma / Qwen / LFM) | Optional ambiguous intent fallback | **Upstream model licenses** (Gemma Terms / Apache-2.0 / LFM License) | Never bundled in binary; optional user download with explicit per-model license display in settings/docs. |
 
 **Quarantined Items (Explicitly Excluded):**
 - `openWakeWord` pre-trained models (`CC BY-NC-SA 4.0` — non-commercial restriction)
-- `piper-tts` / `espeak-ng` / `kokoro-tts` G2P (`GPL-3.0-or-later`)
+- `piper-tts` / `espeak-ng` GPL G2P bindings (`GPL-3.0-or-later`)
 - `PySide6` (`LGPL-3.0`/`GPL`), `nuitka` (`AGPL-3.0`), `Greninja-Personal_Assistant` (unlicensed), `screenpipe` (commercial license)

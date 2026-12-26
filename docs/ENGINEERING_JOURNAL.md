@@ -367,3 +367,25 @@ Resolved the 10 real-world defects captured during the first live testing sessio
 1. Physical `Ctrl+Space` PTT manual UAT checklist (Phases 1–12 / Scenarios A–G in `docs/USER_ACCEPTANCE_TESTING.md`) run against `target\release_check\release\vca.exe`.
 2. Re-run `live_launch_wait_focus_type_and_close_notepad_and_open_folder` and `live_cycle1_desktop_inspection_window_layout_and_runtime_cancel` with at most 1 Notepad window open.
 3. Close the Dec 2 installed copy (PID `13612`) and update the installed binary & native messaging host path when ready.
+
+---
+
+## Post-Next-Gen Real-World Voice, UI, TTS & Bluetooth Fixes (`fe1e140..5c31a15`)
+*Recorded: 2026-12-26 | Branch: `main` | Head: `5c31a15`*
+
+### Commits & Engineering Changes
+- **`fe1e140` — Real Local Ollama Summarization & Numbered Multi-Window Prompts:** Added `ReasoningProvider::summarize_text` (plain-text streaming Ollama inference without `format: "json"`), silent extraction during summarize flows (no raw window read-aloud), and numbered multi-window write clarification prompts.
+- **`76617c7` — Win32 Scroll-Smear Fix:** Switched all 5 `WM_CTLCOLOR` handlers in `src/ui/win32_gui.rs` to `SetBkMode(hdc, OPAQUE)` to eliminate scrolling text smear inside `EDIT` controls.
+- **`fb82aa1` — Embedded Windows 11 Edge WebView2 GUI:** Added `wry 0.58.2` desktop shell (`src/ui/{webview_gui.rs, ipc.rs}`, `assets/ui/{index.html,styles.css,app.js}`) with dark obsidian styling, compact mode, strict CSP (`default-src 'none'`), `32 KiB` typed JSON IPC (`#[serde(deny_unknown_fields)]`), and automatic fallback to Win32 GDI (`VCA_UI_BACKEND=gdi` / `--smoke-ms`).
+- **`95d7c46` — Restored Floating Voice Overlay Pill:** Re-integrated the topmost non-activating `VcaVoiceOverlayPill` equalizer animation into the WebView2 UI host.
+- **`b229141` — Natural Open-Window Summaries & Background Shell Filtering:** Updated `"What's currently open?"` to speak a concise natural summary, filtered background shell processes (`is_background_shell_window`), and routed summarize reasoning fallbacks through `summarize_text`.
+- **`071d6d1` — British `"summarise"`, Async Spoken Feedback & Tray/Pill Restore:** Normalized British `"summarise"`, added deterministic `"summarize <app>"` fast path, moved spoken feedback & `StartListening` `tts.stop()` onto `tokio::task::spawn_blocking`, and wired single-click restore from tray icon (with balloon hint) & voice pill.
+- **`58b2d9d` & `86301dc` — Opt-In Kokoro-82M INT8 ONNX & Bluetooth Hot-Plug Recovery:** Integrated local Kokoro-82M INT8 ONNX with pure-Rust MIT `misaki-rs` G2P (`src/speech/kokoro_tts.rs`, `FIRST_STREAM_CHUNK_CHARS = 65`), expanded `is_recoverable_cpal_error` for Bluetooth WASAPI transition HRESULTs (`0x88890008` `AUDCLNT_E_UNSUPPORTED_FORMAT`) with `120 ms` / `280 ms` retries, and added TTS default output auto-switch.
+- **`4293b71` — Fast Windows 11 OneCore TTS Default, Idle Bluetooth Release & Window Reuse:** Because Kokoro-82M INT8 ran slower than real-time on Ryzen 5 4600G CPU (`RTF > 1.0`, causing 3–5 s pauses after full stops), added **Windows 11 OneCore TTS** (`src/speech/onecore_tts.rs`, `Windows.Media.SpeechSynthesis`, `Microsoft Mark` default — `105.8 ms` for `4.70s` audio) as the default backend while keeping Kokoro opt-in (`VCA_TTS_ENGINE=kokoro`) and SAPI 5 as fallback. Dropped `cpal` output streams immediately on `stop()` or after `150 ms` (OneCore) / `250 ms` (Kokoro) idle so dual-device multipoint Bluetooth headphones release back to phone audio. Reused existing open `antigravity`, `vscode`, `settings`, and `calculator` windows in `OpenApplication`, filtered desktop/taskbar/widget `explorer.exe` chrome, and added `"uh"`/`"um"`/`"umm"`/`"uhh"`/`"erm"` fillers + topic-first `"<app> ... summarize that"` parsing.
+- **`5c31a15` — Stray STT Leading-Word Stripping:** Updated `strip_polite_prefixes` in `src/intent/parser.rs` to strip stray leading `"the "`/`"a "`/`"an "`/`"and "`/`"but "`/`"like "` only when immediately followed by polite/command verbs (`"can you"`, `"please"`, `"summarize"`, `"open"`, `"close"`, `"focus"`, `"read"`, `"what"`, etc.), plus embedded `"can you summarize "` / `"please summarize "` handling so `"The can you summarize the currently open notepad?"` resolves deterministically without invoking Ollama.
+
+### Verification Results
+- On `4293b71`: full suite **557 passed; 0 failed; 19 ignored** across **29 targets**.
+- On `5c31a15`: `cargo fmt --all` clean, `cargo clippy --all-targets -j 2 -- -D warnings` clean (`0 warnings`), `cargo test -j 2 --lib intent::parser` **28 passed; 0 failed; 0 ignored**, release binary rebuilt at `target/release/vca.exe` (**35,875,328 bytes**, `26-12-2026 23:02:12`), and `--smoke-ms 1500` exited `0`.
+- Reclaimed `85.6 GB` on `D:` by removing stale `target/debug` and `target/release_check` build caches.
+- Note: Old Dec 2 installed copy at `C:\Users\subha\AppData\Local\Programs\VCA\vca.exe` remains referenced by Chrome's Native Messaging manifest until reinstalled.

@@ -2,15 +2,20 @@
 
 ## 1. Architecture & Threading Model
 
-VCA Phase 7 implements a native Windows 11 desktop application using Rust + direct Win32/GDI/Shell/DWM APIs (`windows = "0.62.2"`). No Electron, Tauri, WebView2, or Python GUI dependencies are introduced. Both `vca.exe` and `vca_setup.exe` compile with `#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]` plus `AttachConsole(ATTACH_PARENT_PROCESS)` so launching VCA from Explorer, Start Menu, or a shortcut never flashes a console/PowerShell window, while piped or terminal CLI subcommands continue writing to stdout/stderr.
+VCA ships a dual-backend Windows 11 desktop shell with zero Electron, Tauri, Node.js, or Python dependencies. Both `vca.exe` and `vca_setup.exe` compile with `#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]` plus `AttachConsole(ATTACH_PARENT_PROCESS)` so launching VCA from Explorer, Start Menu, or a shortcut never flashes a console/PowerShell window, while piped or terminal CLI subcommands continue writing to stdout/stderr.
+
+- **Default UI — Embedded Windows 11 Edge WebView2 (`src/ui/webview_gui.rs`, `src/ui/ipc.rs`, `assets/ui/{index.html,styles.css,app.js}`):** Powered by `wry = "0.58"` (`default-features = false`) using the system Edge WebView2 runtime with a dark obsidian design, compact command-bar toggle, strict Content-Security-Policy (`default-src 'none'`), and typed JSON IPC (`MAX_INBOUND_IPC_BYTES = 32_768`, `#[serde(deny_unknown_fields)]`, plus explicit per-variant key validation).
+- **Automatic Fallback UI — Native Win32/GDI (`src/ui/win32_gui.rs`):** Direct Win32/GDI/Shell/DWM UI (`windows = "0.62.2"`). Used automatically if WebView2 initialization fails, when `--smoke-ms` is passed for automated smoke verification, or when `VCA_UI_BACKEND=gdi` is set. All `WM_CTLCOLOR` handlers use `OPAQUE` background mode (`76617c7`) to prevent scroll-smear artifacts in `EDIT` controls.
+- **Floating Voice Overlay Pill & Single-Click Restore:** Both UI backends keep the topmost non-activating `VcaVoiceOverlayPill` waveform equalizer (`WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`, `SW_SHOWNOACTIVATE`) active during listening/recognizing without stealing focus, and support single-click restore from both the system tray icon (with tray balloon hint) and the floating pill (`95d7c46`, `071d6d1`).
 
 ```
 ┌──────────────────────────────────────────────────────────┐
-│ Dedicated Win32 UI Thread (src/ui/win32_gui.rs)          │
-│ - GetMessageW / TranslateMessage / DispatchMessageW      │
-│ - Main Window, Settings Dialog, Confirmation Modal       │
-│ - Setup/Diagnostics Window, System Tray (Shell_NotifyIconW) │
-│ - Zero blocking STT / LLM / UIA / CDP calls              │
+│ Dedicated UI Thread                                      │
+│ - Default: WebView2 (`webview_gui.rs` + `ipc.rs`)        │
+│ - Fallback: Win32 GDI (`win32_gui.rs`)                   │
+│ - Main Window, Compact Mode, Settings, Confirmation      │
+│ - Voice Overlay Pill, System Tray (`Shell_NotifyIconW`)  │
+│ - Zero blocking STT / TTS / LLM / UIA / CDP calls        │
 └──────────────▲───────────────────────────┬───────────────┘
    PostMessageW│ (WM_VCA_RUNTIME_EVENT)    │ mpsc::channel(64)
    + Snapshot  │                           ▼ (bounded RuntimeCommand)
@@ -19,6 +24,7 @@ VCA Phase 7 implements a native Windows 11 desktop application using Rust + dire
 │ - Shared by CLI (`vca listen`) and Desktop GUI (`vca gui`)│
 │ - VoicePipelineCoordinator, VcaSession, SafetyPolicy     │
 │ - SpeechPipelineWorker thread, WindowsHotkeyListener     │
+│ - LocalTtsController (OneCore default / Kokoro / SAPI 5) │
 │ - ExecutionEngine, COM STA UIA Worker, BrowserController │
 │ - Optional ReasoningProvider (Ollama / llama-server)     │
 └──────────────────────────────────────────────────────────┘
@@ -105,6 +111,7 @@ Editable controls persisted atomically to `config/local.toml` (when running in r
 ## 7. Verification Scope
 
 Verified in `tests/phase7_runtime_ui_tests.rs`, `src/intent/parser.rs`, and `src/ui/settings.rs` (`414 passed, 0 failed, 10 ignored` full `cargo test -j 2`):
+- Non-blocking async spoken feedback: `VcaRuntime` offloads both TTS playback (`speak_runtime_feedback`) and `StartListening` `tts.stop()` onto `tokio::task::spawn_blocking` (`071d6d1`) so audio/UI loops never stall.
 - Real Win32 HWND + GDI + tray + overlay pill startup and timed clean shutdown (`headless_smoke_ms`) integrated with `VcaRuntimeHandle`.
 - Voice cycle parity (`StartListening` -> `StopListening` -> `Completed`), stale overlay caption reset across turns, audio overflow handling, microphone disconnect/reconnect recovery, STT failure recovery, and offline deterministic execution without Ollama.
 - Non-blocking async model loading/activation & offload transitions (`phase7_model_offload_and_switch_updates_diagnostics`), empty-`model_path` Ollama adoption (`phase7_empty_gguf_path_adopts_loaded_ollama_without_crashing`), strict `(workflow_id, generation)` confirmation enforcement, negative confirmation rejection, bounded queue backpressure (`COMMAND_CHANNEL_CAPACITY = 64`), and `SettingsDraft` validation/persistence.
