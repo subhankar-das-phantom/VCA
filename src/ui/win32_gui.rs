@@ -26,7 +26,7 @@ use windows::Win32::Graphics::Gdi::{
     CreateSolidBrush, DEFAULT_CHARSET, DEFAULT_PITCH, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
     DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, Ellipse,
     EndPaint, FW_BOLD, FW_NORMAL, FW_SEMIBOLD, FillRect, HBRUSH, HDC, HFONT, HGDIOBJ,
-    InvalidateRect, LineTo, MoveToEx, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, RoundRect,
+    InvalidateRect, LineTo, MoveToEx, OPAQUE, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, RoundRect,
     SRCCOPY, SelectObject, SetBkColor, SetBkMode, SetTextColor, SetWindowRgn, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -2042,7 +2042,7 @@ unsafe extern "system" fn main_wnd_proc(
             let hdc = HDC(wparam.0 as *mut _);
             let ctrl = HWND(lparam.0 as *mut _);
             unsafe {
-                SetBkMode(hdc, TRANSPARENT);
+                SetBkMode(hdc, OPAQUE);
                 if ctrl == st.controls.edit_command {
                     SetBkColor(hdc, CLR_INPUT);
                     SetTextColor(hdc, CLR_TEXT);
@@ -3103,7 +3103,7 @@ unsafe extern "system" fn confirm_wnd_proc(
         WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT => {
             let hdc = HDC(wparam.0 as *mut _);
             unsafe {
-                SetBkMode(hdc, TRANSPARENT);
+                SetBkMode(hdc, OPAQUE);
                 if msg == WM_CTLCOLOREDIT {
                     SetBkColor(hdc, CLR_SURFACE);
                     SetTextColor(hdc, CLR_TEXT);
@@ -3639,7 +3639,7 @@ unsafe extern "system" fn settings_wnd_proc(
         WM_CTLCOLORSTATIC | WM_CTLCOLORBTN | WM_CTLCOLOREDIT => {
             let hdc = HDC(wparam.0 as *mut _);
             unsafe {
-                SetBkMode(hdc, TRANSPARENT);
+                SetBkMode(hdc, OPAQUE);
                 if msg == WM_CTLCOLOREDIT {
                     SetBkColor(hdc, CLR_INPUT);
                     SetTextColor(hdc, CLR_TEXT);
@@ -4054,7 +4054,7 @@ unsafe extern "system" fn commands_wnd_proc(
             let search =
                 unsafe { GetDlgItem(Some(hwnd), ID_CMD_SEARCH as i32).unwrap_or_default() };
             unsafe {
-                SetBkMode(hdc, TRANSPARENT);
+                SetBkMode(hdc, OPAQUE);
                 if ctrl == search {
                     SetBkColor(hdc, CLR_INPUT);
                     SetTextColor(hdc, CLR_TEXT);
@@ -4505,7 +4505,7 @@ unsafe extern "system" fn setup_wnd_proc(
         WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT => {
             let hdc = HDC(wparam.0 as *mut _);
             unsafe {
-                SetBkMode(hdc, TRANSPARENT);
+                SetBkMode(hdc, OPAQUE);
                 SetBkColor(hdc, CLR_SURFACE);
                 SetTextColor(hdc, CLR_TEXT_BODY);
             }
