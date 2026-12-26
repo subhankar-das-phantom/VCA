@@ -4068,7 +4068,34 @@ pub fn is_summarize_utterance(raw: &str) -> bool {
     ) {
         return true;
     }
-    norm.starts_with("summarize ")
+    if norm.starts_with("summarize ") {
+        return true;
+    }
+    // Also recognize conversational multi-clause summarize requests (e.g.
+    // "Uh currently antigravity is open, can you summarize this?"), while excluding
+    // explicit "summarize it in <app>" / "summarize this in <app>" write flows.
+    if norm.contains("summarize it in ") || norm.contains("summarize this in ") {
+        return false;
+    }
+    const CONVERSATIONAL_PHRASES: &[&str] = &[
+        "summarize this",
+        "summarize that",
+        "summarize it",
+        "summarize the window",
+        "summarize this window",
+        "summarize active window",
+        "summarize the active window",
+        "summarize current window",
+        "summarize this page",
+        "summarize the page",
+        "summarize current page",
+        "summarize my screen",
+        "summarize the screen",
+        "summarize this document",
+        "summarize the document",
+        "give me a summary",
+    ];
+    CONVERSATIONAL_PHRASES.iter().any(|p| norm.contains(p))
 }
 
 /// Normalizes common local-STT phonetic mishearings of AI destination names
@@ -4082,6 +4109,8 @@ pub fn normalize_command_stt_aliases(raw: &str) -> String {
         ("jammy-night", "gemini"),
         ("jammy night", "gemini"),
         ("jemini", "gemini"),
+        ("ante gravity", "antigravity"),
+        ("anti gravity", "antigravity"),
         ("chat gee pee tee", "chatgpt"),
         ("chat jee pee tee", "chatgpt"),
         ("charger pretty", "chatgpt"),

@@ -1061,7 +1061,18 @@ impl<P: PlatformAutomation> VcaSession<P> {
                 }
 
                 // Stage: WorkflowCoordinator + ExecutionEngine (handles RequiresConfirmation & pinning).
-                Some(Ok(self
+                let is_summarize_fallback =
+                    crate::intent::parser::is_summarize_utterance(utterance)
+                        && resolved_actions.iter().any(|a| {
+                            matches!(
+                                a,
+                                ActionKind::ReadActiveWindow { .. } | ActionKind::ReadPage { .. }
+                            )
+                        });
+                if is_summarize_fallback {
+                    self.engine.set_suppress_read_tts(true);
+                }
+                let mut report = self
                     .execute_planned_workflow_with_pinned(
                         task_id,
                         utterance,
@@ -1069,7 +1080,16 @@ impl<P: PlatformAutomation> VcaSession<P> {
                         false,
                         None,
                     )
-                    .await))
+                    .await;
+                self.engine.set_suppress_read_tts(false);
+                if is_summarize_fallback {
+                    let low = utterance.to_ascii_lowercase();
+                    let concise =
+                        low.contains("shorter") || low.contains("brief") || low.contains("concise");
+                    self.finalize_summary_outcome_if_needed(&mut report, task_id, concise)
+                        .await;
+                }
+                Some(Ok(report))
             }
         }
     }

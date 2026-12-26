@@ -2666,13 +2666,14 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                 let is_non_vca = |w: &WindowInfo| {
                     w.pid != own_pid
                         && !crate::interaction::coordinator::is_vca_process(&w.process_name)
+                        && !is_background_shell_proc(&w.process_name)
                 };
                 let visible_user_windows: Vec<WindowInfo> = windows
                     .into_iter()
                     .filter(|w| w.is_visible && !w.title.trim().is_empty() && is_non_vca(w))
                     .collect();
 
-                let label_for_window = |w: &WindowInfo| -> String {
+                let app_label_for_window = |w: &WindowInfo| -> String {
                     let app_name = registry
                         .apps()
                         .find(|a| a.to_window_query(None).matches(w))
@@ -2683,59 +2684,87 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                                 .or_else(|| w.process_name.strip_suffix(".EXE"))
                                 .unwrap_or(&w.process_name)
                         });
-                    let title = w.title.trim();
-                    let title_lower = title.to_ascii_lowercase();
+                    let title_lower = w.title.trim().to_ascii_lowercase();
                     if title_lower.contains("inprivate") {
                         format!("{app_name} (InPrivate)")
                     } else if title_lower.contains("incognito") {
                         format!("{app_name} (Incognito)")
-                    } else if title.eq_ignore_ascii_case(app_name) {
-                        app_name.to_string()
                     } else {
-                        format!("{app_name} ('{title}')")
+                        app_name.to_string()
+                    }
+                };
+
+                let join_natural = |items: &[String]| -> String {
+                    match items.len() {
+                        0 => String::new(),
+                        1 => items[0].clone(),
+                        2 => format!("{} and {}", items[0], items[1]),
+                        _ => {
+                            let head = items[..items.len() - 1].join(", ");
+                            format!("{head}, and {}", items[items.len() - 1])
+                        }
                     }
                 };
 
                 let mut summary_parts = Vec::new();
                 let active_hwnd = match fg {
                     Some(ref w) if is_non_vca(w) => {
-                        summary_parts.push(format!("Active window: {}", label_for_window(w)));
+                        summary_parts
+                            .push(format!("You're currently in {}.", app_label_for_window(w)));
                         Some(w.hwnd)
                     }
                     Some(_) => {
                         if let Some(top) = visible_user_windows.iter().find(|w| !w.is_minimized) {
                             summary_parts.push(format!(
-                                "Active target behind VCA: {}",
-                                label_for_window(top)
+                                "You're currently in {}.",
+                                app_label_for_window(top)
                             ));
                             Some(top.hwnd)
                         } else {
-                            summary_parts.push(
-                                "Active window: VCA (no other user window is open)".to_string(),
-                            );
+                            summary_parts.push("Only VCA is open right now.".to_string());
                             None
                         }
                     }
                     None => {
                         if let Some(top) = visible_user_windows.iter().find(|w| !w.is_minimized) {
-                            summary_parts
-                                .push(format!("Top open window: {}", label_for_window(top)));
+                            summary_parts.push(format!(
+                                "The top open window is {}.",
+                                app_label_for_window(top)
+                            ));
                             Some(top.hwnd)
                         } else {
-                            summary_parts.push("No active desktop window found".to_string());
+                            summary_parts.push("No active desktop window is open.".to_string());
                             None
                         }
                     }
                 };
 
-                let others: Vec<String> = visible_user_windows
+                // Group other open windows cleanly by app label (preserving order + Incognito/InPrivate tags).
+                let mut grouped: Vec<(String, usize)> = Vec::new();
+                for w in visible_user_windows
                     .iter()
                     .filter(|w| Some(w.hwnd) != active_hwnd && !w.is_minimized)
+                {
+                    let label = app_label_for_window(w);
+                    if let Some((_, count)) = grouped.iter_mut().find(|(l, _)| *l == label) {
+                        *count += 1;
+                    } else {
+                        grouped.push((label, 1));
+                    }
+                }
+                let formatted_others: Vec<String> = grouped
+                    .into_iter()
                     .take(5)
-                    .map(label_for_window)
+                    .map(|(label, count)| {
+                        if count == 1 {
+                            label
+                        } else {
+                            format!("{count} {label} windows")
+                        }
+                    })
                     .collect();
-                if !others.is_empty() {
-                    summary_parts.push(format!("Other open windows: {}", others.join(", ")));
+                if !formatted_others.is_empty() {
+                    summary_parts.push(format!("Also open: {}.", join_natural(&formatted_others)));
                 }
 
                 if let Some(ref bc) = self.browser
@@ -2745,20 +2774,21 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
                 {
                     let tab_title = ident.title.trim();
                     if !tab_title.is_empty() {
-                        summary_parts.push(format!("Connected Chrome tab: '{tab_title}'"));
+                        summary_parts.push(format!("Active Chrome tab: {tab_title}."));
                     }
                 }
 
+                let message = summary_parts.join(" ");
+                let mut detail = format!(
+                    "enumerated {} visible user window(s)",
+                    visible_user_windows.len()
+                );
+                if let Some(Ok(spoken_chars)) = self.speak_summary_text(&message) {
+                    detail.push_str(&format!("; spoke {spoken_chars} chars aloud"));
+                }
+
                 record.timestamps.native_api_returned_at = Some(Instant::now());
-                Ok((
-                    summary_parts.join(". "),
-                    VerificationStatus::Verified {
-                        detail: format!(
-                            "enumerated {} visible user window(s)",
-                            visible_user_windows.len()
-                        ),
-                    },
-                ))
+                Ok((message, VerificationStatus::Verified { detail }))
             }
 
             ActionKind::ManageWindow { app_id, layout } => {
@@ -4949,7 +4979,9 @@ impl<P: PlatformAutomation> ExecutionEngine<P> {
     ) -> Result<WindowInfo, AutomationError> {
         let own_pid = std::process::id();
         let is_non_vca = |w: &WindowInfo| {
-            w.pid != own_pid && !crate::interaction::coordinator::is_vca_process(&w.process_name)
+            w.pid != own_pid
+                && !crate::interaction::coordinator::is_vca_process(&w.process_name)
+                && !is_background_shell_proc(&w.process_name)
         };
 
         if let Some(fg) = self.platform.foreground_window()?
@@ -5230,6 +5262,26 @@ fn safe_readable_lines_from_quarantined(quarantined: &QuarantinedText) -> Vec<St
             }
         })
         .collect()
+}
+
+fn is_background_shell_proc(proc_name: &str) -> bool {
+    let lower = proc_name.to_ascii_lowercase();
+    let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
+    matches!(
+        stem,
+        "wdadesktopservice"
+            | "textinputhost"
+            | "shellexperiencehost"
+            | "searchhost"
+            | "startmenuexperiencehost"
+            | "lockapp"
+            | "widgets"
+            | "widgetservice"
+            | "systemsettingsbroker"
+            | "securityhealthsystray"
+            | "nvcontainer"
+            | "applicationframehost"
+    )
 }
 
 fn summarize_quarantined_content(
@@ -8214,5 +8266,165 @@ mod tests {
         let spoken = recording_tts.spoken.lock().unwrap();
         assert_eq!(spoken.len(), 2);
         assert!(spoken[1].contains("First line of document content."));
+    }
+
+    #[tokio::test]
+    async fn inspect_open_context_groups_windows_filters_shell_and_speaks_summary() {
+        use crate::speech::{LocalTtsController, TtsBackend, TtsStatusSnapshot};
+        use std::sync::Mutex as StdMutex;
+        struct MultiWindowPlatform(Vec<WindowInfo>);
+        impl PlatformAutomation for MultiWindowPlatform {
+            fn capabilities(&self) -> PlatformCapabilities {
+                PlatformCapabilities {
+                    platform_name: "mock",
+                    can_launch_apps: false,
+                    can_enumerate_windows: true,
+                    can_focus_windows: true,
+                    can_inject_input: false,
+                    can_read_accessibility_tree: false,
+                    can_capture_global_ptt: false,
+                    notes: "",
+                }
+            }
+            fn launch_application(
+                &self,
+                _p: &Path,
+                _args: &[String],
+            ) -> Result<LaunchResult, AutomationError> {
+                unreachable!()
+            }
+            fn open_folder(&self, _p: &Path) -> Result<(), AutomationError> {
+                Ok(())
+            }
+            fn open_file(&self, _p: &Path) -> Result<(), AutomationError> {
+                Ok(())
+            }
+            fn enumerate_windows(&self) -> Result<Vec<WindowInfo>, AutomationError> {
+                Ok(self.0.clone())
+            }
+            fn foreground_window(&self) -> Result<Option<WindowInfo>, AutomationError> {
+                Ok(self.0.first().cloned())
+            }
+            fn focus_window(&self, _h: isize) -> Result<WindowInfo, AutomationError> {
+                Ok(self.0[0].clone())
+            }
+            fn close_window(&self, _h: isize) -> Result<(), AutomationError> {
+                Ok(())
+            }
+            fn type_text(&self, _t: &str, _e: Option<&WindowQuery>) -> Result<(), AutomationError> {
+                Ok(())
+            }
+            fn press_key(
+                &self,
+                _k: &KeyChord,
+                _e: Option<&WindowQuery>,
+            ) -> Result<(), AutomationError> {
+                Ok(())
+            }
+        }
+        struct SpeakRecorder(StdMutex<Vec<String>>);
+        impl TtsBackend for SpeakRecorder {
+            fn speak(&self, text: &str) -> Result<(), String> {
+                self.0.lock().unwrap().push(text.to_string());
+                Ok(())
+            }
+            fn stop(&self) -> Result<(), String> {
+                Ok(())
+            }
+            fn pause(&self) -> Result<(), String> {
+                Ok(())
+            }
+            fn resume(&self) -> Result<(), String> {
+                Ok(())
+            }
+            fn status(&self) -> TtsStatusSnapshot {
+                TtsStatusSnapshot::default()
+            }
+        }
+
+        let platform = Arc::new(MultiWindowPlatform(vec![
+            WindowInfo {
+                hwnd: 1,
+                pid: 101,
+                process_name: "Antigravity IDE.exe".to_string(),
+                exe_path: None,
+                title: "VCA - Antigravity IDE - guide.md".to_string(),
+                class_name: "Chrome_WidgetWin_1".to_string(),
+                is_visible: true,
+                is_minimized: false,
+                is_elevated: false,
+            },
+            WindowInfo {
+                hwnd: 2,
+                pid: 102,
+                process_name: "WDADesktopService.exe".to_string(),
+                exe_path: None,
+                title: "Background Service".to_string(),
+                class_name: "Hidden".to_string(),
+                is_visible: true,
+                is_minimized: false,
+                is_elevated: false,
+            },
+            WindowInfo {
+                hwnd: 3,
+                pid: 103,
+                process_name: "chrome.exe".to_string(),
+                exe_path: None,
+                title: "Portfolio - Google Chrome".to_string(),
+                class_name: "Chrome_WidgetWin_1".to_string(),
+                is_visible: true,
+                is_minimized: false,
+                is_elevated: false,
+            },
+            WindowInfo {
+                hwnd: 4,
+                pid: 104,
+                process_name: "notepad.exe".to_string(),
+                exe_path: None,
+                title: "*FAQ.md - Notepad".to_string(),
+                class_name: "Notepad".to_string(),
+                is_visible: true,
+                is_minimized: false,
+                is_elevated: false,
+            },
+            WindowInfo {
+                hwnd: 5,
+                pid: 105,
+                process_name: "notepad.exe".to_string(),
+                exe_path: None,
+                title: "Untitled - Notepad".to_string(),
+                class_name: "Notepad".to_string(),
+                is_visible: true,
+                is_minimized: false,
+                is_elevated: false,
+            },
+        ]));
+        let rec = Arc::new(SpeakRecorder(StdMutex::new(Vec::new())));
+        let tts = Arc::new(LocalTtsController::with_backend(Arc::clone(&rec) as _));
+        let engine =
+            ExecutionEngine::new(platform, GeneralConfig::default(), SafetyConfig::default())
+                .with_tts(tts);
+        let reg = ApplicationRegistry::default();
+        let cancel = CancellationController::new();
+        let tok = cancel.begin_task(None);
+
+        let report = engine
+            .execute_plan(
+                TaskId(720),
+                vec![ActionKind::InspectOpenContext],
+                &reg,
+                &cancel,
+                &tok,
+            )
+            .await;
+        assert!(report.outcomes[0].is_completed());
+        let msg = &report.outcomes[0].message;
+        assert!(msg.starts_with("You're currently in "), "msg={msg}");
+        assert!(!msg.contains("WDADesktopService"), "msg={msg}");
+        assert!(!msg.contains("FAQ.md"), "msg={msg}");
+        assert!(msg.contains("2 notepad windows"), "msg={msg}");
+        let spoken = rec.0.lock().unwrap();
+        assert_eq!(spoken.len(), 1);
+        assert_eq!(spoken[0], *msg);
     }
 }
