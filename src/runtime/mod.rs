@@ -1260,7 +1260,10 @@ where
 
                 other if coord.is_none() => {
                     if matches!(other, RuntimeCommand::StartListening) {
-                        let _ = tts.stop();
+                        let tts_stop = Arc::clone(&tts);
+                        drop(tokio::task::spawn_blocking(move || {
+                            let _ = tts_stop.stop();
+                        }));
                         let _ = cancellation.cancel_active("interrupted by push-to-talk");
                         if let Some((_, handle)) = pending_stt.take() {
                             handle.abort();
@@ -1279,7 +1282,10 @@ where
                 }
 
                 RuntimeCommand::StartListening => {
-                    let _ = tts.stop();
+                    let tts_stop = Arc::clone(&tts);
+                    drop(tokio::task::spawn_blocking(move || {
+                        let _ = tts_stop.stop();
+                    }));
                     if let Some((_, old)) = pending_stt.take() {
                         old.abort();
                     }
@@ -2079,7 +2085,14 @@ fn apply_utterance_result<P: PlatformAutomation>(
         emit_event(
             events_tx,
             wake_ref,
-            RuntimeEvent::ConfirmationRequired(conf),
+            RuntimeEvent::ConfirmationRequired(conf.clone()),
+        );
+        speak_runtime_feedback(
+            session,
+            &format!(
+                "Confirmation needed: {}. Approve or cancel.",
+                conf.proposed_action
+            ),
         );
         return;
     }
@@ -2126,9 +2139,10 @@ fn apply_utterance_result<P: PlatformAutomation>(
                 wake_ref,
                 RuntimeEvent::ErrorReported {
                     source: "safety".into(),
-                    message: reason,
+                    message: reason.clone(),
                 },
             );
+            speak_runtime_feedback(session, &format!("Blocked: {reason}"));
         }
         Ok(report) if report.is_timed_out() => {
             let err = report
@@ -2151,9 +2165,10 @@ fn apply_utterance_result<P: PlatformAutomation>(
                 wake_ref,
                 RuntimeEvent::ErrorReported {
                     source: "execution".into(),
-                    message: err,
+                    message: err.clone(),
                 },
             );
+            speak_runtime_feedback(session, &format!("Timed out: {err}"));
         }
         Ok(report) => {
             let failed_outcome = report
@@ -2183,6 +2198,7 @@ fn apply_utterance_result<P: PlatformAutomation>(
                     wake_ref,
                     RuntimeEvent::StateUpdated(RuntimePhase::WaitingForClarification),
                 );
+                speak_runtime_feedback(session, &prompt_detail);
             } else if let Some(err) = failed_msg {
                 let stage = failed_outcome
                     .map(|o| classify_failed_pipeline_stage(o, &err))
@@ -2201,20 +2217,39 @@ fn apply_utterance_result<P: PlatformAutomation>(
                     wake_ref,
                     RuntimeEvent::ErrorReported {
                         source: "execution".into(),
-                        message: err,
+                        message: err.clone(),
                     },
                 );
+                speak_runtime_feedback(session, &err);
             } else {
-                let summary = report
-                    .outcomes
-                    .last()
+                let last_outcome = report.outcomes.last();
+                let summary = last_outcome
                     .map(|o| o.message.clone())
                     .unwrap_or_else(|| "Completed".to_string());
-                let verified_ok = report.outcomes.last().is_some_and(|o| {
+                let verified_ok = last_outcome.is_some_and(|o| {
                     matches!(
                         o.record.verification,
                         crate::execution::VerificationStatus::Verified { .. }
                     )
+                });
+                let already_spoke = last_outcome.is_some_and(|o| {
+                    matches!(
+                        o.record.kind,
+                        ActionKind::ReadActiveWindow { .. }
+                            | ActionKind::ReadAloud { .. }
+                            | ActionKind::InspectOpenContext
+                            | ActionKind::ReportContextSummary { .. }
+                            | ActionKind::ControlReadAloud { .. }
+                            | ActionKind::CancelTask { .. }
+                            | ActionKind::EnterDictation { .. }
+                            | ActionKind::DictationEdit { .. }
+                            | ActionKind::TypeText { .. }
+                    ) || match &o.record.verification {
+                        crate::execution::VerificationStatus::Verified { detail } => {
+                            detail.contains("spoke ") || detail.contains("speaking ")
+                        }
+                        _ => false,
+                    }
                 });
                 s.pipeline_stage = if verified_ok {
                     "STT OK -> Intent OK -> Executed -> Verified".to_string()
@@ -2233,6 +2268,9 @@ fn apply_utterance_result<P: PlatformAutomation>(
                     wake_ref,
                     RuntimeEvent::StateUpdated(RuntimePhase::Completed),
                 );
+                if !already_spoke {
+                    speak_runtime_feedback(session, &summary);
+                }
             }
         }
         Err(err) => {
@@ -2253,6 +2291,7 @@ fn apply_utterance_result<P: PlatformAutomation>(
                     wake_ref,
                     RuntimeEvent::StateUpdated(RuntimePhase::WaitingForClarification),
                 );
+                speak_runtime_feedback(session, &err);
                 return;
             }
             s.pipeline_stage = "STT OK -> Intent/Target Resolution Failed".to_string();
@@ -2269,11 +2308,51 @@ fn apply_utterance_result<P: PlatformAutomation>(
                 wake_ref,
                 RuntimeEvent::ErrorReported {
                     source: "session".into(),
-                    message: err,
+                    message: err.clone(),
                 },
             );
+            speak_runtime_feedback(session, &err);
         }
     }
+}
+
+fn speak_runtime_feedback<P: PlatformAutomation>(session: &VcaSession<P>, raw_text: &str) {
+    if session.state_machine.is_dictating()
+        || session.preferences.response_style == crate::config::ResponseStyle::Silent
+    {
+        return;
+    }
+    let Some(tts) = session.engine.tts().cloned() else {
+        return;
+    };
+    let cleaned = raw_text
+        .trim()
+        .trim_start_matches("Error: ")
+        .trim_start_matches("Failed: ")
+        .trim_start_matches("Clarification needed: ")
+        .trim();
+    if cleaned.is_empty() {
+        return;
+    }
+    let max_chars = match session.preferences.response_style {
+        crate::config::ResponseStyle::Silent => return,
+        crate::config::ResponseStyle::Brief => 160,
+        crate::config::ResponseStyle::Conversational | crate::config::ResponseStyle::Detailed => {
+            260
+        }
+    };
+    let speech_clean = crate::speech::tts::sanitize_for_speech(cleaned);
+    let bounded: String = speech_clean.chars().take(max_chars).collect();
+    let bounded = bounded.trim().to_string();
+    if bounded.is_empty()
+        || crate::safety::UntrustedDataGuard::reject_if_untrusted_or_injected(&bounded).is_err()
+    {
+        return;
+    }
+    // Offload SAPI COM speak dispatch so the async runtime loop never stalls on audio init.
+    drop(tokio::task::spawn_blocking(move || {
+        let _ = tts.speak_feedback(&bounded);
+    }));
 }
 
 fn format_hotkey_summary(cfg: &VcaConfig) -> String {

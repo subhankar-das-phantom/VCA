@@ -601,6 +601,60 @@ fn parse_single_clause(
         }]);
     }
 
+    if let Some(target_raw) = norm.strip_prefix("summarize ")
+        && !norm.starts_with("summarize it in ")
+        && !norm.starts_with("summarize this in ")
+    {
+        // Deterministic "summarize <app>" (e.g. "Can you summarise the currently running antigravity.exe?").
+        let cleaned_words: Vec<&str> = target_raw
+            .split_whitespace()
+            .filter(|w| {
+                !matches!(
+                    *w,
+                    "the"
+                        | "this"
+                        | "that"
+                        | "current"
+                        | "currently"
+                        | "running"
+                        | "open"
+                        | "opened"
+                        | "active"
+                        | "my"
+                        | "window"
+                        | "app"
+                        | "application"
+                        | "of"
+                        | "in"
+                        | "for"
+                )
+            })
+            .collect();
+        let candidate_raw = cleaned_words.join(" ");
+        let candidate = candidate_raw
+            .strip_suffix(".exe")
+            .unwrap_or(&candidate_raw)
+            .trim();
+        if !candidate.is_empty()
+            && let Some(app) = registry.resolve_app(candidate)
+        {
+            let read_action = if is_browser_id(&app.id) {
+                ActionKind::ReadPage { max_chars: 4000 }
+            } else {
+                ActionKind::ReadActiveWindow {
+                    max_chars: 4000,
+                    focus_query: None,
+                }
+            };
+            return Some(vec![
+                ActionKind::FocusApplication {
+                    app_id: app.id.clone(),
+                },
+                read_action,
+            ]);
+        }
+    }
+
     if matches!(
         norm.as_str(),
         "what is currently open"
@@ -4019,7 +4073,8 @@ fn normalize_command(raw: &str) -> String {
 /// Returns true if the normalized utterance asks to summarize the active page/window/document
 /// (even when fast-path parsed directly into `ReadPage` or `ReadActiveWindow`).
 pub fn is_summarize_utterance(raw: &str) -> bool {
-    let stripped = strip_polite_prefixes(raw.trim());
+    let aliased = normalize_command_stt_aliases(raw.trim());
+    let stripped = strip_polite_prefixes(aliased.trim());
     let norm = normalize_command(stripped);
     if norm.is_empty() {
         return false;
@@ -4111,6 +4166,9 @@ pub fn normalize_command_stt_aliases(raw: &str) -> String {
         ("jemini", "gemini"),
         ("ante gravity", "antigravity"),
         ("anti gravity", "antigravity"),
+        ("summarise", "summarize"),
+        ("summarising", "summarizing"),
+        ("summarised", "summarized"),
         ("chat gee pee tee", "chatgpt"),
         ("chat jee pee tee", "chatgpt"),
         ("charger pretty", "chatgpt"),
@@ -7732,6 +7790,30 @@ mod tests {
         );
         assert!(is_summarize_utterance("Summarize this page"));
         assert!(is_summarize_utterance("Please summarize this window."));
+        assert!(is_summarize_utterance(
+            "Can you summarise the currently running antigravity.exe?"
+        ));
+        assert_eq!(
+            DeterministicParser::parse(
+                "Can you summarise the currently running antigravity.exe?",
+                false,
+                &ctx,
+                &reg,
+                "chrome",
+            ),
+            ParsedIntent::Actions {
+                actions: vec![
+                    ActionKind::FocusApplication {
+                        app_id: "antigravity".to_string(),
+                    },
+                    ActionKind::ReadActiveWindow {
+                        max_chars: 4000,
+                        focus_query: None,
+                    },
+                ],
+                supersedes_active: false,
+            }
+        );
 
         // Non-summarize commands and summarize-in-app commands return false.
         assert!(!is_summarize_utterance("Read the active window"));

@@ -40,8 +40,8 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::Shell::{
-    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
-    Shell_NotifyIconW,
+    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+    NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateIconIndirect,
@@ -54,7 +54,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     SystemParametersInfoW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TrackPopupMenu, TranslateMessage,
     UnregisterClassW, WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DESTROY,
-    WM_ERASEBKGND, WM_GETMINMAXINFO, WM_LBUTTONDBLCLK, WM_NULL, WM_PAINT, WM_RBUTTONUP, WM_SIZE,
+    WM_ERASEBKGND, WM_GETMINMAXINFO, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_PAINT,
+    WM_RBUTTONUP, WM_SIZE,
     WM_TIMER, WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_POPUP,
 };
@@ -154,6 +155,7 @@ struct WebViewAppState {
     ipc_queue: Arc<Mutex<VecDeque<String>>>,
     tray_icon: HICON,
     tray_added: bool,
+    tray_hint_shown: bool,
     frontend_ready: bool,
     compact_mode: bool,
     full_window_size: (i32, i32),
@@ -242,6 +244,37 @@ impl WebViewAppState {
         let ok = unsafe { Shell_NotifyIconW(if add { NIM_ADD } else { NIM_MODIFY }, &nid) };
         if add && ok.as_bool() {
             self.tray_added = true;
+        }
+    }
+
+    fn show_tray_minimized_hint_once(&mut self) {
+        if !self.tray_added || self.tray_hint_shown {
+            return;
+        }
+        self.tray_hint_shown = true;
+        let mut nid = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: self.hwnd,
+            uID: TRAY_ICON_ID,
+            uFlags: NIF_INFO,
+            dwInfoFlags: NIIF_INFO,
+            ..Default::default()
+        };
+        let title_w = wide("VCA minimized to system tray");
+        let t_len = title_w.len().min(nid.szInfoTitle.len().saturating_sub(1));
+        nid.szInfoTitle[..t_len].copy_from_slice(&title_w[..t_len]);
+        let body_w = wide("Click the blue VCA mic icon in the taskbar ^ tray (or click the voice pill) to reopen.");
+        let b_len = body_w.len().min(nid.szInfo.len().saturating_sub(1));
+        nid.szInfo[..b_len].copy_from_slice(&body_w[..b_len]);
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+        }
+    }
+
+    fn restore_main_window(&self) {
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_RESTORE);
+            let _ = SetForegroundWindow(self.hwnd);
         }
     }
 
@@ -357,6 +390,7 @@ pub fn run_webview_gui(
         ipc_queue: Arc::clone(&ipc_queue),
         tray_icon: app_icon,
         tray_added: false,
+        tray_hint_shown: false,
         frontend_ready: false,
         compact_mode: false,
         full_window_size: (win_w, win_h),
@@ -711,6 +745,10 @@ unsafe extern "system" fn pill_wnd_proc(
         WM_ERASEBKGND => LRESULT(1),
         WM_PAINT => {
             paint_voice_overlay_pill(hwnd, st);
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            st.restore_main_window();
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
@@ -1122,9 +1160,12 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                                     st.push_state(None);
                                 }
                             }
-                            IpcDispatchEffect::MinimizeToTray => unsafe {
-                                let _ = ShowWindow(hwnd, SW_HIDE);
-                            },
+                            IpcDispatchEffect::MinimizeToTray => {
+                                unsafe {
+                                    let _ = ShowWindow(hwnd, SW_HIDE);
+                                }
+                                st.show_tray_minimized_hint_once();
+                            }
                             IpcDispatchEffect::ExitApp => {
                                 st.exiting = true;
                                 unsafe {
@@ -1166,10 +1207,9 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
         WM_VCA_TRAY => {
             let event = (lparam.0 & 0xFFFF) as u32;
             match event {
-                WM_LBUTTONDBLCLK => unsafe {
-                    let _ = ShowWindow(hwnd, SW_RESTORE);
-                    let _ = SetForegroundWindow(hwnd);
-                },
+                WM_LBUTTONUP | WM_LBUTTONDBLCLK => {
+                    st.restore_main_window();
+                }
                 WM_RBUTTONUP => {
                     show_tray_context_menu(hwnd, st);
                 }
@@ -1220,6 +1260,7 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                 unsafe {
                     let _ = ShowWindow(hwnd, SW_HIDE);
                 }
+                st.show_tray_minimized_hint_once();
             }
             LRESULT(0)
         }
