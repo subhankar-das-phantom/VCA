@@ -832,7 +832,11 @@ where
         registry.clone(),
         Arc::clone(&browser),
     );
-    let tts = Arc::new(crate::speech::LocalTtsController::new_system());
+    let tts = Arc::new(
+        crate::speech::LocalTtsController::new_system_with_models_dir(
+            &effective_config.speech.models_dir,
+        ),
+    );
     session.engine.set_tts(Some(Arc::clone(&tts)));
     let _ = session.load_user_preferences(None);
     if let Some(provider) = reasoning_override {

@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 const MAX_READ_ALOUD_CHARS: usize = 2_400;
 const MIN_SPEECH_RATE: i32 = -5;
@@ -81,18 +82,16 @@ pub struct LocalTtsController {
 }
 
 impl LocalTtsController {
-    /// Creates a platform-native strictly local offline TTS controller (Windows SAPI 5 COM).
+    /// Creates a platform-native strictly local offline TTS controller, preferring
+    /// Kokoro-82M INT8 ONNX when model files exist under `models_dir` and falling back
+    /// transparently to Windows SAPI 5 COM.
+    pub fn new_system_with_models_dir(models_dir: &Path) -> Self {
+        Self::with_backend(Arc::new(HybridTtsBackend::new(models_dir)))
+    }
+
+    /// Creates a platform-native strictly local offline TTS controller using default `"models"`.
     pub fn new_system() -> Self {
-        #[cfg(target_os = "windows")]
-        {
-            Self::with_backend(Arc::new(windows_sapi::WindowsSapiBackend::new()))
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            Self::with_backend(Arc::new(UnavailableTtsBackend::new(
-                "native Windows SAPI speech synthesis is only available on Windows",
-            )))
-        }
+        Self::new_system_with_models_dir(Path::new("models"))
     }
 
     pub fn with_backend(backend: Arc<dyn TtsBackend>) -> Self {
@@ -290,6 +289,149 @@ impl TtsBackend for UnavailableTtsBackend {
             muted: self.muted.load(Ordering::Relaxed),
             has_last_spoken: false,
         }
+    }
+}
+
+struct HybridTtsBackend {
+    kokoro: Option<crate::speech::kokoro_tts::KokoroTtsBackend>,
+    fallback_active: AtomicBool,
+    warned_fallback: AtomicBool,
+    fallback: OnceLock<Box<dyn TtsBackend>>,
+    rate: AtomicI32,
+    volume: AtomicU32,
+    muted: AtomicBool,
+}
+
+impl HybridTtsBackend {
+    fn new(models_dir: &Path) -> Self {
+        let kokoro = crate::speech::kokoro_tts::resolve_kokoro_paths(models_dir)
+            .map(crate::speech::kokoro_tts::KokoroTtsBackend::new);
+        let fallback_active = kokoro.is_none();
+        Self {
+            kokoro,
+            fallback_active: AtomicBool::new(fallback_active),
+            warned_fallback: AtomicBool::new(false),
+            fallback: OnceLock::new(),
+            rate: AtomicI32::new(0),
+            volume: AtomicU32::new(DEFAULT_SPEECH_VOLUME),
+            muted: AtomicBool::new(false),
+        }
+    }
+
+    fn fallback_backend(&self) -> &dyn TtsBackend {
+        self.fallback
+            .get_or_init(|| {
+                #[cfg(target_os = "windows")]
+                let backend: Box<dyn TtsBackend> =
+                    Box::new(windows_sapi::WindowsSapiBackend::new());
+                #[cfg(not(target_os = "windows"))]
+                let backend: Box<dyn TtsBackend> = Box::new(UnavailableTtsBackend::new(
+                    "native Windows SAPI speech synthesis is only available on Windows",
+                ));
+                let rate = self.rate.load(Ordering::Relaxed);
+                if rate != 0 {
+                    let _ = backend.set_rate(rate);
+                }
+                let volume = self.volume.load(Ordering::Relaxed);
+                if volume != DEFAULT_SPEECH_VOLUME {
+                    let _ = backend.set_volume(volume);
+                }
+                backend.set_muted(self.muted.load(Ordering::Relaxed));
+                backend
+            })
+            .as_ref()
+    }
+
+    fn activate_fallback(&self, reason: &str) {
+        self.fallback_active.store(true, Ordering::Release);
+        if !self.warned_fallback.swap(true, Ordering::AcqRel) {
+            tracing::warn!(
+                reason = %reason,
+                "Kokoro-82M ONNX TTS failed; falling back to Windows SAPI 5"
+            );
+        }
+    }
+}
+
+impl TtsBackend for HybridTtsBackend {
+    fn speak(&self, text: &str) -> Result<(), String> {
+        if !self.fallback_active.load(Ordering::Acquire)
+            && let Some(ref kokoro) = self.kokoro
+        {
+            match kokoro.speak(text) {
+                Ok(()) => return Ok(()),
+                Err(err) => {
+                    self.activate_fallback(&err);
+                }
+            }
+        }
+        self.fallback_backend().speak(text)
+    }
+
+    fn stop(&self) -> Result<(), String> {
+        if !self.fallback_active.load(Ordering::Acquire)
+            && let Some(ref kokoro) = self.kokoro
+        {
+            return kokoro.stop();
+        }
+        self.fallback_backend().stop()
+    }
+
+    fn pause(&self) -> Result<(), String> {
+        if !self.fallback_active.load(Ordering::Acquire)
+            && let Some(ref kokoro) = self.kokoro
+        {
+            return kokoro.pause();
+        }
+        self.fallback_backend().pause()
+    }
+
+    fn resume(&self) -> Result<(), String> {
+        if !self.fallback_active.load(Ordering::Acquire)
+            && let Some(ref kokoro) = self.kokoro
+        {
+            return kokoro.resume();
+        }
+        self.fallback_backend().resume()
+    }
+
+    fn set_rate(&self, rate: i32) -> Result<(), String> {
+        self.rate.store(rate, Ordering::Relaxed);
+        if !self.fallback_active.load(Ordering::Acquire)
+            && let Some(ref kokoro) = self.kokoro
+        {
+            return kokoro.set_rate(rate);
+        }
+        self.fallback_backend().set_rate(rate)
+    }
+
+    fn set_volume(&self, volume: u32) -> Result<(), String> {
+        self.volume.store(volume, Ordering::Relaxed);
+        if !self.fallback_active.load(Ordering::Acquire)
+            && let Some(ref kokoro) = self.kokoro
+        {
+            return kokoro.set_volume(volume);
+        }
+        self.fallback_backend().set_volume(volume)
+    }
+
+    fn set_muted(&self, muted: bool) {
+        self.muted.store(muted, Ordering::Relaxed);
+        if let Some(ref kokoro) = self.kokoro {
+            kokoro.set_muted(muted);
+        }
+        if let Some(fb) = self.fallback.get() {
+            fb.set_muted(muted);
+        }
+    }
+
+    fn status(&self) -> TtsStatusSnapshot {
+        if !self.fallback_active.load(Ordering::Acquire)
+            && let Some(ref kokoro) = self.kokoro
+        {
+            return kokoro.status();
+        }
+        self.fallback_backend().status()
     }
 }
 

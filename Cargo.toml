@@ -40,6 +40,8 @@ rubato = "5.1"
 hound = "3.5"
 ort = { version = "2.0.0-rc.13", default-features = false, features = ["load-dynamic"] }
 transcribe-rs = { version = "0.3.12", features = ["onnx", "vad-silero"] }
+# Pure-Rust POS-aware English G2P for local Kokoro-82M ONNX neural TTS (zero espeak/C++; MIT)
+misaki-rs = { version = "0.12", default-features = false, features = ["silver", "gb"] }
 # Explicit user-triggered model & ORT DLL downloader using Windows Schannel (avoids aws-lc-rs/NASM)
 reqwest = { version = "0.13", default-features = false, features = ["native-tls"] }
 zip = { version = "9", default-features = false, features = ["deflate"] }

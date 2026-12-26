@@ -1,4 +1,5 @@
 pub mod engine;
+pub mod kokoro_tts;
 pub mod model_manager;
 pub mod tts;
 pub mod vad;
