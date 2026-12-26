@@ -676,9 +676,21 @@ fn parse_single_clause(
         }
     }
 
-    if let Some(target_raw) = norm.strip_prefix("summarize ")
-        && !norm.starts_with("summarize it in ")
-        && !norm.starts_with("summarize this in ")
+    // Strip stray STT-captured lead-in before polite summarize requests
+    // (e.g., "The can you summarize the currently open notepad?").
+    let effective_summarize_norm = norm.strip_prefix("summarize ").or_else(|| {
+        [
+            "can you summarize ",
+            "could you summarize ",
+            "would you summarize ",
+            "please summarize ",
+        ]
+        .iter()
+        .find_map(|p| norm.split_once(p).map(|(_, after)| after))
+    });
+    if let Some(target_raw) = effective_summarize_norm
+        && !norm.contains("summarize it in ")
+        && !norm.contains("summarize this in ")
     {
         // Deterministic "summarize <app>" (e.g. "Can you summarise the currently running antigravity.exe?").
         let cleaned_words: Vec<&str> = target_raw
@@ -3597,6 +3609,37 @@ fn strip_polite_prefixes(input: &str) -> &str {
     ];
 
     let mut cur = input.trim_start();
+    // Strip a stray STT-captured leading article ("The can you...", "A please...") only when
+    // immediately followed by a polite request or command verb, preserving topic-first phrases
+    // like "The anti-gravity EXE that is currently open, can you summarise that?".
+    {
+        let lower_initial = cur.to_ascii_lowercase();
+        for stray in ["the ", "a ", "an ", "and ", "but ", "like "] {
+            if let Some(after_stray) = lower_initial.strip_prefix(stray)
+                && [
+                    "can you ",
+                    "could you ",
+                    "would you ",
+                    "will you ",
+                    "please ",
+                    "summarize ",
+                    "summarise ",
+                    "open ",
+                    "close ",
+                    "focus ",
+                    "read ",
+                    "what ",
+                    "what's ",
+                    "whats ",
+                ]
+                .iter()
+                .any(|next| after_stray.starts_with(next))
+            {
+                cur = cur[stray.len()..].trim_start();
+                break;
+            }
+        }
+    }
     loop {
         let lower = cur.to_ascii_lowercase();
         let mut matched = false;
@@ -7931,6 +7974,40 @@ mod tests {
                 supersedes_active: false,
             }
         );
+        assert_eq!(
+            DeterministicParser::parse(
+                "The can you summarize the currently open notepad?",
+                false,
+                &ctx,
+                &reg,
+                "chrome",
+            ),
+            ParsedIntent::Actions {
+                actions: vec![
+                    ActionKind::FocusApplication {
+                        app_id: "notepad".to_string(),
+                    },
+                    ActionKind::ReadActiveWindow {
+                        max_chars: 4000,
+                        focus_query: None,
+                    },
+                ],
+                supersedes_active: false,
+            }
+        );
+        assert!(matches!(
+            DeterministicParser::parse(
+                "The can you summarize this window?",
+                false,
+                &ctx,
+                &reg,
+                "chrome",
+            ),
+            ParsedIntent::ReferenceRequest {
+                kind: ReferenceKind::SummarizeActiveDocument,
+                ..
+            }
+        ));
 
         // Non-summarize commands and summarize-in-app commands return false.
         assert!(!is_summarize_utterance("Read the active window"));
