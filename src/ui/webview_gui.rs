@@ -1,8 +1,12 @@
 use crate::config::VcaConfig;
-use crate::runtime::{RuntimeCommand, RuntimeSnapshot, VcaRuntimeHandle};
+use crate::runtime::{RuntimeCommand, RuntimePhase, RuntimeSnapshot, VcaRuntimeHandle};
+use crate::speech::TtsPlaybackState;
 use crate::ui::UiLaunchOptions;
 use crate::ui::ipc::{
     self, IpcDispatchEffect, UiInboundMessage, UiToast, build_outbound_payload, build_push_script,
+};
+use crate::ui::win32_gui::{
+    draw_rounded_card, draw_waveform_bars, is_overlay_active_phase, visual_state_badge,
 };
 use anyhow::{Result, anyhow};
 use raw_window_handle::{
@@ -22,7 +26,14 @@ use windows::Win32::Graphics::Dwm::{
     DWMWA_BORDER_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
     DWMWCP_ROUND, DwmSetWindowAttribute,
 };
-use windows::Win32::Graphics::Gdi::{CreateBitmap, CreateSolidBrush, DeleteObject, HGDIOBJ};
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, BitBlt, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateBitmap,
+    CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreateRoundRectRgn, CreateSolidBrush,
+    DEFAULT_CHARSET, DEFAULT_PITCH, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE,
+    DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, EndPaint, FW_SEMIBOLD, HFONT, HGDIOBJ,
+    InvalidateRect, OUT_DEFAULT_PRECIS, PAINTSTRUCT, SRCCOPY, SelectObject, SetBkMode,
+    SetTextColor, SetWindowRgn, TRANSPARENT,
+};
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
@@ -36,14 +47,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateIconIndirect,
     CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow,
     DispatchMessageW, GWLP_USERDATA, GetClientRect, GetCursorPos, GetMessageW, GetWindowLongPtrW,
-    GetWindowRect, HICON, ICONINFO, IDC_ARROW, IDI_APPLICATION, IsWindowVisible, LoadCursorW,
-    LoadIconW, MF_SEPARATOR, MF_STRING, MINMAXINFO, MSG, PostMessageW, PostQuitMessage,
-    RegisterClassExW, SPI_GETWORKAREA, SW_HIDE, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    GetWindowRect, HICON, ICONINFO, IDC_ARROW, IDI_APPLICATION, IsWindowVisible, KillTimer,
+    LWA_ALPHA, LoadCursorW, LoadIconW, MF_SEPARATOR, MF_STRING, MINMAXINFO, MSG, PostMessageW,
+    PostQuitMessage, RegisterClassExW, SPI_GETWORKAREA, SW_HIDE, SW_RESTORE, SW_SHOW,
+    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetForegroundWindow,
+    SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     SystemParametersInfoW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TrackPopupMenu, TranslateMessage,
     UnregisterClassW, WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DESTROY,
-    WM_GETMINMAXINFO, WM_LBUTTONDBLCLK, WM_NULL, WM_RBUTTONUP, WM_SIZE, WNDCLASSEXW,
-    WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW,
+    WM_ERASEBKGND, WM_GETMINMAXINFO, WM_LBUTTONDBLCLK, WM_NULL, WM_PAINT, WM_RBUTTONUP, WM_SIZE,
+    WM_TIMER, WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 use wry::dpi::{PhysicalPosition, PhysicalSize};
@@ -55,14 +68,20 @@ const STYLES_CSS: &str = include_str!("../../assets/ui/styles.css");
 const APP_JS: &str = include_str!("../../assets/ui/app.js");
 
 const WINDOW_CLASS_NAME: PCWSTR = w!("VCA_WebView_MainWindow");
+const PILL_CLASS_NAME: PCWSTR = w!("VCA_WebView_VoiceOverlayPill");
 const WINDOW_TITLE: PCWSTR = w!("VCA — Voice Controlled Actions");
 
 const WM_VCA_RUNTIME_EVENT: u32 = WM_APP + 1;
 const WM_VCA_TRAY: u32 = WM_APP + 2;
 const WM_VCA_IPC_MSG: u32 = WM_APP + 3;
 
+const TIMER_WAVE_ANIM: usize = 1001;
 const TRAY_ICON_ID: u32 = 1;
 const MAX_IPC_QUEUE: usize = 64;
+
+const PILL_FILL_BGR: COLORREF = COLORREF(0x0020_120C); // rgb(12, 18, 32)
+const PILL_TEXT_BGR: COLORREF = COLORREF(0x00FC_FAF8); // #F8FAFC
+const PILL_CYAN_BGR: COLORREF = COLORREF(0x00D4_B606); // #06B6D4
 
 const IDM_TRAY_TOGGLE_VIS: usize = 201;
 const IDM_TRAY_TOGGLE_LISTEN: usize = 202;
@@ -124,6 +143,10 @@ impl HasWindowHandle for HwndHandle {
 
 struct WebViewAppState {
     hwnd: HWND,
+    pill_hwnd: Option<HWND>,
+    pill_font: HFONT,
+    anim_tick: u32,
+    anim_timer_active: bool,
     runtime: VcaRuntimeHandle,
     current_config: VcaConfig,
     last_snapshot: RuntimeSnapshot,
@@ -237,6 +260,52 @@ impl WebViewAppState {
         }
         self.tray_added = false;
     }
+
+    fn update_overlay_pill(&mut self) {
+        let active = !self.exiting && is_overlay_active_phase(&self.last_snapshot);
+        if active && !self.anim_timer_active {
+            self.anim_timer_active = true;
+            unsafe {
+                SetTimer(Some(self.hwnd), TIMER_WAVE_ANIM, 45, None);
+            }
+        } else if !active && self.anim_timer_active {
+            self.anim_timer_active = false;
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_WAVE_ANIM);
+            }
+        }
+
+        if let Some(pill) = self.pill_hwnd {
+            unsafe {
+                if active {
+                    let _ = ShowWindow(pill, SW_SHOWNOACTIVATE);
+                    let _ = InvalidateRect(Some(pill), None, false);
+                } else {
+                    let _ = ShowWindow(pill, SW_HIDE);
+                }
+            }
+        }
+    }
+
+    fn destroy_overlay_pill(&mut self) {
+        if self.anim_timer_active {
+            self.anim_timer_active = false;
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_WAVE_ANIM);
+            }
+        }
+        if let Some(pill) = self.pill_hwnd.take() {
+            unsafe {
+                let _ = DestroyWindow(pill);
+            }
+        }
+        if !self.pill_font.is_invalid() {
+            unsafe {
+                let _ = DeleteObject(HGDIOBJ(self.pill_font.0));
+            }
+            self.pill_font = HFONT::default();
+        }
+    }
 }
 
 pub fn run_webview_gui(
@@ -263,6 +332,7 @@ pub fn run_webview_gui(
             }
         }
     })?;
+    let registered_pill_class = register_pill_class(hinstance);
 
     let (win_x, win_y, win_w, win_h) = clamped_centered_window(
         DEFAULT_FULL_WIDTH,
@@ -271,10 +341,15 @@ pub fn run_webview_gui(
         MIN_WINDOW_HEIGHT,
     );
 
+    let pill_font = create_pill_font();
     let ipc_queue: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::new()));
     let initial_snap = runtime.snapshot();
     let state = Box::new(WebViewAppState {
         hwnd: HWND::default(),
+        pill_hwnd: None,
+        pill_font,
+        anim_tick: 0,
+        anim_timer_active: false,
         runtime: runtime.clone(),
         current_config: initial_config,
         last_snapshot: initial_snap,
@@ -311,11 +386,26 @@ pub fn run_webview_gui(
         unsafe {
             drop(Box::from_raw(state_ptr));
         }
-        cleanup_class_and_icon(hinstance, registered_class, app_icon, owns_icon);
+        cleanup_class_and_icon(
+            hinstance,
+            registered_class,
+            registered_pill_class,
+            app_icon,
+            owns_icon,
+        );
         anyhow!("CreateWindowExW failed for WebView2 host: {err}")
     })?;
 
     apply_window_chrome(hwnd);
+
+    let pill_hwnd = if registered_pill_class {
+        spawn_voice_overlay_pill(hinstance, state_ptr)
+    } else {
+        None
+    };
+    unsafe {
+        (*state_ptr).pill_hwnd = pill_hwnd;
+    }
 
     let data_dir = resolve_webview_data_dir();
     let mut web_context = WebContext::new(Some(data_dir));
@@ -362,7 +452,13 @@ pub fn run_webview_gui(
                 let _ = DestroyWindow(hwnd);
             }
             drop(web_context);
-            cleanup_class_and_icon(hinstance, registered_class, app_icon, owns_icon);
+            cleanup_class_and_icon(
+                hinstance,
+                registered_class,
+                registered_pill_class,
+                app_icon,
+                owns_icon,
+            );
             return Err(anyhow!("WebView2 initialization failed: {err}"));
         }
     };
@@ -401,7 +497,13 @@ pub fn run_webview_gui(
     runtime.set_wake_callback(None);
     // Explicitly drop `web_context` before unregistering the class / tearing down COM.
     drop(web_context);
-    cleanup_class_and_icon(hinstance, registered_class, app_icon, owns_icon);
+    cleanup_class_and_icon(
+        hinstance,
+        registered_class,
+        registered_pill_class,
+        app_icon,
+        owns_icon,
+    );
     Ok(())
 }
 
@@ -479,6 +581,7 @@ fn register_main_class(hinstance: HINSTANCE, icon: HICON) -> Result<bool> {
 fn cleanup_class_and_icon(
     hinstance: HINSTANCE,
     registered_class: bool,
+    registered_pill_class: bool,
     icon: HICON,
     owns_icon: bool,
 ) {
@@ -487,10 +590,234 @@ fn cleanup_class_and_icon(
             let _ = UnregisterClassW(WINDOW_CLASS_NAME, Some(hinstance));
         }
     }
+    if registered_pill_class {
+        unsafe {
+            let _ = UnregisterClassW(PILL_CLASS_NAME, Some(hinstance));
+        }
+    }
     if owns_icon && !icon.is_invalid() {
         unsafe {
             let _ = DestroyIcon(icon);
         }
+    }
+}
+
+fn create_pill_font() -> HFONT {
+    let face = wide("Segoe UI Variable Text");
+    unsafe {
+        CreateFontW(
+            -14,
+            0,
+            0,
+            0,
+            FW_SEMIBOLD.0 as i32,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY,
+            DEFAULT_PITCH.0 as u32,
+            PCWSTR(face.as_ptr()),
+        )
+    }
+}
+
+fn register_pill_class(hinstance: HINSTANCE) -> bool {
+    let cursor = unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default();
+    let wc = WNDCLASSEXW {
+        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+        style: CS_HREDRAW | CS_VREDRAW,
+        lpfnWndProc: Some(pill_wnd_proc),
+        hInstance: hinstance,
+        hCursor: cursor,
+        lpszClassName: PILL_CLASS_NAME,
+        ..Default::default()
+    };
+    let atom = unsafe { RegisterClassExW(&wc) };
+    if atom != 0 {
+        return true;
+    }
+    unsafe { GetLastError() == ERROR_CLASS_ALREADY_EXISTS }
+}
+
+fn spawn_voice_overlay_pill(
+    hinstance: HINSTANCE,
+    main_state_ptr: *mut WebViewAppState,
+) -> Option<HWND> {
+    let pill_w = 320;
+    let pill_h = 56;
+    let mut work = RECT::default();
+    let _ = unsafe {
+        SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            Some((&raw mut work).cast()),
+            Default::default(),
+        )
+    };
+    let px = work.left + ((work.right - work.left - pill_w) / 2).max(0);
+    let py = (work.bottom - pill_h - 24).max(work.top);
+
+    let pill = unsafe {
+        CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
+            PILL_CLASS_NAME,
+            w!("VCA Listening"),
+            WS_POPUP,
+            px,
+            py,
+            pill_w,
+            pill_h,
+            None,
+            None,
+            Some(hinstance),
+            Some(main_state_ptr.cast()),
+        )
+    }
+    .ok()?;
+
+    unsafe {
+        let rgn = CreateRoundRectRgn(0, 0, pill_w + 1, pill_h + 1, pill_h, pill_h);
+        if !rgn.is_invalid() {
+            let _ = SetWindowRgn(pill, Some(rgn), true);
+        }
+        let _ = SetLayeredWindowAttributes(pill, COLORREF(0), 238, LWA_ALPHA);
+        let _ = ShowWindow(pill, SW_HIDE);
+    }
+    Some(pill)
+}
+
+unsafe extern "system" fn pill_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_CREATE {
+        let cs = unsafe { &*(lparam.0 as *const CREATESTRUCTW) };
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
+        }
+        return LRESULT(0);
+    }
+    let state_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WebViewAppState;
+    if state_ptr.is_null() {
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    }
+    let st = unsafe { &*state_ptr };
+    match msg {
+        WM_ERASEBKGND => LRESULT(1),
+        WM_PAINT => {
+            paint_voice_overlay_pill(hwnd, st);
+            LRESULT(0)
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+fn paint_voice_overlay_pill(hwnd: HWND, st: &WebViewAppState) {
+    let mut ps = PAINTSTRUCT::default();
+    let screen_hdc = unsafe { BeginPaint(hwnd, &mut ps) };
+    let mut rc = RECT::default();
+    unsafe {
+        let _ = GetClientRect(hwnd, &mut rc);
+    }
+    let width = (rc.right - rc.left).max(1);
+    let height = (rc.bottom - rc.top).max(1);
+
+    let (hdc, mem_dc, mem_bmp, old_bmp) = unsafe {
+        let mdc = CreateCompatibleDC(Some(screen_hdc));
+        let mbmp = CreateCompatibleBitmap(screen_hdc, width, height);
+        if !mdc.is_invalid() && !mbmp.is_invalid() {
+            let ob = SelectObject(mdc, HGDIOBJ(mbmp.0));
+            (mdc, Some(mdc), Some(mbmp), Some(ob))
+        } else {
+            if !mdc.is_invalid() {
+                let _ = DeleteDC(mdc);
+            }
+            if !mbmp.is_invalid() {
+                let _ = DeleteObject(HGDIOBJ(mbmp.0));
+            }
+            (screen_hdc, None, None, None)
+        }
+    };
+
+    let (_badge_label, p_fg, _, p_border) = visual_state_badge(&st.last_snapshot);
+    draw_rounded_card(
+        hdc,
+        RECT {
+            left: 1,
+            top: 1,
+            right: width - 1,
+            bottom: height - 1,
+        },
+        height - 2,
+        PILL_FILL_BGR,
+        p_border,
+    );
+    draw_waveform_bars(
+        hdc,
+        22,
+        height / 2,
+        12,
+        st.anim_tick,
+        true,
+        p_fg,
+        PILL_CYAN_BGR,
+    );
+
+    unsafe {
+        SetBkMode(hdc, TRANSPARENT);
+        let old_f = SelectObject(hdc, HGDIOBJ(st.pill_font.0));
+        SetTextColor(hdc, PILL_TEXT_BGR);
+        let status_label = if st.last_snapshot.dictating {
+            "Dictating... speak now"
+        } else {
+            match st.last_snapshot.phase {
+                RuntimePhase::Listening => "Listening... speak now",
+                RuntimePhase::Recognizing => "Processing speech...",
+                RuntimePhase::WaitingForClarification => "Awaiting selection...",
+                RuntimePhase::Interpreting
+                | RuntimePhase::WaitingForApplication
+                | RuntimePhase::Executing => {
+                    if !st.last_snapshot.live_transcript.trim().is_empty() {
+                        st.last_snapshot.live_transcript.as_str()
+                    } else {
+                        st.last_snapshot.current_step.as_str()
+                    }
+                }
+                _ if st.last_snapshot.listening => "Listening... speak now",
+                _ => match st.last_snapshot.tts_status.state {
+                    TtsPlaybackState::Speaking => "Speaking...",
+                    TtsPlaybackState::Paused => "Paused",
+                    _ => st.last_snapshot.phase.label(),
+                },
+            }
+        };
+        let mut trc = RECT {
+            left: 102,
+            top: 6,
+            right: width - 20,
+            bottom: height - 6,
+        };
+        let mut tw = wide(status_label);
+        DrawTextW(
+            hdc,
+            &mut tw,
+            &mut trc,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+        );
+        SelectObject(hdc, old_f);
+
+        if let (Some(mdc), Some(mbmp), Some(ob)) = (mem_dc, mem_bmp, old_bmp) {
+            let _ = BitBlt(screen_hdc, 0, 0, width, height, Some(mdc), 0, 0, SRCCOPY);
+            SelectObject(mdc, ob);
+            let _ = DeleteObject(HGDIOBJ(mbmp.0));
+            let _ = DeleteDC(mdc);
+        }
+        let _ = EndPaint(hwnd, &ps);
     }
 }
 
@@ -814,10 +1141,22 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
             }
             LRESULT(0)
         }
+        WM_TIMER => {
+            if wparam.0 == TIMER_WAVE_ANIM {
+                st.anim_tick = st.anim_tick.wrapping_add(1);
+                if let Some(pill) = st.pill_hwnd {
+                    unsafe {
+                        let _ = InvalidateRect(Some(pill), None, false);
+                    }
+                }
+            }
+            LRESULT(0)
+        }
         WM_VCA_RUNTIME_EVENT => {
             let snap = st.runtime.snapshot();
             st.current_config = snap.active_config.clone();
             st.last_snapshot = snap;
+            st.update_overlay_pill();
             st.add_or_update_tray(false);
             if st.frontend_ready {
                 st.push_state(None);
@@ -886,6 +1225,7 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
         }
         WM_DESTROY => {
             st.runtime.set_wake_callback(None);
+            st.destroy_overlay_pill();
             // Drop WebView before COM teardown / PostQuitMessage.
             let _ = st.webview.take();
             let post_quit = st.shutdown_on_destroy;

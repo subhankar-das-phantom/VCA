@@ -232,7 +232,7 @@ fn phase_colors(phase: RuntimePhase) -> (COLORREF, COLORREF, COLORREF) {
     }
 }
 
-fn is_overlay_active_phase(snap: &RuntimeSnapshot) -> bool {
+pub(crate) fn is_overlay_active_phase(snap: &RuntimeSnapshot) -> bool {
     snap.listening
         || snap.dictating
         || matches!(
@@ -246,7 +246,9 @@ fn is_overlay_active_phase(snap: &RuntimeSnapshot) -> bool {
 }
 
 /// Returns a distinct `(label, fg, bg, border)` badge representing the assistant's visual state.
-fn visual_state_badge(snap: &RuntimeSnapshot) -> (&'static str, COLORREF, COLORREF, COLORREF) {
+pub(crate) fn visual_state_badge(
+    snap: &RuntimeSnapshot,
+) -> (&'static str, COLORREF, COLORREF, COLORREF) {
     if snap.dictating {
         return (
             "Dictating",
@@ -508,7 +510,13 @@ fn create_clean_tray_icon() -> (HICON, bool) {
     }
 }
 
-fn draw_rounded_card(hdc: HDC, rect: RECT, radius: i32, fill: COLORREF, border: COLORREF) {
+pub(crate) fn draw_rounded_card(
+    hdc: HDC,
+    rect: RECT,
+    radius: i32,
+    fill: COLORREF,
+    border: COLORREF,
+) {
     unsafe {
         let brush = CreateSolidBrush(fill);
         let pen = CreatePen(PS_SOLID, 1, border);
@@ -576,7 +584,7 @@ fn draw_mic_emblem(hdc: HDC, cx: i32, cy: i32, color: COLORREF) {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_waveform_bars(
+pub(crate) fn draw_waveform_bars(
     hdc: HDC,
     left: i32,
     cy: i32,
