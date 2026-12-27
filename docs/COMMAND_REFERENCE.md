@@ -120,6 +120,6 @@
 - Total entries currently synchronized from `BUILT_IN_COMMAND_CATALOG`: **34** across **8** categories.
 - When adding or modifying built-in commands, update `BUILT_IN_COMMAND_CATALOG` in [src/intent/parser.rs](file:///d:/SIDE%20PROJECTS/VCA/src/intent/parser.rs) first, then keep this file aligned.
 - Latest verified code state (`2026-12-27`, branch `main`, commit `8d85bb3`):
-  - `cargo fmt --all -- --check` clean, `cargo clippy --all-targets -j 2 -- -D warnings` clean (`0 warnings`), `node --check assets/ui/app.js` exit `0`, `cargo test -j 2`: **586 passed; 0 failed; 19 ignored** across **24 targets** (on targeted re-run of 2 timing-sensitive tests).
+  - `cargo fmt --all -- --check` clean, `cargo clippy --all-targets -j 2 -- -D warnings` clean (`0 warnings`), `node --check assets/ui/app.js` exit `0`, `cargo test -j 2 -- --test-threads=1`: **582 passed; 0 failed; 19 ignored** across **28 test targets** (`397` lib + `1` main + `3` `vca_setup` + `181` across `25` integration files; `0` doc-tests).
   - Release build (`cargo build --release -j 2`) succeeded cleanly; `vca.exe status`, `vca.exe gui --smoke-ms 1200` (`GDI_EXIT=0`), and `VCA_UI_BACKEND=webview2 vca.exe gui --smoke-ms 2500` (`WEBVIEW2_EXIT=0`) all exited `0`.
   - Prior full-suite baselines: **557 passed; 0 failed; 19 ignored** on `4293b71`; **531 passed; 0 failed; 17 ignored** on `1e19379` (`vca_setup.exe` = **852,992 bytes**, `26-12-2026 01:12:29`).

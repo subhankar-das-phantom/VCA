@@ -112,7 +112,7 @@ Editable controls persisted atomically to `config/local.toml` (when running in r
 
 ## 7. Verification Scope
 
-Verified on `8d85bb3` (**586 passed, 0 failed, 19 ignored** across 24 targets on targeted re-run of 2 timing-sensitive tests; `cargo fmt`, `cargo clippy --all-targets -j 2 -- -D warnings`, `node --check assets/ui/app.js`, and `cargo build --release -j 2` clean; `vca.exe gui --smoke-ms 1200` and `VCA_UI_BACKEND=webview2 vca.exe gui --smoke-ms 2500` both exited `0`):
+Verified on `8d85bb3` (**582 passed, 0 failed, 19 ignored** across 28 test targets — `397` lib + `1` main + `3` `vca_setup` + `181` across `25` integration files, `0` doc-tests — verified in a single clean `cargo test -j 2 -- --test-threads=1` pass; `cargo fmt`, `cargo clippy --all-targets -j 2 -- -D warnings`, `node --check assets/ui/app.js`, and `cargo build --release -j 2` clean; `vca.exe gui --smoke-ms 1200` and `VCA_UI_BACKEND=webview2 vca.exe gui --smoke-ms 2500` both exited `0`):
 - Non-blocking async spoken feedback: `VcaRuntime` offloads TTS playback (`speak_runtime_feedback`, `PreviewTts`) and `StartListening` `tts.stop()` onto `tokio::task::spawn_blocking` (`071d6d1`, `8d85bb3`) so audio/UI loops never stall.
 - Pure-Rust unit tests for `ui::diagnostics`, `ui::ipc` delta caching & `build_mic_level_script`, `ui::webview_gui` (`scale_dip`, `assemble_html`, 4×4 icon rasterization, tray dedup, work-area clamping), `speech::audio_output` lock-free ring callback & cubic resampling, and `SettingsDraft` hotkey/TTS/corrupt-TOML guards.
 - Real Win32 HWND + GDI + tray + overlay pill startup and timed clean shutdown (`headless_smoke_ms`), plus WebView2 smoke verification via `VCA_UI_BACKEND=webview2`.
