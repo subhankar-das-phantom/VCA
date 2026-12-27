@@ -4,9 +4,9 @@
 
 VCA ships a dual-backend Windows 11 desktop shell with zero Electron, Tauri, Node.js, or Python dependencies. Both `vca.exe` and `vca_setup.exe` compile with `#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]` plus `AttachConsole(ATTACH_PARENT_PROCESS)` so launching VCA from Explorer, Start Menu, or a shortcut never flashes a console/PowerShell window, while piped or terminal CLI subcommands continue writing to stdout/stderr.
 
-- **Default UI — Embedded Windows 11 Edge WebView2 (`src/ui/webview_gui.rs`, `src/ui/ipc.rs`, `assets/ui/{index.html,styles.css,app.js}`):** Powered by `wry = "0.58"` (`default-features = false`) using the system Edge WebView2 runtime with a dark obsidian design, compact command-bar toggle, strict Content-Security-Policy (`default-src 'none'`), and typed JSON IPC (`MAX_INBOUND_IPC_BYTES = 32_768`, `#[serde(deny_unknown_fields)]`, plus explicit per-variant key validation).
-- **Automatic Fallback UI — Native Win32/GDI (`src/ui/win32_gui.rs`):** Direct Win32/GDI/Shell/DWM UI (`windows = "0.62.2"`). Used automatically if WebView2 initialization fails, when `--smoke-ms` is passed for automated smoke verification, or when `VCA_UI_BACKEND=gdi` is set. All `WM_CTLCOLOR` handlers use `OPAQUE` background mode (`76617c7`) to prevent scroll-smear artifacts in `EDIT` controls.
-- **Floating Voice Overlay Pill & Single-Click Restore:** Both UI backends keep the topmost non-activating `VcaVoiceOverlayPill` waveform equalizer (`WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`, `SW_SHOWNOACTIVATE`) active during listening/recognizing without stealing focus, and support single-click restore from both the system tray icon (with tray balloon hint) and the floating pill (`95d7c46`, `071d6d1`).
+- **Default UI — Embedded Windows 11 Edge WebView2 (`src/ui/webview_gui.rs`, `src/ui/ipc.rs`, `src/ui/diagnostics.rs`, `assets/ui/{index.html,styles.css,app.js}`):** Powered by `wry = "0.58"` (`default-features = false`) using the system Edge WebView2 runtime with a matte dark zinc/charcoal 2-zone shell (`#0F1012` matching `DWMWA_CAPTION_COLOR`), collapsible left navigation rail + bottom Health popover, sticky command bar with live 7-bar RMS equalizer (`__vcaReceiveMicLevel`), DIP-scaled topmost compact palette mode (`WM_DPICHANGED`), cached `OnceLock` HTML & pill backbuffer, 4×4 supersampled premultiplied BGRA tray/window icon, strict Content-Security-Policy (`default-src 'none'`), and 32 KiB delta-cached typed JSON IPC (`OutboundCache`, `#[serde(deny_unknown_fields)]`, plus explicit per-variant key validation).
+- **Automatic Fallback UI — Native Win32/GDI (`src/ui/win32_gui.rs`):** Direct Win32/GDI/Shell/DWM UI (`windows = "0.62.2"`). Used automatically if WebView2 initialization fails, when `--smoke-ms` is passed (unless `VCA_UI_BACKEND=webview2` is set), or when `VCA_UI_BACKEND=gdi` is set. All `WM_CTLCOLOR` handlers use `OPAQUE` background mode (`76617c7`) to prevent scroll-smear artifacts in `EDIT` controls.
+- **Floating Voice Overlay Pill & Single-Click Restore:** Both UI backends keep the topmost non-activating `VcaVoiceOverlayPill` waveform equalizer (`WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`, `SW_SHOWNOACTIVATE`) active during listening/recognizing without stealing focus, and support single-click restore from both the system tray icon (tooltip-deduped, with tray balloon hint) and the floating pill (`95d7c46`, `071d6d1`, `8d85bb3`).
 
 ```
 ┌──────────────────────────────────────────────────────────┐
@@ -83,13 +83,15 @@ Closing the dialog via `[X]` or pressing `Cancel Action` sends `approved: false`
 
 ## 5. Settings Persistence (`src/ui/settings.rs`)
 
-Editable controls persisted atomically to `config/local.toml` (when running in repo/portable directory) or `%APPDATA%\VCA\config.toml` (when installed) and optionally `%APPDATA%\VCA\applications.toml` for project folders:
+Editable controls persisted atomically to `config/local.toml` (when running in repo/portable directory) or `%APPDATA%\VCA\config.toml` (when installed), `preferences.toml` (`UserPreferences`), and optionally `%APPDATA%\VCA\applications.toml` for project folders, reloaded live via `RuntimeCommand::ReloadConfig`:
 
-- Hotkeys: Push-to-Talk, Cancel, Finish Dictation.
+- Hotkeys: Push-to-Talk, Cancel, Finish Dictation (click-to-record in WebView2, validated with `HookBinding::parse` on Windows, and live-rebound via `HotkeyReloader`).
 - Audio & Speech: Preferred input device, Sample Rate (`8000–48000 Hz`), VAD Threshold (`0.05–0.95`).
-- Reasoning: Enable/disable toggle, Backend (`ollama` / `llama_server`), Ollama model tag, GGUF path, Context size (`512–8192`), Max output tokens (`64–1024`), Request timeout ms (`500–120000`), Keep-Alive (`3m`), Auto-Start Ollama toggle.
-- General & Startup: Default browser (`chrome`/`edge`/`firefox`), Log level, Start minimized to tray, Optional Windows sign-in startup (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run\VCA`).
-- Project Folder quick-add (`Name`, `Path`).
+- Voice & TTS: Response Style, `tts_engine` (`auto` / `onecore` / `kokoro` / `sapi`), `tts_voice` (filtered dropdown + **Test Voice** preview), Rate (`-5..=5`), and Volume (`0–100%`).
+- Reasoning: Enable/disable toggle, Backend (`ollama` / `llama_server`), Ollama model tag, GGUF path (native `IFileOpenDialog` **Browse** button), Context size (`512–8192`), Max output tokens (`64–1024`), Request timeout ms (`500–120000`), Keep-Alive (`3m`), Auto-Start Ollama toggle.
+- General & Startup: Default browser (`chrome`/`edge`/`firefox`), Log level, Start minimized to tray, Opt-in clipboard history, Optional Windows sign-in startup (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run\VCA`).
+- Project Folders & Aliases: Folder quick-add (`Name`, `Path` with native **Browse** button; validates pair and parses existing `applications.toml` before writing `config.toml`) and full **Command Aliases** editor (`save_aliases`).
+- Keyboard shortcuts (WebView2): `Ctrl+K`/`/` focuses command bar, `Ctrl+1`–`4` switches tabs, `Ctrl+S` saves settings, `Ctrl+Shift+M` toggles compact palette mode, and `Esc` closes popovers/recorder/input.
 - Intentionally exposes **no** toggle or control that disables or bypasses `SafetyPolicy`.
 
 ---
@@ -110,8 +112,9 @@ Editable controls persisted atomically to `config/local.toml` (when running in r
 
 ## 7. Verification Scope
 
-Verified in `tests/phase7_runtime_ui_tests.rs`, `src/intent/parser.rs`, and `src/ui/settings.rs` (`414 passed, 0 failed, 10 ignored` full `cargo test -j 2`):
-- Non-blocking async spoken feedback: `VcaRuntime` offloads both TTS playback (`speak_runtime_feedback`) and `StartListening` `tts.stop()` onto `tokio::task::spawn_blocking` (`071d6d1`) so audio/UI loops never stall.
-- Real Win32 HWND + GDI + tray + overlay pill startup and timed clean shutdown (`headless_smoke_ms`) integrated with `VcaRuntimeHandle`.
+Verified on `8d85bb3` (**586 passed, 0 failed, 19 ignored** across 24 targets on targeted re-run of 2 timing-sensitive tests; `cargo fmt`, `cargo clippy --all-targets -j 2 -- -D warnings`, `node --check assets/ui/app.js`, and `cargo build --release -j 2` clean; `vca.exe gui --smoke-ms 1200` and `VCA_UI_BACKEND=webview2 vca.exe gui --smoke-ms 2500` both exited `0`):
+- Non-blocking async spoken feedback: `VcaRuntime` offloads TTS playback (`speak_runtime_feedback`, `PreviewTts`) and `StartListening` `tts.stop()` onto `tokio::task::spawn_blocking` (`071d6d1`, `8d85bb3`) so audio/UI loops never stall.
+- Pure-Rust unit tests for `ui::diagnostics`, `ui::ipc` delta caching & `build_mic_level_script`, `ui::webview_gui` (`scale_dip`, `assemble_html`, 4×4 icon rasterization, tray dedup, work-area clamping), `speech::audio_output` lock-free ring callback & cubic resampling, and `SettingsDraft` hotkey/TTS/corrupt-TOML guards.
+- Real Win32 HWND + GDI + tray + overlay pill startup and timed clean shutdown (`headless_smoke_ms`), plus WebView2 smoke verification via `VCA_UI_BACKEND=webview2`.
 - Voice cycle parity (`StartListening` -> `StopListening` -> `Completed`), stale overlay caption reset across turns, audio overflow handling, microphone disconnect/reconnect recovery, STT failure recovery, and offline deterministic execution without Ollama.
 - Non-blocking async model loading/activation & offload transitions (`phase7_model_offload_and_switch_updates_diagnostics`), empty-`model_path` Ollama adoption (`phase7_empty_gguf_path_adopts_loaded_ollama_without_crashing`), strict `(workflow_id, generation)` confirmation enforcement, negative confirmation rejection, bounded queue backpressure (`COMMAND_CHANNEL_CAPACITY = 64`), and `SettingsDraft` validation/persistence.

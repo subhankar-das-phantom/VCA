@@ -79,9 +79,9 @@
 
 | Variable | Values | Effect |
 |---|---|---|
-| `VCA_TTS_ENGINE` | `onecore` / `auto` (default), `kokoro`, `sapi` | Selects local offline TTS backend. OneCore (`Windows.Media.SpeechSynthesis`) is default for fast CPU playback; `kokoro` opts into local Kokoro-82M INT8 ONNX (`models/kokoro-v1.0/`); `sapi` selects Windows SAPI 5 COM directly. |
-| `VCA_TTS_VOICE` | Voice display name (e.g., `Microsoft Mark`, `Microsoft Heera`, `af_heart`) | Overrides automatic voice selection for OneCore or Kokoro. |
-| `VCA_UI_BACKEND` | Default: WebView2; `gdi` | Forces the fallback native Win32 GDI interface instead of the embedded Windows 11 Edge WebView2 UI. |
+| `VCA_TTS_ENGINE` | `onecore` / `auto` (default), `kokoro`, `sapi` | Fallback override for local offline TTS backend when `tts_engine` is unset in `preferences.toml` / Settings. OneCore (`Windows.Media.SpeechSynthesis`) is default for fast CPU playback; `kokoro` opts into local Kokoro-82M INT8 ONNX (`models/kokoro-v1.0/`); `sapi` selects Windows SAPI 5 COM directly. |
+| `VCA_TTS_VOICE` | Voice display name (e.g., `Microsoft Mark`, `Microsoft Heera`, `af_heart`) | Fallback override for automatic voice selection when `tts_voice` is unset in `preferences.toml` / Settings. |
+| `VCA_UI_BACKEND` | Default: WebView2; `gdi`, `webview2` | `gdi` forces the fallback native Win32 GDI interface; `webview2` opts into the embedded Edge WebView2 shell even when `--smoke-ms` is passed. |
 
 ## Clipboard
 
@@ -119,8 +119,7 @@
 
 - Total entries currently synchronized from `BUILT_IN_COMMAND_CATALOG`: **34** across **8** categories.
 - When adding or modifying built-in commands, update `BUILT_IN_COMMAND_CATALOG` in [src/intent/parser.rs](file:///d:/SIDE%20PROJECTS/VCA/src/intent/parser.rs) first, then keep this file aligned.
-- Latest verified code state (`2026-12-26`, branch `main`, commit `5c31a15`):
-  - `cargo fmt --all` clean, `cargo clippy --all-targets -j 2 -- -D warnings` clean (`0 warnings`), `cargo test -j 2 --lib intent::parser`: **28 passed; 0 failed; 0 ignored**.
-  - Prior full-suite baseline on `4293b71`: **557 passed; 0 failed; 19 ignored** across **29 targets**.
-  - Release binary rebuilt at [target/release/vca.exe](file:///d:/SIDE%20PROJECTS/VCA/target/release/vca.exe) (**35,875,328 bytes**, `26-12-2026 23:02:12`, smoke test `--smoke-ms 1500` exit `0`).
-  - Next-generation release baseline (`1e19379`, base `e56090b`): **531 passed; 0 failed; 17 ignored** across **29 targets**; `vca_setup.exe` = **852,992 bytes** (`26-12-2026 01:12:29`).
+- Latest verified code state (`2026-12-27`, branch `main`, commit `8d85bb3`):
+  - `cargo fmt --all -- --check` clean, `cargo clippy --all-targets -j 2 -- -D warnings` clean (`0 warnings`), `node --check assets/ui/app.js` exit `0`, `cargo test -j 2`: **586 passed; 0 failed; 19 ignored** across **24 targets** (on targeted re-run of 2 timing-sensitive tests).
+  - Release build (`cargo build --release -j 2`) succeeded cleanly; `vca.exe status`, `vca.exe gui --smoke-ms 1200` (`GDI_EXIT=0`), and `VCA_UI_BACKEND=webview2 vca.exe gui --smoke-ms 2500` (`WEBVIEW2_EXIT=0`) all exited `0`.
+  - Prior full-suite baselines: **557 passed; 0 failed; 19 ignored** on `4293b71`; **531 passed; 0 failed; 17 ignored** on `1e19379` (`vca_setup.exe` = **852,992 bytes**, `26-12-2026 01:12:29`).

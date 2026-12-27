@@ -389,3 +389,27 @@ Resolved the 10 real-world defects captured during the first live testing sessio
 - On `5c31a15`: `cargo fmt --all` clean, `cargo clippy --all-targets -j 2 -- -D warnings` clean (`0 warnings`), `cargo test -j 2 --lib intent::parser` **28 passed; 0 failed; 0 ignored**, release binary rebuilt at `target/release/vca.exe` (**35,875,328 bytes**, `26-12-2026 23:02:12`), and `--smoke-ms 1500` exited `0`.
 - Reclaimed `85.6 GB` on `D:` by removing stale `target/debug` and `target/release_check` build caches.
 - Note: Old Dec 2 installed copy at `C:\Users\subha\AppData\Local\Programs\VCA\vca.exe` remains referenced by Chrome's Native Messaging manifest until reinstalled.
+
+---
+
+## Frontend Redesign, Lock-Free Shared TTS & Live Reload Audit (`8d85bb3`)
+*Recorded: 2026-12-27 | Branch: `main` | Head: `8d85bb3` (pushed to `origin/main`)*
+
+### Root Causes Found & Fixed
+- **Stale live `ReloadConfig`:** `src/ui/ipc.rs` and `src/ui/win32_gui.rs` saved `preferences.toml` and emitted `ReloadConfig`, which called `sync_runtime_preferences()` instead of `load_user_preferences(None)` — leaving `tts_rate`/`tts_volume`/`response_style` stale until restart, never rebinding global hotkeys, never refreshing `ApplicationRegistry`, and unconditionally shutting down + re-warming the LLM provider.
+- **Settings safety gaps:** `SettingsDraft` only checked `!is_empty()` on hotkeys, wrote `config.toml` before validating folder pairs, and used `.unwrap_or_default()` on `applications.toml` (silently wiping corrupt files).
+- **Audio/parser/HTTP fixes:** Dropped the overly broad `"os error"` match from `is_recoverable_cpal_error`, restricted `effective_summarize_norm` to utterance-start prefixes (no mid-sentence `split_once`), and reused a `OnceLock<reqwest::Client>` across `inspect_ollama_inventory` / `unload_ollama_model`.
+- **TTS duplication & real-time mutex locking:** Extracted ~190 duplicated lines from `onecore_tts.rs` and `kokoro_tts.rs` into `src/speech/audio_output.rs` using lock-free SPSC `ringbuf::HeapRb<f32>`, `ProducerWake` (`AtomicBool` + `park_timeout`), zero `.unwrap()` in callbacks, and Catmull-Rom cubic Hermite resampling (`resample_cubic`). Promoted `tts_engine`/`tts_voice` to `UserPreferences` + `SettingsDraft` with `TtsVoiceInfo`, `list_available_voices()`, and `preview_voice()`.
+- **IPC overhead, HiDPI bugs & WebView2 frontend redesign:** Extracted `src/ui/diagnostics.rs`, added `OutboundCache` delta sync (stopping per-event `preferences.toml` disk reads and static catalog/draft resends), fixed double `runtime.snapshot()`, added `scale_dip` + `WM_DPICHANGED`, `DWMWA_CAPTION_COLOR` / `DWMWA_TEXT_COLOR`, topmost compact mode, cached `OnceLock` HTML & pill backbuffer, tooltip-deduped tray updates, 4×4 supersampled premultiplied BGRA icon, native `IFileOpenDialog` browsing, and ~15 Hz `WM_VCA_MIC_LEVEL` RMS forwarding. Rebuilt `assets/ui/{index.html,styles.css,app.js}` as a matte dark zinc/charcoal 2-zone shell (nav rail + health popover, live 7-bar RMS equalizer, copy on every activity item, 7-section Settings w/ TTS preview, hotkey recorder, Browse pickers, aliases editor, shortcuts, `localStorage` history) and fixed double clipboard copy, stuck `awaitingSaveAck`, hardcoded `cancelBtn.disabled = false`, command pill rebuilds, and compact focus trapping.
+
+### Exact Verification Results (`2026-12-27`)
+- `cargo fmt --all -- --check`: **PASS (`0` diffs)**
+- `node --check assets/ui/app.js`: **PASS (`exit 0`; `0` forbidden sinks, `0` external URLs, `0` stray hex outside `:root`)**
+- `cargo clippy --all-targets -j 2 -- -D warnings`: **PASS (`0 warnings`)**
+- `cargo test -j 2`: **586 passed; 0 failed; 19 ignored** across **24 targets** (`2` ignored in `src/lib.rs`, `17` opt-in live hardware/desktop tests in `tests/windows_integration.rs`). *Note:* Two timing-sensitive tests hit one-off contention on initial run and passed cleanly on immediate re-run (`phase3_integration_tests::scenario_10_parse_resolve_and_plan_latency_is_well_under_5ms` `max=66.091ms` debug spike -> `18/18`; `phase7_runtime_ui_tests::phase7_model_offload_and_switch_updates_diagnostics` `80ms` wait racing cold Schannel TLS init -> `11/11` twice).
+- `cargo build --release -j 2`: **PASS (`3m 33s`)**
+- Live release checks: `vca.exe status` exited `0` (`Parakeet TDT 0.6B v3 (int8)` ready, Chrome Bridge connected, `10` models, `35.3 MB WS / 3.5 MB Private`), `vca.exe gui --smoke-ms 1200` (`GDI_EXIT=0`), `VCA_UI_BACKEND=webview2 vca.exe gui --smoke-ms 2500` (`WEBVIEW2_EXIT=0`), and manual live launch visually approved (`8d85bb3`).
+
+### Remaining Follow-Ups
+- Incremental modularization of `src/execution/engine.rs`, `src/intent/parser.rs`, and `src/main.rs`.
+- Physical-keypress PTT manual QA (`live_physical_ptt_to_transcript_workflow`) and reinstalling over the Dec 2 `AppData\Local\Programs\VCA\vca.exe` copy when ready.
