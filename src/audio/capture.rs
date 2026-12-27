@@ -6,7 +6,7 @@ use crate::audio::ring_buffer::{BoundedAudioRing, CaptureMetricsSnapshot, RingPr
 use crate::config::AudioConfig;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{Device, SampleFormat, Stream, StreamConfig};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -41,6 +41,10 @@ pub trait ActiveCaptureHandle: Send {
     fn is_healthy(&self) -> bool;
     fn last_error(&self) -> Option<String>;
     fn metrics(&self) -> CaptureMetricsSnapshot;
+    /// Returns the smoothed microphone RMS level in `0.0..=1.0`, if supported by the backend.
+    fn audio_level(&self) -> Option<f32> {
+        None
+    }
     fn stop_and_drain(self: Box<Self>) -> Result<CapturedAudio, AudioError>;
 }
 
@@ -272,6 +276,8 @@ impl CpalAudioCapture {
             * u64::from(config.max_recording_secs.max(1))) as usize;
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_clone = Arc::clone(&stop_flag);
+        let audio_level_bits = Arc::new(AtomicU32::new(0.0f32.to_bits()));
+        let level_clone = Arc::clone(&audio_level_bits);
 
         let drain_join = std::thread::Builder::new()
             .name("vca-audio-drain".to_string())
@@ -281,14 +287,18 @@ impl CpalAudioCapture {
                 );
                 while !stop_clone.load(Ordering::Acquire) {
                     if accumulated.len() < max_accum_samples {
-                        let _ = cons.drain_all(&mut accumulated);
+                        let start = accumulated.len();
+                        let popped = cons.drain_all(&mut accumulated);
+                        let batch = &accumulated[start..start + popped];
+                        update_smoothed_rms(&level_clone, batch);
                         if accumulated.len() > max_accum_samples {
                             accumulated.truncate(max_accum_samples);
                         }
                     } else {
                         // Discard beyond max_recording_secs safely so memory stays bounded.
                         let mut scratch = [0.0f32; 1024];
-                        let _ = cons.pop_into(&mut scratch);
+                        let popped = cons.pop_into(&mut scratch);
+                        update_smoothed_rms(&level_clone, &scratch[..popped]);
                     }
                     std::thread::sleep(Duration::from_millis(20));
                 }
@@ -298,6 +308,7 @@ impl CpalAudioCapture {
                         accumulated.truncate(max_accum_samples);
                     }
                 }
+                level_clone.store(0.0f32.to_bits(), Ordering::Release);
                 accumulated
             })
             .map_err(|e| {
@@ -311,6 +322,7 @@ impl CpalAudioCapture {
             format,
             metrics,
             last_error,
+            audio_level_bits,
             stop_flag,
             drain_join: Some(drain_join),
         })
@@ -379,6 +391,7 @@ pub struct ActiveAudioCapture {
     format: AudioFormatSpec,
     metrics: Arc<cpal_metrics_alias::CaptureCallbackMetrics>,
     last_error: Arc<Mutex<Option<String>>>,
+    audio_level_bits: Arc<AtomicU32>,
     stop_flag: Arc<AtomicBool>,
     drain_join: Option<JoinHandle<Vec<f32>>>,
 }
@@ -398,16 +411,29 @@ impl ActiveCaptureHandle for ActiveAudioCapture {
         self.metrics.snapshot()
     }
 
+    fn audio_level(&self) -> Option<f32> {
+        let val = f32::from_bits(self.audio_level_bits.load(Ordering::Relaxed));
+        Some(if val.is_finite() {
+            val.clamp(0.0, 1.0)
+        } else {
+            0.0
+        })
+    }
+
     fn stop_and_drain(mut self: Box<Self>) -> Result<CapturedAudio, AudioError> {
         // Drop stream first so no further WASAPI callbacks fire.
         self._stream.take();
         self.stop_flag.store(true, Ordering::Release);
+        self.audio_level_bits
+            .store(0.0f32.to_bits(), Ordering::Release);
         let samples_interleaved = match self.drain_join.take() {
             Some(h) => h
                 .join()
                 .map_err(|_| AudioError::Backend("audio drain thread panicked".to_string()))?,
             None => Vec::new(),
         };
+        self.audio_level_bits
+            .store(0.0f32.to_bits(), Ordering::Release);
         let mut device_error = self.last_error();
         let metrics = self.metrics.snapshot();
 
@@ -435,10 +461,48 @@ impl Drop for ActiveAudioCapture {
     fn drop(&mut self) {
         self._stream.take();
         self.stop_flag.store(true, Ordering::Release);
+        self.audio_level_bits
+            .store(0.0f32.to_bits(), Ordering::Release);
         if let Some(handle) = self.drain_join.take() {
             let _ = handle.join();
         }
     }
+}
+
+fn compute_rms(samples: &[f32]) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let mut sum_sq = 0.0f64;
+    for &s in samples {
+        let v = if s.is_finite() { f64::from(s) } else { 0.0 };
+        sum_sq += v * v;
+    }
+    let rms = (sum_sq / samples.len() as f64).sqrt() as f32;
+    if rms.is_finite() {
+        rms.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+fn update_smoothed_rms(level_bits: &AtomicU32, batch: &[f32]) {
+    let prev_raw = f32::from_bits(level_bits.load(Ordering::Relaxed));
+    let prev = if prev_raw.is_finite() {
+        prev_raw.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let next = if batch.is_empty() {
+        let decayed = prev * 0.82;
+        if decayed < 0.0005 { 0.0 } else { decayed }
+    } else {
+        let instant = compute_rms(batch);
+        // Fast attack / smoother decay for responsive speech level metering off the RT thread.
+        let alpha = if instant > prev { 0.6 } else { 0.28 };
+        (prev * (1.0 - alpha) + instant * alpha).clamp(0.0, 1.0)
+    };
+    level_bits.store(next.to_bits(), Ordering::Relaxed);
 }
 
 fn build_typed_input_stream<E>(
@@ -527,15 +591,18 @@ where
 }
 
 fn is_recoverable_cpal_error(err: &cpal::Error) -> bool {
-    let msg = err.to_string();
-    if err.kind() == cpal::ErrorKind::PermissionDenied
+    is_recoverable_cpal_error_parts(err.kind(), &err.to_string())
+}
+
+fn is_recoverable_cpal_error_parts(kind: cpal::ErrorKind, msg: &str) -> bool {
+    if kind == cpal::ErrorKind::PermissionDenied
         || msg.contains("Access is denied")
         || msg.contains("-2147024891")
     {
         return false;
     }
     if matches!(
-        err.kind(),
+        kind,
         cpal::ErrorKind::DeviceNotAvailable
             | cpal::ErrorKind::DeviceChanged
             | cpal::ErrorKind::StreamInvalidated
@@ -557,7 +624,6 @@ fn is_recoverable_cpal_error(err: &cpal::Error) -> bool {
         "device invalidated",
         "device_invalidated",
         "endpoint",
-        "os error",
     ]
     .iter()
     .any(|needle| lower.contains(needle))
@@ -598,6 +664,7 @@ mod tests {
             metrics.device_disconnected.store(true, Ordering::Release);
         }
         let last_error = Arc::new(Mutex::new(err.map(str::to_string)));
+        let audio_level_bits = Arc::new(AtomicU32::new(0.0f32.to_bits()));
         let stop_flag = Arc::new(AtomicBool::new(false));
         let drain_join = std::thread::spawn(move || samples);
         Box::new(ActiveAudioCapture {
@@ -608,6 +675,7 @@ mod tests {
             },
             metrics,
             last_error,
+            audio_level_bits,
             stop_flag,
             drain_join: Some(drain_join),
         })
@@ -745,5 +813,55 @@ mod tests {
         let captured = handle.stop_and_drain().unwrap();
         assert_eq!(captured.samples_interleaved, vec![0.25]);
         assert!(!captured.had_overflow());
+    }
+
+    #[test]
+    fn generic_os_errors_are_not_treated_as_recoverable() {
+        assert!(!is_recoverable_cpal_error_parts(
+            cpal::ErrorKind::BackendError,
+            "driver failure (os error 5)"
+        ));
+        assert!(!is_recoverable_cpal_error_parts(
+            cpal::ErrorKind::Other,
+            "unexpected os error during capture"
+        ));
+        assert!(is_recoverable_cpal_error_parts(
+            cpal::ErrorKind::BackendError,
+            "AUDCLNT_E_DEVICE_INVALIDATED (0x88890004)"
+        ));
+        assert!(is_recoverable_cpal_error_parts(
+            cpal::ErrorKind::BackendError,
+            "audio endpoint unavailable"
+        ));
+        assert!(is_recoverable_cpal_error_parts(
+            cpal::ErrorKind::DeviceChanged,
+            "rerouted"
+        ));
+        assert!(!is_recoverable_cpal_error_parts(
+            cpal::ErrorKind::PermissionDenied,
+            "endpoint access denied"
+        ));
+    }
+
+    #[test]
+    fn smoothed_rms_tracks_audio_level_and_decays_to_zero() {
+        let level_bits = AtomicU32::new(0.0f32.to_bits());
+        let loud = vec![0.5f32; 128];
+        update_smoothed_rms(&level_bits, &loud);
+        let after_loud = f32::from_bits(level_bits.load(Ordering::Relaxed));
+        assert!(after_loud > 0.25 && after_loud <= 1.0);
+
+        for _ in 0..40 {
+            update_smoothed_rms(&level_bits, &[]);
+        }
+        let after_silence = f32::from_bits(level_bits.load(Ordering::Relaxed));
+        assert_eq!(after_silence, 0.0);
+
+        let handle = dummy_active_capture(vec![0.1, 0.2], false, None);
+        handle
+            .audio_level_bits
+            .store(0.42f32.to_bits(), Ordering::Release);
+        assert!((handle.audio_level().unwrap() - 0.42).abs() < 1e-4);
+        let _ = handle.stop_and_drain().unwrap();
     }
 }

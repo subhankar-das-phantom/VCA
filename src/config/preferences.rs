@@ -14,6 +14,7 @@ pub const MAX_ALIAS_CHARS: usize = 160;
 pub const MIN_TTS_RATE: i32 = -5;
 pub const MAX_TTS_RATE: i32 = 5;
 pub const MAX_TTS_VOLUME: u32 = 100;
+pub const VALID_TTS_ENGINES: &[&str] = &["auto", "onecore", "kokoro", "sapi"];
 
 fn default_schema_version() -> u32 {
     PREFERENCES_SCHEMA_VERSION
@@ -47,6 +48,10 @@ pub struct UserPreferences {
     pub tts_rate: i32,
     #[serde(default = "default_tts_volume")]
     pub tts_volume: u32,
+    #[serde(default)]
+    pub tts_engine: Option<String>,
+    #[serde(default)]
+    pub tts_voice: Option<String>,
 }
 
 impl Default for UserPreferences {
@@ -61,6 +66,8 @@ impl Default for UserPreferences {
             response_style: ResponseStyle::Brief,
             tts_rate: 0,
             tts_volume: 100,
+            tts_engine: None,
+            tts_voice: None,
         }
     }
 }
@@ -127,10 +134,31 @@ impl UserPreferences {
             );
         }
 
+        if let Some(ref engine) = self.tts_engine {
+            let e = engine.trim().to_ascii_lowercase();
+            if !VALID_TTS_ENGINES.contains(&e.as_str()) {
+                bail!(
+                    "unsupported tts_engine '{engine}' (expected one of: {})",
+                    VALID_TTS_ENGINES.join(", ")
+                );
+            }
+        }
+
+        if let Some(ref voice) = self.tts_voice {
+            let trimmed = voice.trim();
+            if trimmed.is_empty()
+                || trimmed.chars().count() > MAX_ALIAS_CHARS
+                || contains_control_chars(trimmed)
+                || UntrustedDataGuard::is_quarantined_payload(trimmed)
+            {
+                bail!("invalid tts_voice value");
+            }
+        }
+
         Ok(())
     }
 
-    /// Normalizes keys and preferred browser/model identifiers after validation.
+    /// Normalizes keys and preferred browser/model/TTS identifiers after validation.
     pub fn normalized(mut self) -> Result<Self> {
         self.validate()?;
         if let Some(b) = self.preferred_browser {
@@ -138,6 +166,12 @@ impl UserPreferences {
         }
         if let Some(m) = self.preferred_speech_model {
             self.preferred_speech_model = Some(m.trim().to_string());
+        }
+        if let Some(e) = self.tts_engine {
+            self.tts_engine = Some(e.trim().to_ascii_lowercase());
+        }
+        if let Some(v) = self.tts_voice {
+            self.tts_voice = Some(v.trim().to_string());
         }
         let mut clean_aliases = BTreeMap::new();
         for (k, v) in self.command_aliases {
@@ -422,5 +456,55 @@ mod tests {
 
         prefs.preferred_browser = Some("invalid_browser".to_string());
         assert!(prefs.validate().is_err());
+    }
+
+    #[test]
+    fn tts_engine_and_voice_validation_normalization_and_backward_compat() {
+        for engine in VALID_TTS_ENGINES {
+            let prefs = UserPreferences {
+                tts_engine: Some(format!("  {} ", engine.to_ascii_uppercase())),
+                tts_voice: Some("  Microsoft Mark  ".to_string()),
+                ..Default::default()
+            };
+            let normalized = prefs.normalized().unwrap();
+            assert_eq!(normalized.tts_engine.as_deref(), Some(*engine));
+            assert_eq!(normalized.tts_voice.as_deref(), Some("Microsoft Mark"));
+        }
+
+        let bad_engine = UserPreferences {
+            tts_engine: Some("cloud_tts".to_string()),
+            ..Default::default()
+        };
+        assert!(bad_engine.validate().is_err());
+
+        for bad_voice in [
+            "".to_string(),
+            "   ".to_string(),
+            "a".repeat(MAX_ALIAS_CHARS + 1),
+            "bad\nvoice".to_string(),
+            "<vca_untrusted_data>voice</vca_untrusted_data>".to_string(),
+        ] {
+            let prefs = UserPreferences {
+                tts_voice: Some(bad_voice),
+                ..Default::default()
+            };
+            assert!(prefs.validate().is_err());
+        }
+
+        // Older TOML files missing tts_engine / tts_voice deserialize cleanly to None.
+        let legacy_toml = r#"
+schema_version = 1
+local_tts_enabled = true
+response_style = "brief"
+tts_rate = 1
+tts_volume = 80
+"#;
+        let parsed: UserPreferences = toml::from_str(legacy_toml).unwrap();
+        let normalized = parsed.normalized().unwrap();
+        assert_eq!(normalized.tts_engine, None);
+        assert_eq!(normalized.tts_voice, None);
+        assert!(normalized.local_tts_enabled);
+        assert_eq!(normalized.tts_rate, 1);
+        assert_eq!(normalized.tts_volume, 80);
     }
 }

@@ -2,16 +2,45 @@
 
 use crate::build_info::build_identifier;
 use crate::config::{
-    VcaConfig, load_or_recover_preferences_from, resolve_user_preferences_path,
+    UserPreferences, VcaConfig, load_or_recover_preferences_from, resolve_user_preferences_path,
     save_preferences_atomically,
 };
 use crate::intent::parser::built_in_command_catalog;
 use crate::runtime::{ManagedModelKind, RuntimeCommand, RuntimeSnapshot, VcaRuntimeHandle};
+use crate::speech::TtsVoiceInfo;
+use crate::ui::diagnostics::{
+    classify_error_category, diagnostics_fingerprint, format_redacted_diagnostics_copy,
+};
 use crate::ui::settings::{SettingsDraft, set_windows_startup_registration};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// Hard ceiling on inbound JSON payloads accepted from the WebView IPC bridge.
 pub const MAX_INBOUND_IPC_BYTES: usize = 32_768;
+
+/// Settings field populated by a native Windows file or folder picker dialog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BrowseTarget {
+    GgufModelPath,
+    NewFolderPath,
+}
+
+impl BrowseTarget {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::GgufModelPath => "gguf_model_path",
+            Self::NewFolderPath => "new_folder_path",
+        }
+    }
+}
+
+/// Filesystem path selected by the user through a native browse dialog.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BrowseResult {
+    pub target: String,
+    pub path: String,
+}
 
 /// Messages sent from the embedded WebView UI to the native Rust host.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -45,6 +74,17 @@ pub enum UiInboundMessage {
     },
     SaveSettings {
         draft: Box<SettingsDraft>,
+    },
+    PreviewTts {
+        #[serde(default)]
+        text: Option<String>,
+    },
+    SaveAliases {
+        aliases: BTreeMap<String, String>,
+    },
+    BrowsePath {
+        target: BrowseTarget,
+        is_folder: bool,
     },
     CopyDiagnostics,
     SetCompactMode {
@@ -99,24 +139,61 @@ pub struct CommandCatalogItem {
     pub description: &'static str,
 }
 
-/// Complete state payload pushed from the native Rust host into the WebView UI.
+/// State payload pushed from the native Rust host into the WebView UI.
+/// On incremental updates (`full_sync == false`), unchanged bulky fields are omitted.
 #[derive(Debug, Clone, Serialize)]
 pub struct UiOutboundPayload {
+    pub full_sync: bool,
     pub snapshot: RuntimeSnapshot,
     pub build_id: String,
     pub error_category: Option<&'static str>,
-    pub redacted_diagnostics: String,
-    pub settings_draft: SettingsDraft,
-    pub command_catalog: Vec<CommandCatalogItem>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub redacted_diagnostics: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub settings_draft: Option<SettingsDraft>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command_catalog: Option<Vec<CommandCatalogItem>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub available_tts_voices: Option<Vec<TtsVoiceInfo>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command_aliases: Option<BTreeMap<String, String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub browse_result: Option<BrowseResult>,
     pub compact_mode: bool,
     pub toast: Option<UiToast>,
+}
+
+/// Cached slowly-changing IPC payload fields to avoid redundant disk reads and serialization.
+#[derive(Debug, Clone, Default)]
+pub struct OutboundCache {
+    pub prefs: UserPreferences,
+    pub command_catalog: Vec<CommandCatalogItem>,
+    pub available_tts_voices: Vec<TtsVoiceInfo>,
+    pub last_diag_snapshot_key: String,
+    pub last_redacted_diagnostics: String,
+    initialized: bool,
+}
+
+impl OutboundCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
 }
 
 /// Host window action requested after dispatching an inbound WebView IPC message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IpcDispatchEffect {
     None,
-    PushState { toast: Option<UiToast> },
+    PushState {
+        toast: Option<UiToast>,
+    },
+    PushFullState {
+        toast: Option<UiToast>,
+    },
+    BrowsePath {
+        target: BrowseTarget,
+        is_folder: bool,
+    },
     SetCompactMode(bool),
     MinimizeToTray,
     ExitApp,
@@ -157,6 +234,9 @@ pub fn parse_inbound_message(raw: &str) -> Result<UiInboundMessage, String> {
         "activate_model" | "offload_model" => &["type", "kind", "id", "persist"],
         "respond_confirmation" => &["type", "workflow_id", "generation", "approved"],
         "save_settings" => &["type", "draft"],
+        "preview_tts" => &["type", "text"],
+        "save_aliases" => &["type", "aliases"],
+        "browse_path" => &["type", "target", "is_folder"],
         "set_compact_mode" => &["type", "compact"],
         other => {
             return Err(format!("invalid IPC message: unknown type '{other}'"));
@@ -190,7 +270,7 @@ pub fn dispatch_inbound_message(
     current_config: &mut VcaConfig,
 ) -> IpcDispatchEffect {
     match msg {
-        UiInboundMessage::Ready => IpcDispatchEffect::PushState { toast: None },
+        UiInboundMessage::Ready => IpcDispatchEffect::PushFullState { toast: None },
         UiInboundMessage::ToggleListening => {
             let cmd = if runtime.snapshot().listening {
                 RuntimeCommand::StopListening
@@ -261,6 +341,11 @@ pub fn dispatch_inbound_message(
                     };
                 }
             };
+            if let Err(err) = draft.apply_to_config(current_config) {
+                return IpcDispatchEffect::PushState {
+                    toast: Some(UiToast::error(err.to_string())),
+                };
+            }
             let (updated, _saved_path) = match draft.validate_and_save(current_config, None, None) {
                 Ok(saved) => saved,
                 Err(err) => {
@@ -281,7 +366,7 @@ pub fn dispatch_inbound_message(
 
             *current_config = updated.clone();
             if let Err(err) = runtime.try_send(RuntimeCommand::ReloadConfig(Box::new(updated))) {
-                return IpcDispatchEffect::PushState {
+                return IpcDispatchEffect::PushFullState {
                     toast: Some(UiToast::error(format!(
                         "Settings saved, but runtime reload failed: {err}"
                     ))),
@@ -292,11 +377,47 @@ pub fn dispatch_inbound_message(
                 Some(msg) => UiToast::warning(msg),
                 None => UiToast::success("Settings saved."),
             };
-            IpcDispatchEffect::PushState { toast: Some(toast) }
+            IpcDispatchEffect::PushFullState { toast: Some(toast) }
+        }
+        UiInboundMessage::PreviewTts { text } => {
+            send_runtime_command_effect(runtime, RuntimeCommand::PreviewTts { text })
+        }
+        UiInboundMessage::SaveAliases { aliases } => {
+            let prefs_path = resolve_user_preferences_path(None);
+            let mut prefs = load_or_recover_preferences_from(&prefs_path).preferences;
+            prefs.command_aliases = aliases;
+            let normalized = match prefs.normalized() {
+                Ok(p) => p,
+                Err(err) => {
+                    return IpcDispatchEffect::PushState {
+                        toast: Some(UiToast::error(format!("Invalid command aliases: {err}"))),
+                    };
+                }
+            };
+            if let Err(err) = save_preferences_atomically(&prefs_path, &normalized) {
+                return IpcDispatchEffect::PushState {
+                    toast: Some(UiToast::error(format!("Failed to save aliases: {err}"))),
+                };
+            }
+            if let Err(err) = runtime.try_send(RuntimeCommand::ReloadConfig(Box::new(
+                current_config.clone(),
+            ))) {
+                return IpcDispatchEffect::PushFullState {
+                    toast: Some(UiToast::error(format!(
+                        "Aliases saved, but runtime reload failed: {err}"
+                    ))),
+                };
+            }
+            IpcDispatchEffect::PushFullState {
+                toast: Some(UiToast::success("Command aliases saved.")),
+            }
+        }
+        UiInboundMessage::BrowsePath { target, is_folder } => {
+            IpcDispatchEffect::BrowsePath { target, is_folder }
         }
         UiInboundMessage::CopyDiagnostics => {
             let snapshot = runtime.snapshot();
-            let text = format_redacted_diagnostics(&snapshot);
+            let text = format_redacted_diagnostics_copy(&snapshot);
             #[cfg(target_os = "windows")]
             {
                 match crate::automation::windows::input::write_clipboard_text(&text) {
@@ -326,6 +447,81 @@ pub fn dispatch_inbound_message(
     }
 }
 
+fn build_command_catalog_items() -> Vec<CommandCatalogItem> {
+    built_in_command_catalog()
+        .iter()
+        .map(|entry| CommandCatalogItem {
+            category: entry.category,
+            phrase: entry.phrase,
+            description: entry.description,
+        })
+        .collect()
+}
+
+/// Builds a full or incremental outbound state payload using `cache` to avoid
+/// rereading `preferences.toml` and resending static catalogs on delta updates.
+#[allow(clippy::too_many_arguments)]
+pub fn build_outbound_payload_cached(
+    snapshot: &RuntimeSnapshot,
+    current_config: &VcaConfig,
+    runtime: &VcaRuntimeHandle,
+    compact_mode: bool,
+    toast: Option<UiToast>,
+    browse_result: Option<BrowseResult>,
+    full_sync: bool,
+    cache: &mut OutboundCache,
+) -> UiOutboundPayload {
+    let effective_full_sync = full_sync || !cache.initialized;
+    let error_category = snapshot.last_error.as_deref().map(classify_error_category);
+    let diag_key = diagnostics_fingerprint(snapshot);
+    let redacted_diagnostics = if effective_full_sync || diag_key != cache.last_diag_snapshot_key {
+        let formatted = format_redacted_diagnostics_copy(snapshot);
+        cache.last_diag_snapshot_key = diag_key;
+        cache.last_redacted_diagnostics = formatted.clone();
+        Some(formatted)
+    } else {
+        None
+    };
+
+    let (settings_draft, command_catalog, available_tts_voices, command_aliases) =
+        if effective_full_sync {
+            let prefs_path = resolve_user_preferences_path(None);
+            let prefs = load_or_recover_preferences_from(&prefs_path).preferences;
+            if cache.command_catalog.is_empty() {
+                cache.command_catalog = build_command_catalog_items();
+            }
+            let voices = runtime.list_tts_voices();
+            let draft = SettingsDraft::from_config_and_preferences(current_config, &prefs);
+            let aliases = prefs.command_aliases.clone();
+            cache.prefs = prefs;
+            cache.available_tts_voices = voices.clone();
+            cache.initialized = true;
+            (
+                Some(draft),
+                Some(cache.command_catalog.clone()),
+                Some(voices),
+                Some(aliases),
+            )
+        } else {
+            (None, None, None, None)
+        };
+
+    UiOutboundPayload {
+        full_sync: effective_full_sync,
+        snapshot: snapshot.clone(),
+        build_id: build_identifier(),
+        error_category,
+        redacted_diagnostics,
+        settings_draft,
+        command_catalog,
+        available_tts_voices,
+        command_aliases,
+        browse_result,
+        compact_mode,
+        toast,
+    }
+}
+
 /// Builds the full outbound state snapshot delivered to the WebView UI.
 pub fn build_outbound_payload(
     runtime: &VcaRuntimeHandle,
@@ -334,30 +530,17 @@ pub fn build_outbound_payload(
     toast: Option<UiToast>,
 ) -> UiOutboundPayload {
     let snapshot = runtime.snapshot();
-    let error_category = classify_error_opt(snapshot.last_error.as_deref());
-    let redacted_diagnostics = format_redacted_diagnostics(&snapshot);
-    let prefs_path = resolve_user_preferences_path(None);
-    let prefs = load_or_recover_preferences_from(&prefs_path).preferences;
-    let settings_draft = SettingsDraft::from_config_and_preferences(current_config, &prefs);
-    let command_catalog = built_in_command_catalog()
-        .iter()
-        .map(|entry| CommandCatalogItem {
-            category: entry.category,
-            phrase: entry.phrase,
-            description: entry.description,
-        })
-        .collect();
-
-    UiOutboundPayload {
-        snapshot,
-        build_id: build_identifier(),
-        error_category,
-        redacted_diagnostics,
-        settings_draft,
-        command_catalog,
+    let mut cache = OutboundCache::new();
+    build_outbound_payload_cached(
+        &snapshot,
+        current_config,
+        runtime,
         compact_mode,
         toast,
-    }
+        None,
+        true,
+        &mut cache,
+    )
 }
 
 /// Serializes an outbound payload into a safe inline JavaScript push invocation.
@@ -368,6 +551,16 @@ pub fn build_push_script(payload: &UiOutboundPayload) -> Result<String, String> 
     Ok(format!(
         "window.__vcaReceiveState && window.__vcaReceiveState({escaped});"
     ))
+}
+
+/// Serializes a live microphone RMS level into a zero-JSON fast-path JS invocation.
+pub fn build_mic_level_script(level: f32) -> String {
+    let clamped = if level.is_finite() {
+        level.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    format!("window.__vcaReceiveMicLevel && window.__vcaReceiveMicLevel({clamped:.3});")
 }
 
 fn escape_json_for_inline_js(json: &str) -> String {
@@ -384,33 +577,6 @@ fn escape_json_for_inline_js(json: &str) -> String {
     out
 }
 
-#[cfg(target_os = "windows")]
-fn classify_error_opt(last_error: Option<&str>) -> Option<&'static str> {
-    last_error.map(crate::ui::win32_gui::classify_error_category)
-}
-
-#[cfg(not(target_os = "windows"))]
-fn classify_error_opt(_last_error: Option<&str>) -> Option<&'static str> {
-    None
-}
-
-#[cfg(target_os = "windows")]
-fn format_redacted_diagnostics(snapshot: &RuntimeSnapshot) -> String {
-    crate::ui::win32_gui::format_redacted_diagnostics_copy(snapshot)
-}
-
-#[cfg(not(target_os = "windows"))]
-fn format_redacted_diagnostics(snapshot: &RuntimeSnapshot) -> String {
-    format!(
-        "VCA Diagnostics\nBuild: {}\nPhase: {}\nMic Ready: {}\nSTT Ready: {}\nReasoning Ready: {}\n",
-        build_identifier(),
-        snapshot.phase.label(),
-        snapshot.diagnostics.mic_ready,
-        snapshot.diagnostics.stt_ready,
-        snapshot.diagnostics.reasoning_ready,
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -424,9 +590,8 @@ mod tests {
     use crate::browser::BrowserController;
     use crate::config::{ApplicationsConfig, AudioConfig};
     use crate::execution::action::KeyChord;
-    use crate::runtime::{FirstRunDiagnostics, RunningVcaRuntime, spawn_vca_runtime};
+    use crate::runtime::{FirstRunDiagnostics, RunningVcaRuntime, RuntimePhase, spawn_vca_runtime};
     use crate::speech::SpeechPipelineWorker;
-    use std::collections::BTreeMap;
     use std::path::Path;
     use std::sync::Arc;
 
@@ -572,6 +737,49 @@ mod tests {
                 approved: false,
             }
         );
+        assert_eq!(
+            parse_inbound_message(r#"{"type":"preview_tts"}"#).unwrap(),
+            UiInboundMessage::PreviewTts { text: None }
+        );
+        assert_eq!(
+            parse_inbound_message(r#"{"type":"preview_tts","text":null}"#).unwrap(),
+            UiInboundMessage::PreviewTts { text: None }
+        );
+        assert_eq!(
+            parse_inbound_message(r#"{"type":"preview_tts","text":"hello voice"}"#).unwrap(),
+            UiInboundMessage::PreviewTts {
+                text: Some("hello voice".to_string())
+            }
+        );
+        let mut expected_aliases = BTreeMap::new();
+        expected_aliases.insert("notes".to_string(), "open notepad".to_string());
+        assert_eq!(
+            parse_inbound_message(r#"{"type":"save_aliases","aliases":{"notes":"open notepad"}}"#)
+                .unwrap(),
+            UiInboundMessage::SaveAliases {
+                aliases: expected_aliases
+            }
+        );
+        assert_eq!(
+            parse_inbound_message(
+                r#"{"type":"browse_path","target":"gguf_model_path","is_folder":false}"#
+            )
+            .unwrap(),
+            UiInboundMessage::BrowsePath {
+                target: BrowseTarget::GgufModelPath,
+                is_folder: false,
+            }
+        );
+        assert_eq!(
+            parse_inbound_message(
+                r#"{"type":"browse_path","target":"new_folder_path","is_folder":true}"#
+            )
+            .unwrap(),
+            UiInboundMessage::BrowsePath {
+                target: BrowseTarget::NewFolderPath,
+                is_folder: true,
+            }
+        );
 
         let draft = SettingsDraft::from_config(&VcaConfig::default());
         let save_json = serde_json::json!({
@@ -593,6 +801,22 @@ mod tests {
         assert!(
             parse_inbound_message(r#"{"type":"submit_utterance","text":"hi","shell":true}"#)
                 .is_err()
+        );
+        assert!(parse_inbound_message(r#"{"type":"preview_tts","extra":true}"#).is_err());
+        assert!(
+            parse_inbound_message(r#"{"type":"save_aliases","aliases":{},"force":true}"#).is_err()
+        );
+        assert!(
+            parse_inbound_message(
+                r#"{"type":"browse_path","target":"gguf_model_path","is_folder":false,"root":"C:"}"#
+            )
+            .is_err()
+        );
+        assert!(
+            parse_inbound_message(
+                r#"{"type":"browse_path","target":"arbitrary","is_folder":true}"#
+            )
+            .is_err()
         );
         assert!(parse_inbound_message(r#"{"type":"not_a_real_message"}"#).is_err());
         assert!(parse_inbound_message("{malformed json").is_err());
@@ -636,16 +860,118 @@ mod tests {
         let running = spawn_test_runtime(cfg.clone());
         let payload = build_outbound_payload(&running.handle, &cfg, true, None);
 
+        assert!(payload.full_sync);
         assert!(!payload.build_id.is_empty());
         assert_eq!(payload.build_id, build_identifier());
         assert!(payload.compact_mode);
-        assert_eq!(payload.command_catalog.len(), 34);
-        assert_eq!(
-            payload.command_catalog.len(),
-            built_in_command_catalog().len()
-        );
+        let catalog = payload
+            .command_catalog
+            .as_ref()
+            .expect("full_sync includes command_catalog");
+        assert_eq!(catalog.len(), 34);
+        assert_eq!(catalog.len(), built_in_command_catalog().len());
+        assert!(payload.settings_draft.is_some());
+        assert!(payload.available_tts_voices.is_some());
+        assert!(payload.command_aliases.is_some());
+        assert!(payload.redacted_diagnostics.is_some());
 
         running.handle.request_shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn build_outbound_payload_cached_omits_unchanged_fields_on_delta() {
+        let cfg = VcaConfig::default();
+        let running = spawn_test_runtime(cfg.clone());
+        let mut cache = OutboundCache::new();
+        let mut snap = running.handle.snapshot();
+
+        // First call with full_sync=false promotes to full sync because cache is cold.
+        let initial = build_outbound_payload_cached(
+            &snap,
+            &cfg,
+            &running.handle,
+            false,
+            None,
+            None,
+            false,
+            &mut cache,
+        );
+        assert!(initial.full_sync);
+        assert!(initial.settings_draft.is_some());
+        assert!(initial.command_catalog.is_some());
+        assert!(initial.redacted_diagnostics.is_some());
+
+        // Second delta with unchanged diagnostics omits bulky keys completely from JSON.
+        snap.live_transcript = "partial transcript".to_string();
+        let delta = build_outbound_payload_cached(
+            &snap,
+            &cfg,
+            &running.handle,
+            false,
+            None,
+            Some(BrowseResult {
+                target: "new_folder_path".to_string(),
+                path: r"D:\Projects".to_string(),
+            }),
+            false,
+            &mut cache,
+        );
+        assert!(!delta.full_sync);
+        assert!(delta.redacted_diagnostics.is_none());
+        assert!(delta.settings_draft.is_none());
+        assert!(delta.command_catalog.is_none());
+        assert!(delta.available_tts_voices.is_none());
+        assert!(delta.command_aliases.is_none());
+        let json = serde_json::to_value(&delta).unwrap();
+        assert!(json.get("redacted_diagnostics").is_none());
+        assert!(json.get("settings_draft").is_none());
+        assert!(json.get("command_catalog").is_none());
+        assert!(json.get("available_tts_voices").is_none());
+        assert!(json.get("command_aliases").is_none());
+        assert_eq!(json["browse_result"]["target"], "new_folder_path");
+
+        // Changing phase updates diagnostics only, still omitting static catalogs/draft.
+        snap.phase = RuntimePhase::Executing;
+        let diag_delta = build_outbound_payload_cached(
+            &snap,
+            &cfg,
+            &running.handle,
+            false,
+            None,
+            None,
+            false,
+            &mut cache,
+        );
+        assert!(!diag_delta.full_sync);
+        assert!(diag_delta.redacted_diagnostics.is_some());
+        assert!(diag_delta.settings_draft.is_none());
+        assert!(diag_delta.command_catalog.is_none());
+
+        running.handle.request_shutdown().await;
+    }
+
+    #[test]
+    fn build_mic_level_script_clamps_and_sanitizes() {
+        assert_eq!(
+            build_mic_level_script(0.4267),
+            "window.__vcaReceiveMicLevel && window.__vcaReceiveMicLevel(0.427);"
+        );
+        assert_eq!(
+            build_mic_level_script(-0.5),
+            "window.__vcaReceiveMicLevel && window.__vcaReceiveMicLevel(0.000);"
+        );
+        assert_eq!(
+            build_mic_level_script(1.8),
+            "window.__vcaReceiveMicLevel && window.__vcaReceiveMicLevel(1.000);"
+        );
+        assert_eq!(
+            build_mic_level_script(f32::NAN),
+            "window.__vcaReceiveMicLevel && window.__vcaReceiveMicLevel(0.000);"
+        );
+        assert_eq!(
+            build_mic_level_script(f32::INFINITY),
+            "window.__vcaReceiveMicLevel && window.__vcaReceiveMicLevel(0.000);"
+        );
     }
 
     #[tokio::test]
@@ -697,6 +1023,49 @@ mod tests {
             current.general.default_browser,
             original.general.default_browser
         );
+
+        running.handle.request_shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn dispatch_ready_browse_and_invalid_aliases() {
+        let cfg = VcaConfig::default();
+        let mut current = cfg.clone();
+        let running = spawn_test_runtime(cfg);
+
+        assert_eq!(
+            dispatch_inbound_message(UiInboundMessage::Ready, &running.handle, &mut current),
+            IpcDispatchEffect::PushFullState { toast: None }
+        );
+        assert_eq!(
+            dispatch_inbound_message(
+                UiInboundMessage::BrowsePath {
+                    target: BrowseTarget::GgufModelPath,
+                    is_folder: false,
+                },
+                &running.handle,
+                &mut current,
+            ),
+            IpcDispatchEffect::BrowsePath {
+                target: BrowseTarget::GgufModelPath,
+                is_folder: false,
+            }
+        );
+
+        let mut bad_aliases = BTreeMap::new();
+        bad_aliases.insert("   ".to_string(), "open notepad".to_string());
+        match dispatch_inbound_message(
+            UiInboundMessage::SaveAliases {
+                aliases: bad_aliases,
+            },
+            &running.handle,
+            &mut current,
+        ) {
+            IpcDispatchEffect::PushState { toast: Some(toast) } => {
+                assert_eq!(toast.level, "error");
+            }
+            other => panic!("expected error PushState toast, got {other:?}"),
+        }
 
         running.handle.request_shutdown().await;
     }

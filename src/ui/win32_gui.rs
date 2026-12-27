@@ -3749,6 +3749,8 @@ unsafe extern "system" fn settings_wnd_proc(
                     clipboard_history_enabled: st.clipboard_history_enabled,
                     tts_rate,
                     tts_volume,
+                    tts_engine: st.base_preferences.tts_engine.clone().unwrap_or_default(),
+                    tts_voice: st.base_preferences.tts_voice.clone().unwrap_or_default(),
                     new_folder_name: get_i(ID_SET_FOLDER_NAME),
                     new_folder_path: get_i(ID_SET_FOLDER_PATH),
                 };
@@ -4140,155 +4142,7 @@ struct SetupDialogState {
     copied_ok: bool,
 }
 
-pub(crate) fn classify_error_category(msg: &str) -> &'static str {
-    let lower = msg.to_ascii_lowercase();
-    if lower.contains("timeout") || lower.contains("timed out") {
-        "timeout"
-    } else if lower.contains("denied") || lower.contains("permission") || lower.contains("blocked")
-    {
-        "permission_or_policy"
-    } else if lower.contains("cancel") {
-        "cancelled"
-    } else if lower.contains("not found") || lower.contains("missing") || lower.contains("no such")
-    {
-        "not_found"
-    } else if lower.contains("connect") || lower.contains("refused") || lower.contains("offline") {
-        "connection_failed"
-    } else if lower.contains("invalid") || lower.contains("parse") || lower.contains("bound") {
-        "validation_error"
-    } else if lower.contains("audio") || lower.contains("mic") || lower.contains("stt") {
-        "audio_or_stt_error"
-    } else {
-        "runtime_error"
-    }
-}
-
-/// Formats strictly technical diagnostics safe for clipboard sharing.
-/// NEVER includes raw dictated text, transcripts, clipboard contents, credentials, or page text.
-pub(crate) fn format_redacted_diagnostics_copy(snap: &RuntimeSnapshot) -> String {
-    let d = &snap.diagnostics;
-    let vt = &snap.voice_telemetry;
-    let p = &snap.privacy;
-    let (state_label, _, _, _) = visual_state_badge(snap);
-
-    let last_ptt_ms = vt
-        .last_press_to_audio_start_ms
-        .map(|ms| format!("{ms:.1}ms"))
-        .unwrap_or_else(|| "n/a".to_string());
-    let last_cancel_ms = vt
-        .last_cancel_latency_ms
-        .map(|ms| format!("{ms:.1}ms"))
-        .unwrap_or_else(|| "n/a".to_string());
-    let last_turn = vt
-        .last_turn
-        .as_ref()
-        .map(|t| t.format_compact())
-        .unwrap_or_else(|| "none".to_string());
-
-    let recent_phases: Vec<&'static str> = snap
-        .recent_activity
-        .iter()
-        .rev()
-        .take(10)
-        .map(|e| e.phase.label())
-        .collect();
-    let recent_err_cats: Vec<String> = snap
-        .recent_errors
-        .iter()
-        .rev()
-        .take(10)
-        .map(|e| {
-            format!(
-                "#{} {}: {}",
-                e.seq,
-                e.source,
-                classify_error_category(&e.message)
-            )
-        })
-        .collect();
-
-    let tts_state = match snap.tts_status.state {
-        TtsPlaybackState::Idle => "Idle",
-        TtsPlaybackState::Speaking => "Speaking",
-        TtsPlaybackState::Paused => "Paused",
-        TtsPlaybackState::Unavailable => "Unavailable",
-    };
-
-    format!(
-        "VCA Diagnostics (Redacted — no transcript, clipboard, credentials, or page contents)\n\
-        Build: {}\n\
-        Version: {}\n\
-        Phase: {} | VisualState: {} | Listening: {} | Dictating: {}\n\
-        Components:\n\
-          - Mic: ready={} (audio_devices={})\n\
-          - STT: ready={}\n\
-          - Reasoning: enabled={} backend={} ready={} ollama_running={} models={}\n\
-          - Chrome Bridge: manifest={} connected={}\n\
-          - TTS: state={} backend={} has_error={}\n\
-          - Registry: apps={} folders={}\n\
-        Timing Stats:\n\
-          - Turns: {} | Presses: {} | Executed: {} | Unresolved: {} | NoSpeech: {} | Missed: {} | RecErrors: {} | Cancelled: {}\n\
-          - Last PTT->Audio: {} | Last Cancel: {}\n\
-          - Last Turn: {}\n\
-        Privacy Flags:\n\
-          - local_only={} on_demand_capture={} on_demand_clipboard={} incognito={} extracted_chars={} retained_turns={}\n\
-        Recent Activity Phases: {}\n\
-        Recent Error Categories: {}\n\
-        Last Error Category: {}\n",
-        build_identifier(),
-        d.version,
-        snap.phase.label(),
-        state_label,
-        snap.listening,
-        snap.dictating,
-        d.mic_ready,
-        d.audio_devices.len(),
-        d.stt_ready,
-        d.reasoning_enabled,
-        d.reasoning_backend,
-        d.reasoning_ready,
-        d.ollama_daemon_running,
-        d.models.len(),
-        d.chrome_manifest_present,
-        d.chrome_bridge_connected,
-        tts_state,
-        snap.tts_status.backend_label,
-        snap.tts_status.last_error.is_some(),
-        d.registered_apps_count,
-        d.registered_folders_count,
-        vt.turn_seq,
-        vt.press_count,
-        vt.executed_count,
-        vt.unresolved_count,
-        vt.no_speech_count,
-        vt.missed_activation_count,
-        vt.recognition_error_count,
-        vt.cancelled_count,
-        last_ptt_ms,
-        last_cancel_ms,
-        last_turn,
-        p.local_only_inference,
-        p.screen_capture_on_demand_only,
-        p.clipboard_on_demand_only,
-        p.browser_incognito,
-        p.extracted_chars,
-        p.retained_turns,
-        if recent_phases.is_empty() {
-            "none".to_string()
-        } else {
-            recent_phases.join(", ")
-        },
-        if recent_err_cats.is_empty() {
-            "none".to_string()
-        } else {
-            recent_err_cats.join("; ")
-        },
-        snap.last_error
-            .as_deref()
-            .map(classify_error_category)
-            .unwrap_or("none"),
-    )
-}
+pub(crate) use crate::ui::diagnostics::format_redacted_diagnostics_copy;
 
 fn format_setup_guide(d: &FirstRunDiagnostics) -> String {
     let devs = if d.audio_devices.is_empty() {

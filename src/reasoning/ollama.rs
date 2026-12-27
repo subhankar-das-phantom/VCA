@@ -98,16 +98,28 @@ pub struct OllamaModelInfo {
     pub vram_bytes: u64,
 }
 
+fn shared_loopback_probe_client() -> Result<&'static reqwest::Client, String> {
+    static CLIENT: std::sync::OnceLock<Result<reqwest::Client, String>> =
+        std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(Duration::from_millis(800))
+                .build()
+                .map_err(|e| format!("failed to build shared Ollama loopback HTTP client: {e}"))
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
 /// Queries loopback Ollama `/api/tags` and `/api/ps` without starting a daemon or downloading weights.
 pub async fn inspect_ollama_inventory(
     raw_endpoint: &str,
 ) -> Result<(bool, Vec<OllamaModelInfo>), String> {
     let endpoint = validate_loopback_endpoint(raw_endpoint).map_err(|e| e.to_string())?;
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .connect_timeout(Duration::from_millis(200))
-        .build()
-        .map_err(|e| format!("failed to build Ollama probe HTTP client: {e}"))?;
+    let client = shared_loopback_probe_client()?;
 
     let tags_url = format!("{endpoint}/api/tags");
     let tags_resp = match client
@@ -294,11 +306,7 @@ pub fn scan_offline_ollama_manifests() -> Vec<OllamaModelInfo> {
 /// Immediately unloads an active Ollama model from VRAM/RAM using `keep_alive: 0`.
 pub async fn unload_ollama_model(raw_endpoint: &str, model_name: &str) -> Result<(), String> {
     let endpoint = validate_loopback_endpoint(raw_endpoint).map_err(|e| e.to_string())?;
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .connect_timeout(Duration::from_millis(800))
-        .build()
-        .map_err(|e| format!("failed to build Ollama unload client: {e}"))?;
+    let client = shared_loopback_probe_client()?;
     let payload = json!({
         "model": model_name,
         "keep_alive": 0,

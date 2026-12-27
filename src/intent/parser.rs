@@ -676,17 +676,26 @@ fn parse_single_clause(
         }
     }
 
-    // Strip stray STT-captured lead-in before polite summarize requests
-    // (e.g., "The can you summarize the currently open notepad?").
+    // Strip stray STT-captured utterance-start lead-in before polite summarize requests
+    // (e.g., "The can you summarize the currently open notepad?"). Never match mid-sentence.
     let effective_summarize_norm = norm.strip_prefix("summarize ").or_else(|| {
-        [
+        const LEAD_INS: &[&str] = &["", "the ", "a ", "an ", "hey ", "ok ", "okay ", "so "];
+        const POLITE_PREFIXES: &[&str] = &[
             "can you summarize ",
             "could you summarize ",
             "would you summarize ",
             "please summarize ",
-        ]
-        .iter()
-        .find_map(|p| norm.split_once(p).map(|(_, after)| after))
+        ];
+        for lead in LEAD_INS {
+            if let Some(after_lead) = norm.strip_prefix(lead) {
+                for prefix in POLITE_PREFIXES {
+                    if let Some(after) = after_lead.strip_prefix(prefix) {
+                        return Some(after);
+                    }
+                }
+            }
+        }
+        None
     });
     if let Some(target_raw) = effective_summarize_norm
         && !norm.contains("summarize it in ")
@@ -8013,5 +8022,32 @@ mod tests {
         assert!(!is_summarize_utterance("Read the active window"));
         assert!(!is_summarize_utterance("Summarize it in Notepad"));
         assert!(!is_summarize_utterance("Summarize this in Notepad"));
+
+        // Mid-sentence polite summarize phrases must NOT be stripped into summarize commands.
+        for negated_or_mid in [
+            "don't please summarize notepad",
+            "write a doc explaining how to please summarize data",
+        ] {
+            let parsed = DeterministicParser::parse(negated_or_mid, false, &ctx, &reg, "chrome");
+            assert!(
+                !matches!(
+                    parsed,
+                    ParsedIntent::ReferenceRequest {
+                        kind: ReferenceKind::SummarizeActiveDocument | ReferenceKind::SummarizeLast,
+                        ..
+                    }
+                ),
+                "unexpected Summarize reference for '{negated_or_mid}': {parsed:?}"
+            );
+            if let ParsedIntent::Actions { ref actions, .. } = parsed {
+                assert!(
+                    !actions.iter().any(|a| matches!(
+                        a,
+                        ActionKind::ReadActiveWindow { .. } | ActionKind::ReadPage { .. }
+                    )),
+                    "unexpected summarize read action for '{negated_or_mid}': {parsed:?}"
+                );
+            }
+        }
     }
 }

@@ -4,519 +4,849 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:;">
-  <title>VCA — Local Voice Control Agent</title>
+  <title>VCA — Voice Controlled Actions</title>
   <style>/*__VCA_STYLES__*/</style>
 </head>
 <body data-phase="idle">
   <div id="app" class="app-shell">
-    <!-- Top Header -->
-    <header class="app-header">
-      <div class="brand-group">
+    <!-- Left Navigation Rail -->
+    <aside class="nav-rail" aria-label="Primary navigation">
+      <div class="rail-brand">
         <div class="brand-mark" aria-hidden="true">
-          <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none">
             <rect x="9" y="3" width="6" height="11" rx="3" stroke="currentColor" stroke-width="2"/>
             <path d="M5.5 11.5C5.5 15.09 8.41 18 12 18C15.59 18 18.5 15.09 18.5 11.5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
             <path d="M12 18V21M9 21H15" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
-            <path d="M2.5 9.5V12.5M21.5 9.5V12.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" opacity="0.65"/>
           </svg>
         </div>
-        <div class="brand-text">
+        <div class="brand-meta">
           <span class="brand-wordmark">VCA</span>
-          <span class="brand-sub">Local AI</span>
-        </div>
-        <div id="status-pill" class="status-pill" role="status" aria-live="polite">
-          <span class="status-dot" aria-hidden="true"></span>
-          <span id="status-label">Idle</span>
+          <span id="rail-privacy-label" class="rail-privacy" data-mode="local" title="All inference runs locally on this PC">
+            <svg width="10" height="10" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <rect x="5" y="11" width="14" height="10" rx="2" stroke="currentColor" stroke-width="2.2"/>
+              <path d="M8 11V8A4 4 0 0 1 16 8V11" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>
+            </svg>
+            <span id="rail-privacy-text">Local</span>
+          </span>
         </div>
       </div>
 
-      <div class="header-actions">
-        <button id="btn-listen" type="button" class="btn btn-primary" title="Toggle push-to-talk listening">
-          <svg id="icon-mic" width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-            <rect x="9" y="3" width="6" height="11" rx="3" stroke="currentColor" stroke-width="2.2"/>
-            <path d="M5.5 11.5C5.5 15.09 8.41 18 12 18C15.59 18 18.5 15.09 18.5 11.5" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>
-            <path d="M12 18V21" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>
+      <nav class="rail-nav" role="tablist" aria-orientation="vertical" aria-label="Workspace views">
+        <button id="tab-btn-activity" type="button" class="nav-item active" role="tab" aria-selected="true" aria-controls="panel-activity" data-tab="activity" title="Activity (Ctrl+1)">
+          <svg class="nav-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <path d="M3 12H7L10 5L14 19L17 12H21" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
           </svg>
-          <span id="btn-listen-label">Start Listening</span>
+          <span class="nav-label">Activity</span>
+          <span id="nav-error-dot" class="nav-dot dot-err hidden" title="Recent errors"></span>
         </button>
-        <button id="btn-cancel" type="button" class="btn btn-ghost btn-danger-hover" title="Cancel active task">
-          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-            <path d="M18 6L6 18M6 6L18 18" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>
+
+        <button id="tab-btn-models" type="button" class="nav-item" role="tab" aria-selected="false" aria-controls="panel-models" data-tab="models" title="Models (Ctrl+2)">
+          <svg class="nav-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <path d="M12 3L4 7.5L12 12L20 7.5L12 3Z" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/>
+            <path d="M4 12L12 16.5L20 12" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
+            <path d="M4 16.5L12 21L20 16.5" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
           </svg>
-          <span>Cancel</span>
+          <span class="nav-label">Models</span>
+          <span id="nav-models-count" class="nav-count">0</span>
         </button>
-        <button id="btn-compact" type="button" class="btn btn-icon-label btn-ghost" title="Toggle compact command bar mode" aria-pressed="false">
-          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-            <rect x="3" y="6" width="18" height="12" rx="2.5" stroke="currentColor" stroke-width="2"/>
-            <path d="M7 12H17" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+
+        <button id="tab-btn-commands" type="button" class="nav-item" role="tab" aria-selected="false" aria-controls="panel-commands" data-tab="commands" title="Commands (Ctrl+3)">
+          <svg class="nav-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <path d="M5 7L10 12L5 17" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+            <path d="M12 17H19" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
           </svg>
-          <span id="btn-compact-label">Compact</span>
+          <span class="nav-label">Commands</span>
+          <span id="nav-commands-count" class="nav-count hidden">0</span>
         </button>
-        <button id="btn-tray" type="button" class="btn btn-ghost" title="Minimize to system tray">
-          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-            <path d="M5 17H19" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>
+
+        <button id="tab-btn-settings" type="button" class="nav-item" role="tab" aria-selected="false" aria-controls="panel-settings" data-tab="settings" title="Settings &amp; Diagnostics (Ctrl+4)">
+          <svg class="nav-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <path d="M4 7H20M4 17H20" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>
+            <circle cx="9" cy="7" r="2.2" fill="var(--rail)" stroke="currentColor" stroke-width="1.9"/>
+            <circle cx="15" cy="17" r="2.2" fill="var(--rail)" stroke="currentColor" stroke-width="1.9"/>
           </svg>
-          <span>Tray</span>
-        </button>
-      </div>
-    </header>
-
-    <!-- Health Chips Strip -->
-    <section id="health-strip" class="health-strip" aria-label="Subsystem health status">
-      <div id="chip-mic" class="health-chip" data-state="unknown" title="Microphone status">
-        <span class="chip-dot" aria-hidden="true"></span>
-        <span class="chip-name">Mic</span>
-        <span class="chip-val">—</span>
-      </div>
-      <div id="chip-stt" class="health-chip" data-state="unknown" title="Local speech recognition status">
-        <span class="chip-dot" aria-hidden="true"></span>
-        <span class="chip-name">Speech ONNX</span>
-        <span class="chip-val">—</span>
-      </div>
-      <div id="chip-reasoning" class="health-chip" data-state="unknown" title="Local reasoning backend status">
-        <span class="chip-dot" aria-hidden="true"></span>
-        <span class="chip-name">Ollama</span>
-        <span class="chip-val">—</span>
-      </div>
-      <div id="chip-chrome" class="health-chip" data-state="unknown" title="Chrome native messaging bridge status">
-        <span class="chip-dot" aria-hidden="true"></span>
-        <span class="chip-name">Chrome Bridge</span>
-        <span class="chip-val">—</span>
-      </div>
-      <div id="chip-apps" class="health-chip" data-state="neutral" title="Registered desktop apps and folders">
-        <span class="chip-dot" aria-hidden="true"></span>
-        <span class="chip-name">Apps</span>
-        <span class="chip-val">0</span>
-      </div>
-      <div id="chip-tts" class="health-chip hidden" data-state="neutral" title="Local offline text-to-speech status">
-        <span class="chip-dot" aria-hidden="true"></span>
-        <span class="chip-name">TTS</span>
-        <span class="chip-val">Idle</span>
-      </div>
-      <div id="chip-privacy" class="health-chip privacy-chip" data-state="ok" title="Privacy and inference boundary">
-        <svg width="11" height="11" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-          <path d="M12 3L5 6V11.5C5 16.05 7.98 20.15 12 21.5C16.02 20.15 19 16.05 19 11.5V6L12 3Z" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/>
-        </svg>
-        <span class="chip-val">Local-Only</span>
-      </div>
-    </section>
-
-    <!-- Command Center Card -->
-    <section id="command-center" class="command-center" data-phase="idle" aria-label="Command center">
-      <div class="cc-top">
-        <div class="waveform-wrap">
-          <div id="waveform" class="waveform" aria-hidden="true">
-            <span class="bar"></span><span class="bar"></span><span class="bar"></span><span class="bar"></span>
-            <span class="bar"></span><span class="bar"></span><span class="bar"></span><span class="bar"></span>
-            <span class="bar"></span><span class="bar"></span><span class="bar"></span><span class="bar"></span>
-          </div>
-          <span id="pipeline-stage" class="pipeline-stage">Idle</span>
-        </div>
-        <div class="cc-meta">
-          <span id="loading-model-badge" class="inline-badge badge-cyan hidden"></span>
-          <span class="meta-label">Target</span>
-          <span id="selected-target" class="target-pill">None</span>
-        </div>
-      </div>
-
-      <form id="command-form" class="command-bar" autocomplete="off">
-        <span class="command-prompt" aria-hidden="true">&gt;</span>
-        <input
-          id="command-input"
-          type="text"
-          class="command-input"
-          placeholder="Speak with Ctrl+Space or type a command…"
-          spellcheck="false"
-          autocomplete="off"
-          aria-label="Command input"
-        >
-        <button id="btn-run-command" type="submit" class="btn btn-run" title="Submit command (Enter)">
-          <span>Run</span>
-          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-            <path d="M5 12H19M13 6L19 12L13 18" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
-          </svg>
-        </button>
-      </form>
-
-      <div class="telemetry-strip">
-        <div class="telemetry-cell">
-          <span class="telemetry-key">Heard</span>
-          <span id="tel-heard" class="telemetry-val muted">—</span>
-        </div>
-        <div class="telemetry-divider" aria-hidden="true"></div>
-        <div class="telemetry-cell">
-          <span class="telemetry-key">Intent</span>
-          <span id="tel-intent" class="telemetry-val muted">—</span>
-        </div>
-        <div class="telemetry-divider" aria-hidden="true"></div>
-        <div class="telemetry-cell">
-          <span class="telemetry-key">Result</span>
-          <span id="tel-result" class="telemetry-val muted">Ready</span>
-        </div>
-      </div>
-
-      <!-- Inline Confirmation Banner -->
-      <div id="confirmation-banner" class="confirmation-banner hidden" role="alertdialog" aria-labelledby="confirm-title">
-        <div class="confirm-icon" aria-hidden="true">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none">
-            <path d="M12 3L2.5 19.5H21.5L12 3Z" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/>
-            <path d="M12 9.5V13.5M12 16.5V17" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>
-          </svg>
-        </div>
-        <div class="confirm-body">
-          <div id="confirm-title" class="confirm-title">Confirmation Required</div>
-          <div id="confirm-summary" class="confirm-summary"></div>
-          <div class="confirm-details">
-            <span class="confirm-kv"><span class="k">Action:</span> <span id="confirm-action" class="v mono"></span></span>
-            <span class="confirm-kv"><span class="k">App:</span> <span id="confirm-app" class="v"></span></span>
-            <span class="confirm-kv"><span class="k">Window:</span> <span id="confirm-window" class="v"></span></span>
-          </div>
-        </div>
-        <div class="confirm-actions">
-          <button id="btn-confirm-deny" type="button" class="btn btn-ghost">Deny</button>
-          <button id="btn-confirm-approve" type="button" class="btn btn-amber">Approve</button>
-        </div>
-      </div>
-    </section>
-
-    <!-- Main Workspace (Hidden in Compact Mode) -->
-    <main id="workspace" class="workspace">
-      <nav class="tab-bar" role="tablist" aria-label="Workspace sections">
-        <button id="tab-btn-activity" type="button" class="tab-btn active" role="tab" aria-selected="true" aria-controls="panel-activity" data-tab="activity">
-          <span>Activity</span>
-          <span id="activity-error-badge" class="tab-badge badge-rose hidden">0</span>
-        </button>
-        <button id="tab-btn-models" type="button" class="tab-btn" role="tab" aria-selected="false" aria-controls="panel-models" data-tab="models">
-          <span>Models</span>
-          <span id="models-count-badge" class="tab-badge">0</span>
-        </button>
-        <button id="tab-btn-commands" type="button" class="tab-btn" role="tab" aria-selected="false" aria-controls="panel-commands" data-tab="commands">
-          <span>Commands</span>
-          <span id="commands-count-badge" class="tab-badge hidden">0</span>
-        </button>
-        <button id="tab-btn-settings" type="button" class="tab-btn" role="tab" aria-selected="false" aria-controls="panel-settings" data-tab="settings">
-          <span>Settings &amp; Diagnostics</span>
-          <span id="settings-dirty-dot" class="dirty-dot hidden" title="Unsaved changes"></span>
+          <span class="nav-label">Settings</span>
+          <span id="nav-dirty-dot" class="nav-dot dot-warn hidden" title="Unsaved changes"></span>
         </button>
       </nav>
 
-      <!-- Activity Tab -->
-      <section id="panel-activity" class="tab-panel active" role="tabpanel" aria-labelledby="tab-btn-activity">
-        <div class="panel-toolbar">
-          <div class="workflow-info">
-            <span class="toolbar-label">Workflow</span>
-            <span id="workflow-summary" class="workflow-text">None</span>
-            <span id="workflow-step" class="step-pill">Idle</span>
+      <div class="rail-footer">
+        <button id="btn-health-toggle" type="button" class="health-trigger" data-state="unknown" aria-expanded="false" aria-controls="health-popover" title="System health &amp; app controls">
+          <span class="health-dot" aria-hidden="true"></span>
+          <span id="health-trigger-label" class="health-trigger-label">Checking…</span>
+          <svg class="health-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <path d="M9 18L15 12L9 6" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </button>
+      </div>
+    </aside>
+
+    <!-- Main Canvas -->
+    <div class="main-canvas">
+      <!-- Slim Top Bar -->
+      <header class="top-bar">
+        <div class="top-bar-left">
+          <h1 id="view-title" class="view-title">Activity</h1>
+          <div id="phase-indicator" class="phase-indicator" role="status" aria-live="polite">
+            <span class="phase-dot" aria-hidden="true"></span>
+            <span id="status-label" class="phase-label">Idle</span>
           </div>
-          <div class="toolbar-actions">
-            <button id="btn-clear-task" type="button" class="btn btn-sm btn-ghost" title="Clear active task context">Clear Task</button>
-            <button id="btn-clear-chat" type="button" class="btn btn-sm btn-ghost" title="Clear conversation and activity feed">Clear Chat</button>
-          </div>
+          <span id="loading-model-chip" class="loading-chip hidden"></span>
         </div>
 
-        <div id="activity-feed" class="activity-feed" role="log" aria-live="polite"></div>
-
-        <div id="activity-empty" class="empty-state">
-          <div class="empty-mark" aria-hidden="true">
-            <svg width="28" height="28" viewBox="0 0 24 24" fill="none">
-              <rect x="9" y="3" width="6" height="11" rx="3" stroke="currentColor" stroke-width="1.8"/>
-              <path d="M5.5 11.5C5.5 15.09 8.41 18 12 18C15.59 18 18.5 15.09 18.5 11.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
-              <path d="M12 18V21M9 21H15" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+        <div class="top-bar-actions">
+          <button id="btn-listen" type="button" class="btn btn-primary" title="Toggle listening (Ctrl+Space)">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <rect x="9" y="3" width="6" height="11" rx="3" stroke="currentColor" stroke-width="2.2"/>
+              <path d="M5.5 11.5C5.5 15.09 8.41 18 12 18C15.59 18 18.5 15.09 18.5 11.5" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>
+              <path d="M12 18V21" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>
             </svg>
-          </div>
-          <h2 class="empty-title">Ready when you are</h2>
-          <p class="empty-desc">Press your push-to-talk hotkey, type a command above, or try a quick action below. Everything runs locally on your PC.</p>
-          <div class="quick-chips">
-            <button type="button" class="quick-chip" data-command="What is currently open?">What is currently open?</button>
-            <button type="button" class="quick-chip" data-command="Summarize this window">Summarize this window</button>
-            <button type="button" class="quick-chip" data-command="List open tabs">List open tabs</button>
-            <button type="button" class="quick-chip" data-command="Show help">Show help</button>
-          </div>
-        </div>
-      </section>
+            <span id="btn-listen-label">Start</span>
+          </button>
 
-      <!-- Models Tab -->
-      <section id="panel-models" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-models">
-        <div class="panel-toolbar">
-          <div class="workflow-info">
-            <span class="toolbar-label">Local Models</span>
-            <span id="models-summary" class="workflow-text">No models reported yet</span>
+          <button id="btn-cancel" type="button" class="btn btn-ghost btn-cancel-hover" disabled title="Cancel active operation">
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <path d="M18 6L6 18M6 6L18 18" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>
+            </svg>
+            <span class="btn-text-hide-sm">Cancel</span>
+          </button>
+
+          <button id="btn-compact" type="button" class="btn btn-ghost btn-icon-toggle" title="Compact command palette (Ctrl+Shift+M)" aria-pressed="false" aria-label="Toggle compact mode">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <rect x="3" y="7" width="18" height="10" rx="2" stroke="currentColor" stroke-width="1.9"/>
+              <path d="M7 12H17" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>
+            </svg>
+            <span id="btn-compact-label" class="btn-text-hide-sm">Compact</span>
+          </button>
+
+          <button id="btn-tray" type="button" class="btn btn-icon" title="Minimize to system tray" aria-label="Minimize to system tray">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <path d="M6 17H18" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>
+            </svg>
+          </button>
+        </div>
+      </header>
+
+      <!-- Sticky Command Bar -->
+      <section id="command-center" class="command-strip" aria-label="Command bar">
+        <form id="command-form" class="command-bar" autocomplete="off">
+          <div id="rms-eq" class="rms-eq" aria-hidden="true" title="Live microphone level">
+            <span class="eq-bar"></span>
+            <span class="eq-bar"></span>
+            <span class="eq-bar"></span>
+            <span class="eq-bar"></span>
+            <span class="eq-bar"></span>
+            <span class="eq-bar"></span>
+            <span class="eq-bar"></span>
           </div>
-          <div class="toolbar-actions">
-            <button id="btn-refresh-models" type="button" class="btn btn-sm btn-ghost">
+
+          <input
+            id="command-input"
+            type="text"
+            class="command-input"
+            placeholder="Ask or command VCA…"
+            spellcheck="false"
+            autocomplete="off"
+            aria-label="Command input"
+          >
+
+          <kbd id="command-kbd-hint" class="kbd-hint" aria-hidden="true">Ctrl+K</kbd>
+
+          <button id="btn-run-command" type="submit" class="btn btn-run" title="Run command (Enter)">
+            <span>Run</span>
+          </button>
+
+          <!-- Inline Compact Mode Controls -->
+          <div class="compact-controls" aria-label="Compact palette controls">
+            <span id="compact-phase-dot" class="phase-dot compact-dot" aria-hidden="true"></span>
+            <button id="btn-compact-listen" type="button" class="btn btn-icon compact-btn" title="Start or stop listening" aria-label="Start or stop listening">
               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-                <path d="M20 12A8 8 0 1 1 17.66 6.34M20 4V9H15" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+                <rect x="9" y="3" width="6" height="11" rx="3" stroke="currentColor" stroke-width="2.2"/>
+                <path d="M5.5 11.5C5.5 15.09 8.41 18 12 18C15.59 18 18.5 15.09 18.5 11.5" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>
               </svg>
-              <span>Refresh</span>
+            </button>
+            <button id="btn-compact-cancel" type="button" class="btn btn-icon compact-btn btn-cancel-hover" disabled title="Cancel active operation" aria-label="Cancel active operation">
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                <path d="M18 6L6 18M6 6L18 18" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>
+              </svg>
+            </button>
+            <button id="btn-compact-expand" type="button" class="btn btn-icon compact-btn" title="Expand window (Ctrl+Shift+M)" aria-label="Expand window">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                <path d="M15 4H20V9M9 20H4V15M20 4L14 10M4 20L10 14" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+              </svg>
             </button>
           </div>
-        </div>
-        <div id="models-scroll" class="panel-scroll">
-          <div id="models-loading-banner" class="loading-banner hidden">
-            <span class="spinner" aria-hidden="true"></span>
-            <span id="models-loading-text">Loading model…</span>
-          </div>
-          <div id="models-groups" class="models-groups"></div>
-          <div id="models-empty" class="empty-state compact-empty hidden">
-            <h2 class="empty-title">No local models discovered</h2>
-            <p class="empty-desc">Check that your Speech ONNX files, Ollama daemon, or local GGUF model paths are configured, then click Refresh.</p>
-          </div>
-        </div>
-      </section>
+        </form>
 
-      <!-- Commands Tab -->
-      <section id="panel-commands" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-commands">
-        <div class="panel-toolbar commands-toolbar">
-          <div class="search-box">
-            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-              <circle cx="11" cy="11" r="7" stroke="currentColor" stroke-width="2"/>
-              <path d="M20 20L16.5 16.5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+        <!-- Conditional Telemetry Row (hidden cleanly when idle & empty) -->
+        <div id="telemetry-row" class="telemetry-row hidden" aria-live="polite">
+          <div id="tel-cell-heard" class="tel-cell hidden">
+            <span class="tel-key">Heard</span>
+            <span id="tel-heard" class="tel-val"></span>
+          </div>
+          <div id="tel-cell-intent" class="tel-cell hidden">
+            <span class="tel-key">Intent</span>
+            <span id="tel-intent" class="tel-val"></span>
+          </div>
+          <div id="tel-cell-result" class="tel-cell hidden">
+            <span class="tel-key">Result</span>
+            <span id="tel-result" class="tel-val"></span>
+          </div>
+          <div id="tel-cell-target" class="tel-cell tel-target hidden">
+            <span class="tel-key">Target</span>
+            <span id="selected-target" class="tel-val"></span>
+          </div>
+        </div>
+
+        <!-- Inline Confirmation Banner -->
+        <div id="confirmation-banner" class="confirmation-banner hidden" role="alertdialog" aria-labelledby="confirm-title" tabindex="-1">
+          <div class="confirm-icon" aria-hidden="true">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none">
+              <path d="M12 3L2.5 19.5H21.5L12 3Z" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/>
+              <path d="M12 9.5V13.5M12 16.5V17" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>
             </svg>
-            <input id="commands-search" type="text" class="search-input" placeholder="Search commands, phrases, or descriptions…" autocomplete="off" spellcheck="false" aria-label="Search commands">
-            <button id="btn-clear-search" type="button" class="clear-search-btn hidden" title="Clear search" aria-label="Clear search">&times;</button>
           </div>
-          <div id="commands-categories" class="filter-pills" role="group" aria-label="Filter by category"></div>
-        </div>
-        <div id="commands-scroll" class="panel-scroll">
-          <div id="commands-list" class="commands-list"></div>
-          <div id="commands-empty" class="empty-state compact-empty hidden">
-            <h2 class="empty-title">No matching commands</h2>
-            <p class="empty-desc">Try clearing the search query or selecting All categories.</p>
+          <div class="confirm-body">
+            <div class="confirm-heading">
+              <span id="confirm-title" class="confirm-title">Confirmation required</span>
+              <span class="confirm-hint">Enter to approve · Esc to deny</span>
+            </div>
+            <div id="confirm-summary" class="confirm-summary"></div>
+            <div class="confirm-meta">
+              <span><span class="meta-k">Action</span> <span id="confirm-action" class="meta-v mono"></span></span>
+              <span><span class="meta-k">App</span> <span id="confirm-app" class="meta-v"></span></span>
+              <span><span class="meta-k">Window</span> <span id="confirm-window" class="meta-v"></span></span>
+            </div>
+          </div>
+          <div class="confirm-actions">
+            <button id="btn-confirm-deny" type="button" class="btn btn-sm btn-ghost">Deny</button>
+            <button id="btn-confirm-approve" type="button" class="btn btn-sm btn-warn">Approve</button>
           </div>
         </div>
       </section>
 
-      <!-- Settings & Diagnostics Tab -->
-      <section id="panel-settings" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-settings">
-        <div class="panel-toolbar">
-          <div class="workflow-info">
-            <span class="toolbar-label">Configuration</span>
-            <span id="settings-status-pill" class="inline-badge badge-neutral">Synced</span>
+      <!-- Workspace Panels -->
+      <main id="workspace" class="workspace">
+        <!-- Activity Panel -->
+        <section id="panel-activity" class="tab-panel active" role="tabpanel" aria-labelledby="tab-btn-activity">
+          <div class="panel-bar">
+            <div class="panel-bar-left">
+              <span class="bar-label">Workflow</span>
+              <span id="workflow-summary" class="bar-value">None</span>
+              <span id="workflow-step" class="bar-chip">Idle</span>
+            </div>
+            <div class="panel-bar-right">
+              <span class="order-label">Latest first</span>
+              <button id="btn-clear-task" type="button" class="btn btn-xs btn-ghost" title="Clear active task context">Clear Task</button>
+              <button id="btn-clear-chat" type="button" class="btn btn-xs btn-ghost" title="Clear activity history">Clear Chat</button>
+            </div>
           </div>
-          <div class="toolbar-actions">
-            <button id="btn-discard-settings" type="button" class="btn btn-sm btn-ghost hidden">Discard</button>
-            <button id="btn-save-settings" type="button" class="btn btn-sm btn-primary">Save Settings</button>
+
+          <div id="activity-scroll" class="panel-scroll">
+            <div id="activity-feed" class="activity-feed" role="log" aria-live="polite"></div>
+
+            <div id="activity-empty" class="empty-state">
+              <div class="empty-icon" aria-hidden="true">
+                <svg width="22" height="22" viewBox="0 0 24 24" fill="none">
+                  <rect x="9" y="3" width="6" height="11" rx="3" stroke="currentColor" stroke-width="1.8"/>
+                  <path d="M5.5 11.5C5.5 15.09 8.41 18 12 18C15.59 18 18.5 15.09 18.5 11.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+                  <path d="M12 18V21M9 21H15" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+                </svg>
+              </div>
+              <h2 class="empty-title">Ready when you are</h2>
+              <p id="empty-hint" class="empty-desc">Press Ctrl+Space to speak, hit Ctrl+K to type a command, or start with a quick action.</p>
+              <div class="starter-grid">
+                <button type="button" class="starter-btn" data-command="What is currently open?">What is currently open?</button>
+                <button type="button" class="starter-btn" data-command="Summarize this window">Summarize this window</button>
+                <button type="button" class="starter-btn" data-command="List open tabs">List open tabs</button>
+                <button type="button" class="starter-btn" data-command="Show help">Show help</button>
+              </div>
+            </div>
           </div>
-        </div>
+        </section>
 
-        <div id="settings-scroll" class="panel-scroll settings-layout">
-          <form id="settings-form" class="settings-grid" autocomplete="off">
-            <!-- Hotkeys -->
-            <div class="settings-card">
-              <h3 class="card-title">Hotkeys</h3>
-              <div class="field">
-                <label for="s-push_to_talk">Push-to-Talk</label>
-                <input id="s-push_to_talk" name="push_to_talk" type="text" class="field-input mono" placeholder="Ctrl+Space">
-              </div>
-              <div class="field">
-                <label for="s-cancel_hotkey">Cancel Active Task</label>
-                <input id="s-cancel_hotkey" name="cancel_hotkey" type="text" class="field-input mono" placeholder="Escape">
-              </div>
-              <div class="field">
-                <label for="s-finish_dictation">Finish Dictation</label>
-                <input id="s-finish_dictation" name="finish_dictation" type="text" class="field-input mono" placeholder="Ctrl+Shift+D">
+        <!-- Models Panel -->
+        <section id="panel-models" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-models">
+          <div class="panel-bar">
+            <div class="panel-bar-left">
+              <span class="bar-label">Local Models</span>
+              <span id="models-summary" class="bar-value">No models reported</span>
+            </div>
+            <div class="panel-bar-right">
+              <button id="btn-refresh-models" type="button" class="btn btn-xs btn-ghost">
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                  <path d="M20 12A8 8 0 1 1 17.66 6.34M20 4V9H15" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+                </svg>
+                <span>Refresh</span>
+              </button>
+            </div>
+          </div>
+
+          <div id="models-scroll" class="panel-scroll padded-scroll">
+            <div id="models-loading-banner" class="inline-notice hidden">
+              <span class="spinner" aria-hidden="true"></span>
+              <span id="models-loading-text">Loading model…</span>
+            </div>
+            <div id="models-groups" class="models-groups"></div>
+            <div id="models-empty" class="empty-state compact-empty hidden">
+              <h2 class="empty-title">No local models found</h2>
+              <p class="empty-desc">Verify your Speech ONNX files, local Ollama server, or GGUF model path, then click Refresh.</p>
+            </div>
+          </div>
+        </section>
+
+        <!-- Commands Panel -->
+        <section id="panel-commands" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-commands">
+          <div class="panel-bar commands-bar">
+            <div class="search-wrap">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                <circle cx="11" cy="11" r="7" stroke="currentColor" stroke-width="2"/>
+                <path d="M20 20L16.5 16.5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+              </svg>
+              <input id="commands-search" type="text" class="search-input" placeholder="Search phrases, categories, or descriptions…" autocomplete="off" spellcheck="false" aria-label="Search commands">
+              <button id="btn-clear-search" type="button" class="clear-btn hidden" title="Clear search" aria-label="Clear search">&times;</button>
+            </div>
+            <div id="commands-categories" class="filter-pills" role="group" aria-label="Filter commands by category"></div>
+          </div>
+
+          <div id="commands-scroll" class="panel-scroll">
+            <div id="commands-list" class="commands-list"></div>
+            <div id="commands-empty" class="empty-state compact-empty hidden">
+              <h2 class="empty-title">No matching commands</h2>
+              <p class="empty-desc">Try another query or switch back to All categories.</p>
+            </div>
+          </div>
+        </section>
+
+        <!-- Settings & Diagnostics Panel -->
+        <section id="panel-settings" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-settings">
+          <div class="panel-bar">
+            <div class="panel-bar-left">
+              <span class="bar-label">Configuration</span>
+              <span id="settings-status-label" class="settings-status" data-state="synced">Synced</span>
+              <span id="settings-inline-msg" class="settings-inline-msg hidden" role="alert"></span>
+            </div>
+            <div class="panel-bar-right">
+              <button id="btn-discard-settings" type="button" class="btn btn-xs btn-ghost hidden">Discard</button>
+              <button id="btn-save-settings" type="button" class="btn btn-xs btn-primary" title="Save settings (Ctrl+S)">Save Settings</button>
+            </div>
+          </div>
+
+          <div class="settings-shell">
+            <nav class="settings-subnav" aria-label="Settings sections">
+              <button type="button" class="subnav-item active" data-section="voice">Voice &amp; TTS</button>
+              <button type="button" class="subnav-item" data-section="hotkeys">Hotkeys</button>
+              <button type="button" class="subnav-item" data-section="audio">Audio</button>
+              <button type="button" class="subnav-item" data-section="reasoning">Reasoning</button>
+              <button type="button" class="subnav-item" data-section="folders">Folders &amp; Aliases</button>
+              <button type="button" class="subnav-item" data-section="general">General &amp; Privacy</button>
+              <button type="button" class="subnav-item" data-section="diagnostics">Diagnostics</button>
+            </nav>
+
+            <div id="settings-scroll" class="settings-content">
+              <form id="settings-form" autocomplete="off">
+                <!-- 1. Voice & TTS -->
+                <div class="settings-section active" data-section-panel="voice">
+                  <div class="section-head">
+                    <h2 class="section-title">Voice &amp; Text-to-Speech</h2>
+                    <p class="section-desc">Choose how VCA responds aloud using offline local voices.</p>
+                  </div>
+
+                  <div class="form-stack">
+                    <div class="field-row">
+                      <div class="field-meta">
+                        <label for="s-response_style">Response Style</label>
+                        <span class="field-help">Controls verbosity of spoken and activity replies.</span>
+                      </div>
+                      <div class="field-control">
+                        <select id="s-response_style" name="response_style" class="input-ctrl">
+                          <option value="silent">Silent</option>
+                          <option value="brief">Brief</option>
+                          <option value="conversational">Conversational</option>
+                          <option value="detailed">Detailed</option>
+                        </select>
+                      </div>
+                    </div>
+
+                    <div class="field-row">
+                      <div class="field-meta">
+                        <label for="s-tts_engine">TTS Engine</label>
+                        <span class="field-help">Local speech synthesis backend.</span>
+                      </div>
+                      <div class="field-control">
+                        <select id="s-tts_engine" name="tts_engine" class="input-ctrl">
+                          <option value="onecore">Auto / OneCore</option>
+                          <option value="kokoro">Kokoro-82M Neural</option>
+                          <option value="sapi">SAPI 5</option>
+                        </select>
+                      </div>
+                    </div>
+
+                    <div class="field-row">
+                      <div class="field-meta">
+                        <label id="lbl-tts-voice" for="s-tts_voice-select">Voice</label>
+                        <span class="field-help">Filtered for the selected TTS engine.</span>
+                      </div>
+                      <div class="field-control">
+                        <select id="s-tts_voice-select" class="input-ctrl hidden" aria-label="Select TTS voice">
+                          <option value="">System default</option>
+                        </select>
+                        <input id="s-tts_voice" name="tts_voice" type="text" class="input-ctrl mono" placeholder="System default (leave blank)" spellcheck="false">
+                      </div>
+                    </div>
+
+                    <div class="field-row">
+                      <div class="field-meta">
+                        <label for="s-tts_rate">Speech Rate</label>
+                        <span class="field-help">Adjust speed from slower (-5) to faster (+5).</span>
+                      </div>
+                      <div class="field-control range-ctrl">
+                        <input id="s-tts_rate" name="tts_rate" type="range" class="range-input" min="-5" max="5" step="1" value="0">
+                        <span id="val-tts_rate" class="range-readout mono">0</span>
+                      </div>
+                    </div>
+
+                    <div class="field-row">
+                      <div class="field-meta">
+                        <label for="s-tts_volume">Speech Volume</label>
+                        <span class="field-help">Playback loudness for spoken feedback.</span>
+                      </div>
+                      <div class="field-control range-ctrl">
+                        <input id="s-tts_volume" name="tts_volume" type="range" class="range-input" min="0" max="100" step="1" value="100">
+                        <span id="val-tts_volume" class="range-readout mono">100%</span>
+                      </div>
+                    </div>
+
+                    <div class="field-row">
+                      <div class="field-meta">
+                        <label for="tts-preview-text">Preview Voice</label>
+                        <span class="field-help">Test playback with your current TTS settings.</span>
+                      </div>
+                      <div class="field-control inline-join">
+                        <input id="tts-preview-text" type="text" class="input-ctrl" placeholder="VCA local voice is ready." spellcheck="false">
+                        <button id="btn-preview-tts" type="button" class="btn btn-sm btn-ghost">Test Voice</button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                <!-- 2. Hotkeys -->
+                <div class="settings-section" data-section-panel="hotkeys">
+                  <div class="section-head">
+                    <h2 class="section-title">Hotkeys</h2>
+                    <p class="section-desc">Click Record and press a key combination, or edit the shortcut directly.</p>
+                  </div>
+
+                  <div class="form-stack">
+                    <div class="field-row">
+                      <div class="field-meta">
+                        <label for="s-push_to_talk">Push-to-Talk</label>
+                        <span class="field-help">Starts and stops voice listening globally.</span>
+                      </div>
+                      <div class="field-control hotkey-ctrl">
+                        <input id="s-push_to_talk" name="push_to_talk" type="text" class="input-ctrl mono" placeholder="Ctrl+Space" spellcheck="false">
+                        <button type="button" class="btn btn-xs btn-ghost hotkey-record-btn" data-hk-target="s-push_to_talk">Record</button>
+                        <button type="button" class="btn btn-xs btn-ghost hotkey-clear-btn" data-hk-target="s-push_to_talk" title="Clear shortcut">Clear</button>
+                        <button type="button" class="btn btn-xs btn-ghost hotkey-default-btn" data-hk-target="s-push_to_talk" data-hk-default="Ctrl+Space" title="Reset to Ctrl+Space">Default</button>
+                      </div>
+                    </div>
+
+                    <div class="field-row">
+                      <div class="field-meta">
+                        <label for="s-cancel_hotkey">Cancel Active Task</label>
+                        <span class="field-help">Interrupts listening, reasoning, or active workflows.</span>
+                      </div>
+                      <div class="field-control hotkey-ctrl">
+                        <input id="s-cancel_hotkey" name="cancel_hotkey" type="text" class="input-ctrl mono" placeholder="Ctrl+Shift+Escape" spellcheck="false">
+                        <button type="button" class="btn btn-xs btn-ghost hotkey-record-btn" data-hk-target="s-cancel_hotkey">Record</button>
+                        <button type="button" class="btn btn-xs btn-ghost hotkey-clear-btn" data-hk-target="s-cancel_hotkey" title="Clear shortcut">Clear</button>
+                        <button type="button" class="btn btn-xs btn-ghost hotkey-default-btn" data-hk-target="s-cancel_hotkey" data-hk-default="Ctrl+Shift+Escape" title="Reset to Ctrl+Shift+Escape">Default</button>
+                      </div>
+                    </div>
+
+                    <div class="field-row">
+                      <div class="field-meta">
+                        <label for="s-finish_dictation">Finish Dictation</label>
+                        <span class="field-help">Completes dictation mode and commits text.</span>
+                      </div>
+                      <div class="field-control hotkey-ctrl">
+                        <input id="s-finish_dictation" name="finish_dictation" type="text" class="input-ctrl mono" placeholder="Escape" spellcheck="false">
+                        <button type="button" class="btn btn-xs btn-ghost hotkey-record-btn" data-hk-target="s-finish_dictation">Record</button>
+                        <button type="button" class="btn btn-xs btn-ghost hotkey-clear-btn" data-hk-target="s-finish_dictation" title="Clear shortcut">Clear</button>
+                        <button type="button" class="btn btn-xs btn-ghost hotkey-default-btn" data-hk-target="s-finish_dictation" data-hk-default="Escape" title="Reset to Escape">Default</button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                <!-- 3. Audio -->
+                <div class="settings-section" data-section-panel="audio">
+                  <div class="section-head">
+                    <h2 class="section-title">Audio Input</h2>
+                    <p class="section-desc">Configure microphone selection and voice activity sensitivity.</p>
+                  </div>
+
+                  <div class="form-stack">
+                    <div class="field-row">
+                      <div class="field-meta">
+                        <label for="s-preferred_audio_device">Preferred Microphone</label>
+                        <span class="field-help">Leave blank to follow the Windows default input device.</span>
+                      </div>
+                      <div class="field-control">
+                        <input id="s-preferred_audio_device" name="preferred_audio_device" type="text" class="input-ctrl" list="audio-devices-list" placeholder="System default" spellcheck="false">
+                        <datalist id="audio-devices-list"></datalist>
+                      </div>
+                    </div>
+
+                    <div class="field-row">
+                      <div class="field-meta">
+                        <label for="s-audio_sample_rate">Sample Rate (Hz)</label>
+                        <span class="field-help">Capture rate between 8000 and 48000 Hz (16000 recommended).</span>
+                      </div>
+                      <div class="field-control">
+                        <input id="s-audio_sample_rate" name="audio_sample_rate" type="text" class="input-ctrl mono narrow-input" placeholder="16000" inputmode="numeric">
+                      </div>
+                    </div>
+
+                    <div class="field-row">
+                      <div class="field-meta">
+                        <label for="s-vad_threshold">VAD Threshold</label>
+                        <span class="field-help">Speech detection threshold between 0.05 and 0.95.</span>
+                      </div>
+                      <div class="field-control">
+                        <input id="s-vad_threshold" name="vad_threshold" type="text" class="input-ctrl mono narrow-input" placeholder="0.35" inputmode="decimal">
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                <!-- 4. Reasoning -->
+                <div class="settings-section" data-section-panel="reasoning">
+                  <div class="section-head">
+                    <h2 class="section-title">Local Reasoning</h2>
+                    <p class="section-desc">Connect exclusively to loopback Ollama or a local GGUF model file.</p>
+                  </div>
+
+                  <div class="form-stack">
+                    <label class="toggle-row">
+                      <span class="field-meta">
+                        <span class="toggle-title">Enable local reasoning</span>
+                        <span class="field-help">Allows ambiguous commands and summarization via local inference.</span>
+                      </span>
+                      <span class="switch">
+                        <input id="s-reasoning_enabled" name="reasoning_enabled" type="checkbox">
+                        <span class="switch-track"><span class="switch-thumb"></span></span>
+                      </span>
+                    </label>
+
+                    <div class="field-row">
+                      <div class="field-meta">
+                        <label for="s-reasoning_backend">Backend</label>
+                        <span class="field-help">Runtime provider used for reasoning requests.</span>
+                      </div>
+                      <div class="field-control">
+                        <select id="s-reasoning_backend" name="reasoning_backend" class="input-ctrl">
+                          <option value="ollama">Ollama (loopback)</option>
+                          <option value="llama_server">llama.cpp server (local GGUF)</option>
+                        </select>
+                      </div>
+                    </div>
+
+                    <div class="field-row">
+                      <div class="field-meta">
+                        <label for="s-ollama_model">Ollama Model</label>
+                        <span class="field-help">Local model tag (for example qwen2.5:7b).</span>
+                      </div>
+                      <div class="field-control">
+                        <input id="s-ollama_model" name="ollama_model" type="text" class="input-ctrl mono" placeholder="qwen2.5:7b" spellcheck="false">
+                      </div>
+                    </div>
+
+                    <div class="field-row">
+                      <div class="field-meta">
+                        <label for="s-ollama_keep_alive">Ollama Keep-Alive</label>
+                        <span class="field-help">How long the model remains warm in memory (e.g. 10m).</span>
+                      </div>
+                      <div class="field-control">
+                        <input id="s-ollama_keep_alive" name="ollama_keep_alive" type="text" class="input-ctrl mono narrow-input" placeholder="10m" spellcheck="false">
+                      </div>
+                    </div>
+
+                    <div class="field-row">
+                      <div class="field-meta">
+                        <label for="s-gguf_model_path">Local GGUF Model Path</label>
+                        <span class="field-help">Path to a .gguf file for llama.cpp server mode.</span>
+                      </div>
+                      <div class="field-control inline-join">
+                        <input id="s-gguf_model_path" name="gguf_model_path" type="text" class="input-ctrl mono" placeholder="models\model.gguf" spellcheck="false">
+                        <button id="btn-browse-gguf" type="button" class="btn btn-sm btn-ghost">Browse</button>
+                      </div>
+                    </div>
+
+                    <div class="field-row">
+                      <div class="field-meta">
+                        <label for="s-ctx_size">Context Size</label>
+                        <span class="field-help">Token context window allocated for reasoning.</span>
+                      </div>
+                      <div class="field-control">
+                        <input id="s-ctx_size" name="ctx_size" type="text" class="input-ctrl mono narrow-input" placeholder="4096" inputmode="numeric">
+                      </div>
+                    </div>
+
+                    <div class="field-row">
+                      <div class="field-meta">
+                        <label for="s-max_tokens">Max Tokens</label>
+                        <span class="field-help">Maximum tokens generated per response.</span>
+                      </div>
+                      <div class="field-control">
+                        <input id="s-max_tokens" name="max_tokens" type="text" class="input-ctrl mono narrow-input" placeholder="512" inputmode="numeric">
+                      </div>
+                    </div>
+
+                    <div class="field-row">
+                      <div class="field-meta">
+                        <label for="s-request_timeout_ms">Request Timeout (ms)</label>
+                        <span class="field-help">Abort reasoning calls exceeding this duration.</span>
+                      </div>
+                      <div class="field-control">
+                        <input id="s-request_timeout_ms" name="request_timeout_ms" type="text" class="input-ctrl mono narrow-input" placeholder="30000" inputmode="numeric">
+                      </div>
+                    </div>
+
+                    <label class="toggle-row">
+                      <span class="field-meta">
+                        <span class="toggle-title">Auto-start local Ollama daemon</span>
+                        <span class="field-help">Starts loopback Ollama only when needed; zero cloud calls.</span>
+                      </span>
+                      <span class="switch">
+                        <input id="s-auto_start_ollama" name="auto_start_ollama" type="checkbox">
+                        <span class="switch-track"><span class="switch-thumb"></span></span>
+                      </span>
+                    </label>
+                  </div>
+                </div>
+
+                <!-- 5. Folders & Aliases (folder form inputs inside #settings-form) -->
+                <div class="settings-section" data-section-panel="folders">
+                  <div class="section-head">
+                    <h2 class="section-title">Project Folders</h2>
+                    <p class="section-desc">Register a spoken alias to open a local folder directly.</p>
+                  </div>
+
+                  <div class="form-stack">
+                    <div class="field-row">
+                      <div class="field-meta">
+                        <label for="s-new_folder_name">Folder Alias</label>
+                        <span class="field-help">Friendly name used in voice commands (e.g. side projects).</span>
+                      </div>
+                      <div class="field-control">
+                        <input id="s-new_folder_name" name="new_folder_name" type="text" class="input-ctrl" placeholder="e.g. side projects" spellcheck="false">
+                      </div>
+                    </div>
+
+                    <div class="field-row">
+                      <div class="field-meta">
+                        <label for="s-new_folder_path">Folder Path</label>
+                        <span class="field-help">Directory path on this computer (saved with Settings).</span>
+                      </div>
+                      <div class="field-control inline-join">
+                        <input id="s-new_folder_path" name="new_folder_path" type="text" class="input-ctrl mono" placeholder="D:\Projects\App" spellcheck="false">
+                        <button id="btn-browse-folder" type="button" class="btn btn-sm btn-ghost">Browse</button>
+                      </div>
+                    </div>
+                  </div>
+
+                  <!-- Command Aliases Editor (saved independently via save_aliases) -->
+                  <div class="aliases-block">
+                    <div class="section-head aliases-head">
+                      <div>
+                        <h2 class="section-title">Command Aliases</h2>
+                        <p class="section-desc">Map custom trigger phrases to deterministic commands.</p>
+                      </div>
+                      <div class="aliases-head-actions">
+                        <span id="aliases-count" class="bar-chip mono">0 / 64</span>
+                        <button id="btn-discard-aliases" type="button" class="btn btn-xs btn-ghost hidden">Reset</button>
+                        <button id="btn-save-aliases" type="button" class="btn btn-xs btn-primary">Save Aliases</button>
+                      </div>
+                    </div>
+
+                    <div class="alias-add-row">
+                      <input id="alias-new-trigger" type="text" class="input-ctrl" placeholder="Trigger phrase (e.g. standup)" spellcheck="false" aria-label="New alias trigger phrase">
+                      <span class="alias-arrow" aria-hidden="true">→</span>
+                      <input id="alias-new-target" type="text" class="input-ctrl" placeholder="Target command (e.g. open notion)" spellcheck="false" aria-label="New alias target command">
+                      <button id="btn-add-alias" type="button" class="btn btn-sm btn-ghost">Add</button>
+                    </div>
+                    <div id="alias-inline-msg" class="settings-inline-msg hidden" role="alert"></div>
+
+                    <div id="aliases-list" class="aliases-list"></div>
+                    <div id="aliases-empty" class="aliases-empty">No command aliases configured yet.</div>
+                  </div>
+                </div>
+
+                <!-- 6. General & Privacy -->
+                <div class="settings-section" data-section-panel="general">
+                  <div class="section-head">
+                    <h2 class="section-title">General &amp; Privacy</h2>
+                    <p class="section-desc">Browser defaults, logging verbosity, startup behavior, and local memory.</p>
+                  </div>
+
+                  <div class="form-stack">
+                    <div class="field-row">
+                      <div class="field-meta">
+                        <label for="s-default_browser">Default Browser</label>
+                        <span class="field-help">Browser targeted for URL and tab commands.</span>
+                      </div>
+                      <div class="field-control">
+                        <input id="s-default_browser" name="default_browser" type="text" class="input-ctrl narrow-input" placeholder="chrome" spellcheck="false">
+                      </div>
+                    </div>
+
+                    <div class="field-row">
+                      <div class="field-meta">
+                        <label for="s-log_level">Log Level</label>
+                        <span class="field-help">Diagnostic verbosity written to local logs.</span>
+                      </div>
+                      <div class="field-control">
+                        <select id="s-log_level" name="log_level" class="input-ctrl mono narrow-input">
+                          <option value="error">error</option>
+                          <option value="warn">warn</option>
+                          <option value="info">info</option>
+                          <option value="debug">debug</option>
+                          <option value="trace">trace</option>
+                        </select>
+                      </div>
+                    </div>
+
+                    <label class="toggle-row">
+                      <span class="field-meta">
+                        <span class="toggle-title">Start minimized to tray</span>
+                        <span class="field-help">Launches quietly in the Windows notification area.</span>
+                      </span>
+                      <span class="switch">
+                        <input id="s-start_minimized" name="start_minimized" type="checkbox">
+                        <span class="switch-track"><span class="switch-thumb"></span></span>
+                      </span>
+                    </label>
+
+                    <label class="toggle-row">
+                      <span class="field-meta">
+                        <span class="toggle-title">Launch on Windows startup</span>
+                        <span class="field-help">Starts VCA automatically for your current Windows account.</span>
+                      </span>
+                      <span class="switch">
+                        <input id="s-launch_on_windows_startup" name="launch_on_windows_startup" type="checkbox">
+                        <span class="switch-track"><span class="switch-thumb"></span></span>
+                      </span>
+                    </label>
+
+                    <label class="toggle-row">
+                      <span class="field-meta">
+                        <span class="toggle-title">Opt-in local clipboard history</span>
+                        <span class="field-help">Disabled by default. Remains strictly in local memory when enabled.</span>
+                      </span>
+                      <span class="switch">
+                        <input id="s-clipboard_history_enabled" name="clipboard_history_enabled" type="checkbox">
+                        <span class="switch-track"><span class="switch-thumb"></span></span>
+                      </span>
+                    </label>
+                  </div>
+                </div>
+
+                <!-- Hidden submit trigger so Enter in settings form submits reliably -->
+                <button type="submit" class="sr-only" tabindex="-1" aria-hidden="true">Save</button>
+              </form>
+
+              <!-- 7. Diagnostics -->
+              <div class="settings-section" data-section-panel="diagnostics">
+                <div class="section-head diag-head">
+                  <div>
+                    <h2 class="section-title">Diagnostics &amp; Privacy</h2>
+                    <p class="section-desc">Redacted troubleshooting report — contains zero transcripts or secrets.</p>
+                  </div>
+                  <div class="diag-actions">
+                    <button id="btn-refresh-diag" type="button" class="btn btn-xs btn-ghost">Refresh</button>
+                    <button id="btn-copy-diag" type="button" class="btn btn-xs btn-primary">Copy Diagnostics</button>
+                  </div>
+                </div>
+
+                <div class="diag-group">
+                  <div class="diag-group-label">Privacy Boundary</div>
+                  <div id="privacy-tiles" class="kv-grid"></div>
+                </div>
+
+                <div class="diag-group">
+                  <div class="diag-group-label">Voice Telemetry</div>
+                  <div id="telemetry-tiles" class="kv-grid"></div>
+                </div>
+
+                <div class="diag-group">
+                  <div class="diag-group-label">Redacted Report</div>
+                  <pre id="diagnostics-pre" class="diagnostics-pre">Waiting for diagnostics snapshot…</pre>
+                </div>
               </div>
             </div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
 
-            <!-- Audio -->
-            <div class="settings-card">
-              <h3 class="card-title">Audio &amp; Voice Detection</h3>
-              <div class="field">
-                <label for="s-preferred_audio_device">Preferred Microphone</label>
-                <input id="s-preferred_audio_device" name="preferred_audio_device" type="text" class="field-input" list="audio-devices-list" placeholder="System default">
-                <datalist id="audio-devices-list"></datalist>
-              </div>
-              <div class="field-row-2">
-                <div class="field">
-                  <label for="s-audio_sample_rate">Sample Rate (Hz)</label>
-                  <input id="s-audio_sample_rate" name="audio_sample_rate" type="text" class="field-input mono" placeholder="16000">
-                </div>
-                <div class="field">
-                  <label for="s-vad_threshold">VAD Threshold</label>
-                  <input id="s-vad_threshold" name="vad_threshold" type="text" class="field-input mono" placeholder="0.02">
-                </div>
-              </div>
-            </div>
-
-            <!-- Reasoning -->
-            <div class="settings-card span-2">
-              <div class="card-title-row">
-                <h3 class="card-title">Local Reasoning</h3>
-                <label class="toggle-inline">
-                  <input id="s-reasoning_enabled" name="reasoning_enabled" type="checkbox">
-                  <span class="toggle-track"><span class="toggle-thumb"></span></span>
-                  <span>Enabled</span>
-                </label>
-              </div>
-              <div class="settings-subgrid">
-                <div class="field">
-                  <label for="s-reasoning_backend">Backend</label>
-                  <select id="s-reasoning_backend" name="reasoning_backend" class="field-input">
-                    <option value="ollama">Ollama (loopback)</option>
-                    <option value="llama_server">llama.cpp server (local GGUF)</option>
-                  </select>
-                </div>
-                <div class="field">
-                  <label for="s-ollama_model">Ollama Model</label>
-                  <input id="s-ollama_model" name="ollama_model" type="text" class="field-input mono" placeholder="qwen2.5:7b">
-                </div>
-                <div class="field">
-                  <label for="s-ollama_keep_alive">Ollama Keep-Alive</label>
-                  <input id="s-ollama_keep_alive" name="ollama_keep_alive" type="text" class="field-input mono" placeholder="10m">
-                </div>
-                <div class="field span-3-inner">
-                  <label for="s-gguf_model_path">Local GGUF Model Path</label>
-                  <input id="s-gguf_model_path" name="gguf_model_path" type="text" class="field-input mono" placeholder="models\model.gguf">
-                </div>
-                <div class="field">
-                  <label for="s-ctx_size">Context Size</label>
-                  <input id="s-ctx_size" name="ctx_size" type="text" class="field-input mono" placeholder="4096">
-                </div>
-                <div class="field">
-                  <label for="s-max_tokens">Max Tokens</label>
-                  <input id="s-max_tokens" name="max_tokens" type="text" class="field-input mono" placeholder="512">
-                </div>
-                <div class="field">
-                  <label for="s-request_timeout_ms">Request Timeout (ms)</label>
-                  <input id="s-request_timeout_ms" name="request_timeout_ms" type="text" class="field-input mono" placeholder="30000">
-                </div>
-              </div>
-              <label class="toggle-row">
-                <input id="s-auto_start_ollama" name="auto_start_ollama" type="checkbox">
-                <span class="toggle-track"><span class="toggle-thumb"></span></span>
-                <span class="toggle-text">
-                  <span class="toggle-title">Auto-start local Ollama daemon</span>
-                  <span class="toggle-hint">Starts loopback Ollama only when needed; never contacts external clouds.</span>
-                </span>
-              </label>
-            </div>
-
-            <!-- Voice & Response Style -->
-            <div class="settings-card">
-              <h3 class="card-title">Voice &amp; Response Style</h3>
-              <div class="field">
-                <label for="s-response_style">Response Style</label>
-                <select id="s-response_style" name="response_style" class="field-input">
-                  <option value="silent">Silent</option>
-                  <option value="brief">Brief</option>
-                  <option value="conversational">Conversational</option>
-                  <option value="detailed">Detailed</option>
-                </select>
-              </div>
-              <div class="field">
-                <div class="label-row">
-                  <label for="s-tts_rate">TTS Rate</label>
-                  <span id="val-tts_rate" class="range-val mono">0</span>
-                </div>
-                <input id="s-tts_rate" name="tts_rate" type="range" class="field-range" min="-5" max="5" step="1" value="0">
-              </div>
-              <div class="field">
-                <div class="label-row">
-                  <label for="s-tts_volume">TTS Volume</label>
-                  <span id="val-tts_volume" class="range-val mono">100%</span>
-                </div>
-                <input id="s-tts_volume" name="tts_volume" type="range" class="field-range" min="0" max="100" step="1" value="100">
-              </div>
-            </div>
-
-            <!-- Browser & Logging -->
-            <div class="settings-card">
-              <h3 class="card-title">Browser &amp; Logging</h3>
-              <div class="field">
-                <label for="s-default_browser">Default Browser</label>
-                <input id="s-default_browser" name="default_browser" type="text" class="field-input" placeholder="chrome">
-              </div>
-              <div class="field">
-                <label for="s-log_level">Log Level</label>
-                <select id="s-log_level" name="log_level" class="field-input mono">
-                  <option value="error">error</option>
-                  <option value="warn">warn</option>
-                  <option value="info">info</option>
-                  <option value="debug">debug</option>
-                  <option value="trace">trace</option>
-                </select>
-              </div>
-            </div>
-
-            <!-- Startup & Privacy -->
-            <div class="settings-card">
-              <h3 class="card-title">Startup &amp; Privacy</h3>
-              <label class="toggle-row">
-                <input id="s-start_minimized" name="start_minimized" type="checkbox">
-                <span class="toggle-track"><span class="toggle-thumb"></span></span>
-                <span class="toggle-text">
-                  <span class="toggle-title">Start minimized to tray</span>
-                  <span class="toggle-hint">Keeps VCA quietly ready in the Windows notification area.</span>
-                </span>
-              </label>
-              <label class="toggle-row">
-                <input id="s-launch_on_windows_startup" name="launch_on_windows_startup" type="checkbox">
-                <span class="toggle-track"><span class="toggle-thumb"></span></span>
-                <span class="toggle-text">
-                  <span class="toggle-title">Launch on Windows startup</span>
-                  <span class="toggle-hint">Registers VCA for your current Windows user session.</span>
-                </span>
-              </label>
-              <label class="toggle-row">
-                <input id="s-clipboard_history_enabled" name="clipboard_history_enabled" type="checkbox">
-                <span class="toggle-track"><span class="toggle-thumb"></span></span>
-                <span class="toggle-text">
-                  <span class="toggle-title">Opt-in local clipboard history</span>
-                  <span class="toggle-hint">Disabled by default. Stays strictly in local memory when enabled.</span>
-                </span>
-              </label>
-            </div>
-
-            <!-- Add Project Folder -->
-            <div class="settings-card">
-              <h3 class="card-title">Add Project Folder</h3>
-              <p class="card-hint">Register a friendly voice alias to quickly open a local folder.</p>
-              <div class="field">
-                <label for="s-new_folder_name">Folder Alias</label>
-                <input id="s-new_folder_name" name="new_folder_name" type="text" class="field-input" placeholder="e.g. side projects">
-              </div>
-              <div class="field">
-                <label for="s-new_folder_path">Folder Path</label>
-                <input id="s-new_folder_path" name="new_folder_path" type="text" class="field-input mono" placeholder="D:\Projects\App">
-              </div>
-            </div>
-          </form>
-
-          <!-- Diagnostics & Privacy Panel -->
-          <section class="diagnostics-card" aria-label="Diagnostics and privacy">
-            <div class="diag-header">
-              <div>
-                <h3 class="card-title">Diagnostics &amp; Privacy</h3>
-                <p class="card-hint">Redacted system diagnostics safe to share for troubleshooting. Zero transcripts or secrets are included.</p>
-              </div>
-              <div class="diag-actions">
-                <button id="btn-refresh-diag" type="button" class="btn btn-sm btn-ghost">Refresh</button>
-                <button id="btn-copy-diag" type="button" class="btn btn-sm btn-primary">Copy Redacted Diagnostics</button>
-              </div>
-            </div>
-
-            <div id="privacy-tiles" class="privacy-tiles"></div>
-            <div id="telemetry-tiles" class="telemetry-tiles"></div>
-
-            <pre id="diagnostics-pre" class="diagnostics-pre">Waiting for diagnostics snapshot…</pre>
-          </section>
-        </div>
-      </section>
-    </main>
-
-    <!-- Footer -->
-    <footer class="app-footer">
-      <div class="footer-left">
-        <span id="footer-build" class="mono">VCA</span>
+  <!-- System Health Popover -->
+  <div id="health-popover" class="health-popover hidden" role="dialog" aria-label="System health and controls">
+    <div class="popover-head">
+      <div class="popover-title-wrap">
+        <span class="popover-title">System Health</span>
+        <span id="popover-build" class="popover-build mono">VCA</span>
       </div>
-      <div class="footer-center">
-        <span id="footer-hotkeys" class="mono">Ctrl+Space Speak · Esc Cancel</span>
+      <button id="btn-health-close" type="button" class="clear-btn" aria-label="Close system health">&times;</button>
+    </div>
+
+    <div class="popover-rows">
+      <div id="hp-mic" class="hp-row" data-state="unknown">
+        <span class="hp-dot" aria-hidden="true"></span>
+        <span class="hp-name">Microphone</span>
+        <span class="hp-val">—</span>
       </div>
-      <div class="footer-right">
-        <span class="footer-offline">Local-only · Offline-ready</span>
-        <button id="btn-exit" type="button" class="footer-exit-btn" title="Exit VCA completely">Exit</button>
+      <div id="hp-stt" class="hp-row" data-state="unknown">
+        <span class="hp-dot" aria-hidden="true"></span>
+        <span class="hp-name">Speech ONNX</span>
+        <span class="hp-val">—</span>
       </div>
-    </footer>
+      <div id="hp-reasoning" class="hp-row" data-state="unknown">
+        <span class="hp-dot" aria-hidden="true"></span>
+        <span class="hp-name">Ollama</span>
+        <span class="hp-val">—</span>
+      </div>
+      <div id="hp-chrome" class="hp-row" data-state="unknown">
+        <span class="hp-dot" aria-hidden="true"></span>
+        <span class="hp-name">Chrome Bridge</span>
+        <span class="hp-val">—</span>
+      </div>
+      <div id="hp-apps" class="hp-row" data-state="neutral">
+        <span class="hp-dot" aria-hidden="true"></span>
+        <span class="hp-name">Apps &amp; Folders</span>
+        <span class="hp-val">0</span>
+      </div>
+      <div id="hp-tts" class="hp-row" data-state="neutral">
+        <span class="hp-dot" aria-hidden="true"></span>
+        <span class="hp-name">Local TTS</span>
+        <span class="hp-val">Idle</span>
+      </div>
+    </div>
+
+    <div class="popover-privacy">
+      <span id="hp-privacy-text" class="hp-privacy-val">Local-only inference · On-demand capture</span>
+    </div>
+
+    <div class="popover-shortcuts">
+      <span id="hp-hotkeys" class="mono">Ctrl+Space Speak</span>
+      <span class="hp-shortcut-hint">Ctrl+K Focus · Ctrl+1–4 Views · Ctrl+Shift+M Compact</span>
+    </div>
+
+    <div class="popover-foot">
+      <button id="btn-health-refresh" type="button" class="btn btn-xs btn-ghost">Refresh</button>
+      <button id="btn-exit" type="button" class="btn btn-xs btn-ghost btn-cancel-hover" title="Exit VCA completely">Exit VCA</button>
+    </div>
   </div>
 
   <!-- Toast Stack -->

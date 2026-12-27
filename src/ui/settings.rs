@@ -47,6 +47,10 @@ pub struct SettingsDraft {
     pub clipboard_history_enabled: bool,
     pub tts_rate: i32,
     pub tts_volume: u32,
+    #[serde(default)]
+    pub tts_engine: String,
+    #[serde(default)]
+    pub tts_voice: String,
     pub new_folder_name: String,
     pub new_folder_path: String,
 }
@@ -82,6 +86,8 @@ impl SettingsDraft {
             clipboard_history_enabled: cfg.general.clipboard_history_enabled,
             tts_rate: 0,
             tts_volume: 100,
+            tts_engine: String::new(),
+            tts_voice: String::new(),
             new_folder_name: String::new(),
             new_folder_path: String::new(),
         }
@@ -94,6 +100,8 @@ impl SettingsDraft {
             cfg.general.clipboard_history_enabled || prefs.clipboard_history_enabled;
         draft.tts_rate = prefs.tts_rate.clamp(MIN_TTS_RATE, MAX_TTS_RATE);
         draft.tts_volume = prefs.tts_volume.min(MAX_TTS_VOLUME);
+        draft.tts_engine = prefs.tts_engine.clone().unwrap_or_default();
+        draft.tts_voice = prefs.tts_voice.clone().unwrap_or_default();
         draft
     }
 
@@ -116,11 +124,35 @@ impl SettingsDraft {
                 "TTS volume must be between 0 and {MAX_TTS_VOLUME}."
             ));
         }
+        let engine_raw = self.tts_engine.trim().to_ascii_lowercase();
+        let tts_engine = if engine_raw.is_empty() {
+            None
+        } else if matches!(engine_raw.as_str(), "auto" | "onecore" | "kokoro" | "sapi") {
+            Some(engine_raw)
+        } else {
+            return Err(anyhow!(
+                "Unsupported TTS engine '{engine_raw}'; use 'auto', 'onecore', 'kokoro', or 'sapi'."
+            ));
+        };
+        let voice_raw = self.tts_voice.trim();
+        let tts_voice = if voice_raw.is_empty() {
+            None
+        } else if voice_raw.chars().count() > 160 {
+            return Err(anyhow!("TTS voice name must be at most 160 characters."));
+        } else if voice_raw.chars().any(char::is_control) {
+            return Err(anyhow!(
+                "TTS voice name must not contain control characters."
+            ));
+        } else {
+            Some(voice_raw.to_string())
+        };
         let mut next = base.clone();
         next.response_style = self.response_style;
         next.clipboard_history_enabled = self.clipboard_history_enabled;
         next.tts_rate = self.tts_rate;
         next.tts_volume = self.tts_volume;
+        next.tts_engine = tts_engine;
+        next.tts_voice = tts_voice;
         next.normalized()
     }
 
@@ -131,11 +163,9 @@ impl SettingsDraft {
         let ptt = self.push_to_talk.trim();
         let cancel = self.cancel_hotkey.trim();
         let finish = self.finish_dictation.trim();
-        if ptt.is_empty() || cancel.is_empty() || finish.is_empty() {
-            return Err(anyhow!(
-                "Hotkeys (push-to-talk, cancel, finish dictation) cannot be empty."
-            ));
-        }
+        validate_hotkey_field("Push-to-talk", ptt)?;
+        validate_hotkey_field("Cancel", cancel)?;
+        validate_hotkey_field("Finish dictation", finish)?;
         next.hotkeys.push_to_talk = ptt.to_string();
         next.hotkeys.cancel = cancel.to_string();
         next.hotkeys.finish_dictation = finish.to_string();
@@ -281,12 +311,12 @@ impl SettingsDraft {
         explicit_apps_path: Option<&Path>,
     ) -> Result<(VcaConfig, PathBuf)> {
         let updated = self.apply_to_config(base)?;
-        let cfg_path = resolve_user_config_save_path(explicit_config_path);
-        save_vca_config_to(&cfg_path, &updated)?;
+        let _ = self.apply_to_preferences(&UserPreferences::default())?;
 
+        // Validate optional folder pair and parse any existing applications.toml BEFORE writing config.toml.
         let folder_name = self.new_folder_name.trim();
         let folder_path = self.new_folder_path.trim();
-        if !folder_name.is_empty() || !folder_path.is_empty() {
+        let pending_apps_save = if !folder_name.is_empty() || !folder_path.is_empty() {
             if folder_name.is_empty() || folder_path.is_empty() {
                 return Err(anyhow!(
                     "Both Project Folder Name and Folder Path are required to register a folder."
@@ -296,7 +326,12 @@ impl SettingsDraft {
             let mut apps_cfg = if apps_path.exists() {
                 let raw = std::fs::read_to_string(&apps_path)
                     .with_context(|| format!("failed to read {}", apps_path.display()))?;
-                toml::from_str::<ApplicationsConfig>(&raw).unwrap_or_default()
+                toml::from_str::<ApplicationsConfig>(&raw).with_context(|| {
+                    format!(
+                        "failed to parse existing {}; refusing to overwrite",
+                        apps_path.display()
+                    )
+                })?
             } else {
                 ApplicationsConfig::default()
             };
@@ -309,11 +344,42 @@ impl SettingsDraft {
                     path: PathBuf::from(folder_path),
                 },
             );
+            Some((apps_path, apps_cfg))
+        } else {
+            None
+        };
+
+        let cfg_path = resolve_user_config_save_path(explicit_config_path);
+        save_vca_config_to(&cfg_path, &updated)?;
+        if let Some((apps_path, apps_cfg)) = pending_apps_save {
             save_applications_config_to(&apps_path, &apps_cfg)?;
         }
 
         Ok((updated, cfg_path))
     }
+}
+
+fn validate_hotkey_field(label: &str, raw: &str) -> Result<()> {
+    if raw.is_empty() {
+        return Err(anyhow!("{label} hotkey cannot be empty."));
+    }
+    #[cfg(target_os = "windows")]
+    {
+        crate::automation::windows::hotkey::HookBinding::parse(raw)
+            .map_err(|err| anyhow!("Invalid {label} hotkey '{raw}': {err}"))?;
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if raw.chars().any(char::is_control) {
+            return Err(anyhow!(
+                "Invalid {label} hotkey '{raw}': contains control characters."
+            ));
+        }
+        if raw.split('+').any(|p| p.trim().is_empty()) {
+            return Err(anyhow!("Invalid {label} hotkey '{raw}': empty key token."));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "windows")]
@@ -484,5 +550,97 @@ mod tests {
             ResponseStyle::Detailed
         );
         assert!(parse_response_style("verbose_invalid").is_err());
+    }
+
+    #[test]
+    fn settings_draft_rejects_invalid_hotkeys_and_tts_engine_or_voice() {
+        let base_cfg = VcaConfig::default();
+        let base_prefs = UserPreferences::default();
+
+        let mut bad_ptt = SettingsDraft::from_config(&base_cfg);
+        bad_ptt.push_to_talk = String::new();
+        let err = bad_ptt.apply_to_config(&base_cfg).unwrap_err().to_string();
+        assert!(
+            err.to_ascii_lowercase().contains("push-to-talk"),
+            "unexpected error: {err}"
+        );
+
+        #[cfg(target_os = "windows")]
+        {
+            let mut bad_cancel = SettingsDraft::from_config(&base_cfg);
+            bad_cancel.cancel_hotkey = "Ctrl+NotAKey".to_string();
+            let err = bad_cancel
+                .apply_to_config(&base_cfg)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("Cancel"), "unexpected error: {err}");
+
+            let mut bad_finish = SettingsDraft::from_config(&base_cfg);
+            bad_finish.finish_dictation = "Ctrl+".to_string();
+            let err = bad_finish
+                .apply_to_config(&base_cfg)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("Finish dictation"), "unexpected error: {err}");
+        }
+
+        let mut good_tts = SettingsDraft::from_config_and_preferences(&base_cfg, &base_prefs);
+        good_tts.tts_engine = "OneCore".to_string();
+        good_tts.tts_voice = "Microsoft Zira".to_string();
+        let updated_prefs = good_tts.apply_to_preferences(&base_prefs).unwrap();
+        assert_eq!(updated_prefs.tts_engine.as_deref(), Some("onecore"));
+        assert_eq!(updated_prefs.tts_voice.as_deref(), Some("Microsoft Zira"));
+
+        let mut bad_engine = good_tts.clone();
+        bad_engine.tts_engine = "cloud_tts".to_string();
+        assert!(bad_engine.validate().is_err());
+        assert!(bad_engine.apply_to_preferences(&base_prefs).is_err());
+
+        let mut bad_voice_len = good_tts.clone();
+        bad_voice_len.tts_voice = "v".repeat(161);
+        assert!(bad_voice_len.validate().is_err());
+
+        let mut bad_voice_ctrl = good_tts;
+        bad_voice_ctrl.tts_voice = "bad\nvoice".to_string();
+        assert!(bad_voice_ctrl.validate().is_err());
+    }
+
+    #[test]
+    fn validate_and_save_preserves_files_on_corrupt_apps_or_partial_folder_pair() {
+        let base_cfg = VcaConfig::default();
+        let dir =
+            std::env::temp_dir().join(format!("vca-settings-preserve-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_file = dir.join("local.toml");
+        let apps_file = dir.join("applications.toml");
+
+        let original_cfg = "# original config\n";
+        let corrupt_apps = "[folders.broken\npath = not valid toml";
+        std::fs::write(&cfg_file, original_cfg).unwrap();
+        std::fs::write(&apps_file, corrupt_apps).unwrap();
+
+        let mut partial_folder = SettingsDraft::from_config(&base_cfg);
+        partial_folder.new_folder_name = "OnlyName".to_string();
+        assert!(
+            partial_folder
+                .validate_and_save(&base_cfg, Some(&cfg_file), Some(&apps_file))
+                .is_err()
+        );
+        assert_eq!(std::fs::read_to_string(&cfg_file).unwrap(), original_cfg);
+        assert_eq!(std::fs::read_to_string(&apps_file).unwrap(), corrupt_apps);
+
+        let mut corrupt_save = SettingsDraft::from_config(&base_cfg);
+        corrupt_save.new_folder_name = "Projects".to_string();
+        corrupt_save.new_folder_path = r"D:\Projects".to_string();
+        assert!(
+            corrupt_save
+                .validate_and_save(&base_cfg, Some(&cfg_file), Some(&apps_file))
+                .is_err()
+        );
+        assert_eq!(std::fs::read_to_string(&cfg_file).unwrap(), original_cfg);
+        assert_eq!(std::fs::read_to_string(&apps_file).unwrap(), corrupt_apps);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

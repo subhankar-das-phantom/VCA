@@ -149,6 +149,8 @@ impl<P: PlatformAutomation> VcaSession<P> {
         if let Some(tts) = self.engine.tts() {
             let _ = tts.set_rate(self.preferences.tts_rate);
             let _ = tts.set_volume(self.preferences.tts_volume);
+            tts.set_engine_preference(self.preferences.tts_engine.as_deref());
+            tts.set_voice_preference(self.preferences.tts_voice.as_deref());
             tts.set_muted(self.preferences.response_style == ResponseStyle::Silent);
         }
     }

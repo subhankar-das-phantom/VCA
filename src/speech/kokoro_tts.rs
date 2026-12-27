@@ -1,20 +1,22 @@
 //! Local Kokoro-82M INT8 ONNX neural TTS with pure-Rust `misaki-rs` G2P,
-//! sentence-by-sentence streaming inference, and low-latency `cpal` playback.
+//! sentence-by-sentence streaming inference, and low-latency lock-free `cpal` playback.
 
+use crate::speech::audio_output::{
+    ActiveOutputStream, AudioPlaybackState, KOKORO_RING_CAPACITY_SAMPLES,
+    current_default_output_device_name, resample_cubic,
+};
 use crate::speech::engine::init_ort_runtime;
 use crate::speech::model_manager::resolve_ort_dll_path;
-use crate::speech::tts::{TtsBackend, TtsPlaybackState, TtsStatusSnapshot};
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{SampleFormat, Stream, StreamConfig};
+use crate::speech::tts::{TtsBackend, TtsStatusSnapshot, TtsVoiceInfo};
 use misaki_rs::{G2P, Language};
 use ort::session::Session;
 use ort::session::builder::GraphOptimizationLevel;
 use ort::value::Tensor;
-use std::collections::VecDeque;
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
@@ -34,7 +36,6 @@ const SOFT_PHONEME_CHUNK_CHARS: usize = 400;
 const FIRST_STREAM_CHUNK_CHARS: usize = 65;
 const MAX_STREAM_CHUNK_CHARS: usize = 180;
 const SENTENCE_GAP_MS: u32 = 120;
-const MAX_QUEUED_SAMPLES: usize = 240_000;
 const SILENCE_TRIM_THRESHOLD: f32 = 0.002;
 const SILENCE_PAD_MS: u32 = 20;
 const FADE_MS: u32 = 5;
@@ -100,6 +101,149 @@ pub fn configured_voice_name() -> String {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| DEFAULT_VOICE.to_string())
+}
+
+fn kokoro_voice_language(voice_id: &str) -> &'static str {
+    let lc = voice_id.to_ascii_lowercase();
+    if lc.starts_with("af_") || lc.starts_with("am_") {
+        "en-US"
+    } else if lc.starts_with("bf_") || lc.starts_with("bm_") {
+        "en-GB"
+    } else if lc.starts_with("ef_") || lc.starts_with("em_") {
+        "es"
+    } else if lc.starts_with("ff_") || lc.starts_with("fm_") {
+        "fr"
+    } else if lc.starts_with("hf_") || lc.starts_with("hm_") {
+        "hi"
+    } else if lc.starts_with("if_") || lc.starts_with("im_") {
+        "it"
+    } else if lc.starts_with("jf_") || lc.starts_with("jm_") {
+        "ja"
+    } else if lc.starts_with("pf_") || lc.starts_with("pm_") {
+        "pt-BR"
+    } else if lc.starts_with("zf_") || lc.starts_with("zm_") {
+        "zh"
+    } else {
+        ""
+    }
+}
+
+fn format_kokoro_voice_label(voice_id: &str, language: &str) -> String {
+    let Some((prefix, raw_name)) = voice_id.split_once('_') else {
+        return if language.is_empty() {
+            voice_id.to_string()
+        } else {
+            format!("{voice_id} ({language})")
+        };
+    };
+    let mut chars = raw_name.chars();
+    let nice_name = match chars.next() {
+        Some(first) => {
+            let mut s = first.to_uppercase().to_string();
+            s.push_str(&chars.as_str().replace('_', " "));
+            s
+        }
+        None => voice_id.to_string(),
+    };
+    let gender = match prefix.chars().nth(1) {
+        Some('f' | 'F') => Some("Female"),
+        Some('m' | 'M') => Some("Male"),
+        _ => None,
+    };
+    match (language.is_empty(), gender) {
+        (false, Some(g)) => format!("{nice_name} ({language}, {g})"),
+        (false, None) => format!("{nice_name} ({language})"),
+        (true, Some(g)) => format!("{nice_name} ({g})"),
+        (true, None) => nice_name,
+    }
+}
+
+fn collect_npy_voice_ids_from_dir(dir: &Path, ids: &mut Vec<String>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file()
+            && path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("npy"))
+            && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+            && !stem.trim().is_empty()
+        {
+            ids.push(stem.trim().to_string());
+        }
+    }
+}
+
+/// Discovers available Kokoro voice embeddings inside `voices-v1.0.bin` or standalone `.npy`
+/// files under `models_dir/kokoro-v1.0` (including `<exe_dir>/models` and `"models"`).
+pub fn list_available_voices(models_dir: &Path) -> Vec<TtsVoiceInfo> {
+    let mut candidate_dirs: Vec<PathBuf> = vec![models_dir.to_path_buf()];
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(exe_dir) = exe.parent()
+    {
+        let exe_models = exe_dir.join("models");
+        if !candidate_dirs.contains(&exe_models) {
+            candidate_dirs.push(exe_models);
+        }
+    }
+    let rel_models = PathBuf::from("models");
+    if !candidate_dirs.contains(&rel_models) {
+        candidate_dirs.push(rel_models);
+    }
+
+    let mut discovered_ids = Vec::new();
+    for base in &candidate_dirs {
+        let kokoro_dir = base.join(KOKORO_SUBDIR);
+        let voices_bin = kokoro_dir.join(KOKORO_VOICES_BIN);
+        if is_non_empty_file(&voices_bin)
+            && let Ok(file) = File::open(&voices_bin)
+            && let Ok(mut archive) = zip::ZipArchive::new(file)
+        {
+            for i in 0..archive.len() {
+                let Ok(entry) = archive.by_index(i) else {
+                    continue;
+                };
+                let Ok(raw_name) = entry.name() else {
+                    continue;
+                };
+                if let Some(stem) = raw_name
+                    .rsplit('/')
+                    .next()
+                    .and_then(|n| n.strip_suffix(".npy"))
+                    && !stem.trim().is_empty()
+                {
+                    discovered_ids.push(stem.trim().to_string());
+                }
+            }
+        }
+        collect_npy_voice_ids_from_dir(&kokoro_dir, &mut discovered_ids);
+        collect_npy_voice_ids_from_dir(&kokoro_dir.join("voices"), &mut discovered_ids);
+    }
+
+    let mut seen = HashSet::new();
+    let mut voices = Vec::new();
+    for id in discovered_ids {
+        if !seen.insert(id.to_ascii_lowercase()) {
+            continue;
+        }
+        let language = kokoro_voice_language(&id).to_string();
+        let label = format_kokoro_voice_label(&id, &language);
+        voices.push(TtsVoiceInfo {
+            engine: "kokoro".to_string(),
+            id,
+            label,
+            language,
+        });
+    }
+    voices.sort_by(|a, b| {
+        a.label
+            .to_ascii_lowercase()
+            .cmp(&b.label.to_ascii_lowercase())
+    });
+    voices
 }
 
 fn is_non_empty_file(path: &Path) -> bool {
@@ -555,35 +699,6 @@ fn push_bounded_sentence_chunks(sentence: &str, max_chars: usize, out: &mut Vec<
     }
 }
 
-/// Linearly resamples mono `f32` audio from `src_rate` to `dst_rate`.
-pub fn resample_linear(samples: &[f32], src_rate: u32, dst_rate: u32) -> Vec<f32> {
-    if samples.is_empty() {
-        return Vec::new();
-    }
-    if src_rate == dst_rate || src_rate == 0 || dst_rate == 0 {
-        return samples.to_vec();
-    }
-    let ratio = src_rate as f64 / dst_rate as f64;
-    let out_len = ((samples.len() as f64) * (dst_rate as f64) / (src_rate as f64))
-        .round()
-        .max(1.0) as usize;
-    let last_idx = samples.len() - 1;
-    let mut out = Vec::with_capacity(out_len);
-    for i in 0..out_len {
-        let src_pos = i as f64 * ratio;
-        let idx = src_pos.floor() as usize;
-        if idx >= last_idx {
-            out.push(samples[last_idx]);
-        } else {
-            let frac = (src_pos - idx as f64) as f32;
-            let a = samples[idx];
-            let b = samples[idx + 1];
-            out.push(a + (b - a) * frac);
-        }
-    }
-    out
-}
-
 /// Trims leading/trailing near-silence (keeping a 20 ms pad), clamps samples to `[-1.0, 1.0]`,
 /// and applies a gentle 5 ms fade-in/fade-out to avoid playback clicks.
 fn trim_and_fade_pcm(samples: &[f32], sample_rate: u32) -> Vec<f32> {
@@ -714,6 +829,28 @@ impl KokoroEngine {
         &self.voice_name
     }
 
+    /// Switches the loaded voice embedding and G2P English dialect cleanly.
+    pub fn set_voice(
+        &mut self,
+        voices_path: &Path,
+        requested_voice: &str,
+    ) -> Result<String, String> {
+        let (voice_name, voice) = load_voice_embedding(voices_path, Some(requested_voice))?;
+        let new_lang = if voice_name.starts_with("bf_") || voice_name.starts_with("bm_") {
+            Language::EnglishGB
+        } else {
+            Language::EnglishUS
+        };
+        let old_gb = self.voice_name.starts_with("bf_") || self.voice_name.starts_with("bm_");
+        let new_gb = matches!(new_lang, Language::EnglishGB);
+        if old_gb != new_gb {
+            self.g2p = G2P::new(new_lang);
+        }
+        self.voice_name = voice_name.clone();
+        self.voice = voice;
+        Ok(voice_name)
+    }
+
     /// Synthesizes one sentence chunk into trimmed, faded 24 kHz mono `f32` PCM.
     pub fn synthesize_sentence(&mut self, text: &str, speed: f32) -> Result<Vec<f32>, String> {
         let normalized = text
@@ -774,208 +911,24 @@ impl KokoroEngine {
     }
 }
 
-struct AudioPlaybackState {
-    samples: Mutex<VecDeque<f32>>,
-    generation: AtomicU64,
-    paused: AtomicBool,
-    volume_pct: AtomicU32,
-    playing: AtomicBool,
-    synthesizing: AtomicBool,
-    stream_errored: AtomicBool,
-    active_chars: AtomicUsize,
-    last_error: Mutex<Option<String>>,
-}
-
-impl AudioPlaybackState {
-    fn new() -> Self {
-        Self {
-            samples: Mutex::new(VecDeque::with_capacity(KOKORO_SAMPLE_RATE_HZ as usize * 2)),
-            generation: AtomicU64::new(0),
-            paused: AtomicBool::new(false),
-            volume_pct: AtomicU32::new(100),
-            playing: AtomicBool::new(false),
-            synthesizing: AtomicBool::new(false),
-            stream_errored: AtomicBool::new(false),
-            active_chars: AtomicUsize::new(0),
-            last_error: Mutex::new(None),
-        }
-    }
-}
-
-fn current_default_output_device_name() -> Option<String> {
-    cpal::default_host()
-        .default_output_device()
-        .and_then(|d| d.description().ok().map(|desc| desc.name().to_string()))
-}
-
-struct ActiveOutputStream {
-    stream: Stream,
-    sample_rate: u32,
-    device_name: String,
-}
-
-impl ActiveOutputStream {
-    fn open(state: Arc<AudioPlaybackState>) -> Result<Self, String> {
-        let host = cpal::default_host();
-        let device = host
-            .default_output_device()
-            .ok_or_else(|| "no default audio output device available".to_string())?;
-        let device_name = device
-            .description()
-            .ok()
-            .map(|d| d.name().to_string())
-            .unwrap_or_else(|| "default".to_string());
-        let supported = device
-            .default_output_config()
-            .map_err(|e| format!("failed to query default audio output config: {e}"))?;
-        let sample_format = supported.sample_format();
-        let config: StreamConfig = supported.config();
-        let sample_rate = config.sample_rate;
-        let channels = config.channels.max(1) as usize;
-
-        let err_state = Arc::clone(&state);
-        let err_cb = move |err: cpal::Error| {
-            tracing::warn!(error = %err, "Kokoro CPAL output stream error (will reopen on next speak)");
-            err_state.stream_errored.store(true, Ordering::Release);
-            *err_state.last_error.lock().unwrap() = Some(format!("audio stream error: {err}"));
-        };
-
-        let stream = match sample_format {
-            SampleFormat::F32 => {
-                let cb_state = Arc::clone(&state);
-                device.build_output_stream(
-                    config,
-                    move |out: &mut [f32], _| {
-                        fill_output_buffer(&cb_state, out, channels, |s| s);
-                    },
-                    err_cb,
-                    None,
-                )
-            }
-            SampleFormat::I16 => {
-                let cb_state = Arc::clone(&state);
-                device.build_output_stream(
-                    config,
-                    move |out: &mut [i16], _| {
-                        fill_output_buffer(&cb_state, out, channels, |s| {
-                            (s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16
-                        });
-                    },
-                    err_cb,
-                    None,
-                )
-            }
-            SampleFormat::U16 => {
-                let cb_state = Arc::clone(&state);
-                device.build_output_stream(
-                    config,
-                    move |out: &mut [u16], _| {
-                        fill_output_buffer(&cb_state, out, channels, |s| {
-                            ((s.clamp(-1.0, 1.0) * 0.5 + 0.5) * u16::MAX as f32) as u16
-                        });
-                    },
-                    err_cb,
-                    None,
-                )
-            }
-            other => {
-                return Err(format!("unsupported audio output sample format: {other:?}"));
-            }
-        }
-        .map_err(|e| format!("failed to build CPAL output stream: {e}"))?;
-
-        stream
-            .play()
-            .map_err(|e| format!("failed to start CPAL output stream: {e}"))?;
-
-        Ok(Self {
-            stream,
-            sample_rate,
-            device_name,
-        })
-    }
-}
-
-fn fill_output_buffer<T: Copy>(
-    state: &AudioPlaybackState,
-    out: &mut [T],
-    channels: usize,
-    convert: impl Fn(f32) -> T,
-) {
-    let silence = convert(0.0);
-    if state.paused.load(Ordering::Acquire) {
-        out.fill(silence);
-        return;
-    }
-
-    let gain = state.volume_pct.load(Ordering::Relaxed) as f32 / 100.0;
-    let mut queue = match state.samples.lock() {
-        Ok(q) => q,
-        Err(poisoned) => poisoned.into_inner(),
-    };
-    let mut wrote_audio = false;
-    for frame in out.chunks_mut(channels.max(1)) {
-        if let Some(raw) = queue.pop_front() {
-            wrote_audio = true;
-            let sample = convert(raw * gain);
-            frame.fill(sample);
-        } else {
-            frame.fill(silence);
-        }
-    }
-    let still_has_samples = !queue.is_empty();
-    drop(queue);
-
-    if wrote_audio || still_has_samples {
-        state.playing.store(true, Ordering::Release);
-    } else {
-        state.playing.store(false, Ordering::Release);
-    }
-}
-
 enum KokoroCmd {
     Speak {
         text: String,
         generation: u64,
         speed: f32,
     },
+    SelectVoice {
+        requested: String,
+    },
     Stop,
     Shutdown,
 }
 
-fn enqueue_resampled_audio(
-    state: &AudioPlaybackState,
-    generation: u64,
-    samples: &[f32],
-    shutdown_flag: &AtomicBool,
-) -> bool {
-    let mut offset = 0usize;
-    while offset < samples.len() {
-        if shutdown_flag.load(Ordering::Acquire)
-            || state.generation.load(Ordering::Acquire) != generation
-        {
-            return false;
-        }
-        let mut queue = state.samples.lock().unwrap();
-        let avail = MAX_QUEUED_SAMPLES.saturating_sub(queue.len());
-        if avail > 0 {
-            let take = avail.min(samples.len() - offset);
-            queue.extend(samples[offset..offset + take].iter().copied());
-            offset += take;
-            state.playing.store(true, Ordering::Release);
-            drop(queue);
-        } else {
-            drop(queue);
-            std::thread::sleep(Duration::from_millis(15));
-        }
-    }
-    true
-}
-
-/// Thread-safe streaming Kokoro-82M ONNX TTS backend driving `cpal` playback.
+/// Thread-safe streaming Kokoro-82M ONNX TTS backend driving lock-free `cpal` playback.
 pub struct KokoroTtsBackend {
     paths: KokoroModelPaths,
-    voice_name: Mutex<String>,
+    voice_name: Arc<Mutex<String>>,
+    requested_voice: Mutex<Option<String>>,
     state: Arc<AudioPlaybackState>,
     rate: AtomicI32,
     muted: AtomicBool,
@@ -989,7 +942,8 @@ impl KokoroTtsBackend {
         let initial_voice = configured_voice_name();
         Self {
             paths,
-            voice_name: Mutex::new(initial_voice),
+            voice_name: Arc::new(Mutex::new(initial_voice)),
+            requested_voice: Mutex::new(None),
             state: Arc::new(AudioPlaybackState::new()),
             rate: AtomicI32::new(0),
             muted: AtomicBool::new(false),
@@ -1000,21 +954,54 @@ impl KokoroTtsBackend {
     }
 
     pub fn backend_label(&self) -> String {
-        format!("Kokoro-82M ONNX ({})", self.voice_name.lock().unwrap())
+        let voice = self.voice_name.lock().unwrap_or_else(|e| e.into_inner());
+        format!("Kokoro-82M ONNX ({voice})")
+    }
+
+    pub fn set_voice_preference(&self, voice: Option<&str>) {
+        let normalized = voice
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let effective = {
+            let mut guard = self
+                .requested_voice
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if *guard == normalized {
+                return;
+            }
+            *guard = normalized.clone();
+            normalized.unwrap_or_else(configured_voice_name)
+        };
+        if let Some(Ok(tx)) = self.worker_tx.get() {
+            let _ = tx.send(KokoroCmd::SelectVoice {
+                requested: effective,
+            });
+        } else {
+            *self.voice_name.lock().unwrap_or_else(|e| e.into_inner()) = effective;
+        }
     }
 
     fn ensure_worker(&self) -> Result<&mpsc::Sender<KokoroCmd>, String> {
         let res = self.worker_tx.get_or_init(|| {
             let paths = self.paths.clone();
-            let req_voice = self.voice_name.lock().unwrap().clone();
+            let req_voice = self
+                .requested_voice
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+                .unwrap_or_else(configured_voice_name);
             let state = Arc::clone(&self.state);
             let shutdown = Arc::clone(&self.shutdown);
+            let voice_name_ref = Arc::clone(&self.voice_name);
             let (cmd_tx, cmd_rx) = mpsc::channel::<KokoroCmd>();
             let (init_tx, init_rx) = mpsc::channel::<Result<String, String>>();
 
             let handle = std::thread::Builder::new()
                 .name("vca-tts-kokoro".to_string())
                 .spawn(move || {
+                    state.set_worker_thread(std::thread::current());
                     let mut engine = match KokoroEngine::load(&paths, Some(&req_voice)) {
                         Ok(mut eng) => {
                             // Prime ONNX Runtime CPU kernels with a tiny silent utterance so the
@@ -1024,8 +1011,9 @@ impl KokoroTtsBackend {
                             eng
                         }
                         Err(err) => {
-                            *state.last_error.lock().unwrap() = Some(err.clone());
+                            state.set_last_error(err.clone());
                             let _ = init_tx.send(Err(err));
+                            state.clear_worker_thread();
                             return;
                         }
                     };
@@ -1048,8 +1036,27 @@ impl KokoroTtsBackend {
                             | Err(mpsc::RecvTimeoutError::Disconnected) => break,
                             Ok(KokoroCmd::Stop) => {
                                 // Release the output device immediately on explicit stop.
-                                output_stream = None;
+                                if let Some(active) = output_stream.take() {
+                                    active.close();
+                                }
                                 idle_since = None;
+                                continue;
+                            }
+                            Ok(KokoroCmd::SelectVoice { requested }) => {
+                                match engine.set_voice(&paths.voices_path, &requested) {
+                                    Ok(resolved) => {
+                                        *voice_name_ref
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner()) = resolved;
+                                    }
+                                    Err(err) => {
+                                        tracing::warn!(
+                                            voice = %requested,
+                                            error = %err,
+                                            "Kokoro voice switch failed; keeping active voice"
+                                        );
+                                    }
+                                }
                                 continue;
                             }
                             Ok(KokoroCmd::Speak {
@@ -1068,22 +1075,31 @@ impl KokoroTtsBackend {
                                 }
 
                                 let active_out_name = current_default_output_device_name();
-                                let needs_reopen = output_stream.is_none()
-                                    || state.stream_errored.swap(false, Ordering::AcqRel)
-                                    || match (output_stream.as_ref(), active_out_name.as_deref()) {
-                                        (Some(cur), Some(live)) => cur.device_name != live,
-                                        _ => false,
-                                    };
+                                let needs_reopen = output_stream.as_ref().is_none_or(|cur| {
+                                    cur.generation() != generation
+                                        || state.stream_errored.load(Ordering::Acquire)
+                                        || active_out_name
+                                            .as_deref()
+                                            .is_some_and(|live| cur.device_name() != live)
+                                });
                                 if needs_reopen {
-                                    output_stream = None;
-                                    match ActiveOutputStream::open(Arc::clone(&state)) {
+                                    state.stream_errored.store(false, Ordering::Release);
+                                    if let Some(old) = output_stream.take() {
+                                        old.close();
+                                    }
+                                    match ActiveOutputStream::open(
+                                        Arc::clone(&state),
+                                        generation,
+                                        KOKORO_RING_CAPACITY_SAMPLES,
+                                        "Kokoro",
+                                    ) {
                                         Ok(s) => {
-                                            *state.last_error.lock().unwrap() = None;
+                                            state.clear_last_error();
                                             output_stream = Some(s);
                                         }
                                         Err(err) => {
                                             tracing::warn!(error = %err, "Kokoro audio output open failed");
-                                            *state.last_error.lock().unwrap() = Some(err);
+                                            state.set_last_error(err);
                                             state.synthesizing.store(false, Ordering::Release);
                                             state.playing.store(false, Ordering::Release);
                                             state.active_chars.store(0, Ordering::Release);
@@ -1095,58 +1111,59 @@ impl KokoroTtsBackend {
                                 last_stream_generation = generation;
                                 idle_since = None;
 
-                                let dst_rate = output_stream
-                                    .as_ref()
-                                    .map_or(KOKORO_SAMPLE_RATE_HZ, |s| s.sample_rate);
-                                let gap_samples =
-                                    (dst_rate as usize * SENTENCE_GAP_MS as usize) / 1000;
-                                let gap = vec![0.0f32; gap_samples];
+                                if let Some(ref mut stream) = output_stream {
+                                    let dst_rate = stream.sample_rate();
+                                    let gap_samples =
+                                        (dst_rate as usize * SENTENCE_GAP_MS as usize) / 1000;
+                                    let gap = vec![0.0f32; gap_samples];
 
-                                for (idx, sentence) in sentences.iter().enumerate() {
-                                    if shutdown.load(Ordering::Acquire)
-                                        || state.generation.load(Ordering::Acquire) != generation
-                                    {
-                                        break;
-                                    }
-                                    match engine.synthesize_sentence(sentence, speed) {
-                                        Ok(pcm_24k) => {
-                                            if pcm_24k.is_empty() {
-                                                continue;
-                                            }
-                                            if state.generation.load(Ordering::Acquire)
+                                    for (idx, sentence) in sentences.iter().enumerate() {
+                                        if shutdown.load(Ordering::Acquire)
+                                            || state.generation.load(Ordering::Acquire)
                                                 != generation
-                                            {
-                                                break;
-                                            }
-                                            let resampled = resample_linear(
-                                                &pcm_24k,
-                                                KOKORO_SAMPLE_RATE_HZ,
-                                                dst_rate,
-                                            );
-                                            if !enqueue_resampled_audio(
-                                                &state,
-                                                generation,
-                                                &resampled,
-                                                &shutdown,
-                                            ) {
-                                                break;
-                                            }
-                                            if idx + 1 < sentences.len()
-                                                && !gap.is_empty()
-                                                && !enqueue_resampled_audio(
+                                        {
+                                            break;
+                                        }
+                                        match engine.synthesize_sentence(sentence, speed) {
+                                            Ok(pcm_24k) => {
+                                                if pcm_24k.is_empty() {
+                                                    continue;
+                                                }
+                                                if state.generation.load(Ordering::Acquire)
+                                                    != generation
+                                                {
+                                                    break;
+                                                }
+                                                let resampled = resample_cubic(
+                                                    &pcm_24k,
+                                                    KOKORO_SAMPLE_RATE_HZ,
+                                                    dst_rate,
+                                                );
+                                                if !stream.enqueue_samples(
                                                     &state,
                                                     generation,
-                                                    &gap,
+                                                    &resampled,
                                                     &shutdown,
-                                                )
-                                            {
+                                                ) {
+                                                    break;
+                                                }
+                                                if idx + 1 < sentences.len()
+                                                    && !gap.is_empty()
+                                                    && !stream.enqueue_samples(
+                                                        &state,
+                                                        generation,
+                                                        &gap,
+                                                        &shutdown,
+                                                    )
+                                                {
+                                                    break;
+                                                }
+                                            }
+                                            Err(err) => {
+                                                tracing::warn!(error = %err, "Kokoro synthesis failed for sentence");
+                                                state.set_last_error(err);
                                                 break;
                                             }
-                                        }
-                                        Err(err) => {
-                                            tracing::warn!(error = %err, "Kokoro synthesis failed for sentence");
-                                            *state.last_error.lock().unwrap() = Some(err);
-                                            break;
                                         }
                                     }
                                 }
@@ -1158,20 +1175,24 @@ impl KokoroTtsBackend {
                             Err(mpsc::RecvTimeoutError::Timeout) => {}
                         }
 
-                        if output_stream.is_some() {
+                        if let Some(ref active) = output_stream {
                             let cur_gen = state.generation.load(Ordering::Acquire);
                             let synthesizing = state.synthesizing.load(Ordering::Acquire);
                             let playing = state.playing.load(Ordering::Acquire);
                             let paused = state.paused.load(Ordering::Acquire);
-                            let queue_empty = state.samples.lock().unwrap().is_empty();
+                            let queue_empty = active.is_queue_empty();
 
                             if cur_gen != last_stream_generation && queue_empty && !synthesizing {
-                                output_stream = None;
+                                if let Some(old) = output_stream.take() {
+                                    old.close();
+                                }
                                 idle_since = None;
                             } else if !playing && !synthesizing && !paused && queue_empty {
                                 let start = *idle_since.get_or_insert_with(Instant::now);
                                 if start.elapsed() >= IDLE_STREAM_CLOSE_TIMEOUT {
-                                    output_stream = None;
+                                    if let Some(old) = output_stream.take() {
+                                        old.close();
+                                    }
                                     idle_since = None;
                                 }
                             } else {
@@ -1182,25 +1203,36 @@ impl KokoroTtsBackend {
 
                     // Drop stream explicitly on worker thread before exiting.
                     if let Some(active) = output_stream.take() {
-                        drop(active.stream);
+                        active.close();
                     }
+                    state.clear_worker_thread();
                 })
                 .map_err(|e| format!("failed to spawn Kokoro TTS worker thread: {e}"))?;
 
-            *self.worker_handle.lock().unwrap() = Some(handle);
+            *self.worker_handle.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
             match init_rx.recv() {
                 Ok(Ok(resolved_voice)) => {
-                    *self.voice_name.lock().unwrap() = resolved_voice;
+                    *self.voice_name.lock().unwrap_or_else(|e| e.into_inner()) = resolved_voice;
                     Ok(cmd_tx)
                 }
                 Ok(Err(err)) => {
-                    if let Some(h) = self.worker_handle.lock().unwrap().take() {
+                    if let Some(h) = self
+                        .worker_handle
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take()
+                    {
                         let _ = h.join();
                     }
                     Err(err)
                 }
                 Err(_) => {
-                    if let Some(h) = self.worker_handle.lock().unwrap().take() {
+                    if let Some(h) = self
+                        .worker_handle
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take()
+                    {
                         let _ = h.join();
                     }
                     Err("Kokoro TTS worker exited during initialization".to_string())
@@ -1215,11 +1247,16 @@ impl KokoroTtsBackend {
 impl Drop for KokoroTtsBackend {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::Release);
-        self.state.generation.fetch_add(1, Ordering::AcqRel);
+        self.state.request_stop();
         if let Some(Ok(tx)) = self.worker_tx.get() {
             let _ = tx.send(KokoroCmd::Shutdown);
         }
-        if let Some(handle) = self.worker_handle.lock().unwrap().take() {
+        if let Some(handle) = self
+            .worker_handle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
             let _ = handle.join();
         }
     }
@@ -1232,19 +1269,7 @@ impl TtsBackend for KokoroTtsBackend {
 
     fn speak(&self, text: &str) -> Result<(), String> {
         let tx = self.ensure_worker()?;
-        let generation = self.state.generation.fetch_add(1, Ordering::AcqRel) + 1;
-        {
-            let mut queue = self.state.samples.lock().unwrap();
-            queue.clear();
-        }
-        self.state.paused.store(false, Ordering::Release);
-        self.state.playing.store(false, Ordering::Release);
-        self.state.synthesizing.store(true, Ordering::Release);
-        self.state
-            .active_chars
-            .store(text.chars().count(), Ordering::Release);
-        *self.state.last_error.lock().unwrap() = None;
-
+        let generation = self.state.begin_speak(text.chars().count());
         let speed = rate_to_speed(self.rate.load(Ordering::Relaxed));
         tx.send(KokoroCmd::Speak {
             text: text.to_string(),
@@ -1255,15 +1280,7 @@ impl TtsBackend for KokoroTtsBackend {
     }
 
     fn stop(&self) -> Result<(), String> {
-        self.state.generation.fetch_add(1, Ordering::AcqRel);
-        {
-            let mut queue = self.state.samples.lock().unwrap();
-            queue.clear();
-        }
-        self.state.paused.store(false, Ordering::Release);
-        self.state.playing.store(false, Ordering::Release);
-        self.state.synthesizing.store(false, Ordering::Release);
-        self.state.active_chars.store(0, Ordering::Release);
+        self.state.request_stop();
         if let Some(Ok(tx)) = self.worker_tx.get() {
             let _ = tx.send(KokoroCmd::Stop);
         }
@@ -1304,36 +1321,29 @@ impl TtsBackend for KokoroTtsBackend {
         self.muted.store(muted, Ordering::Relaxed);
     }
 
-    fn status(&self) -> TtsStatusSnapshot {
-        let paused = self.state.paused.load(Ordering::Acquire);
-        let playing = self.state.playing.load(Ordering::Acquire);
-        let synthesizing = self.state.synthesizing.load(Ordering::Acquire);
-        let last_error = self.state.last_error.lock().unwrap().clone();
-        let active_chars = if paused || playing || synthesizing {
-            self.state.active_chars.load(Ordering::Relaxed)
-        } else {
-            0
-        };
-        let state = if last_error.is_some() && !playing && !synthesizing {
-            TtsPlaybackState::Unavailable
-        } else if paused {
-            TtsPlaybackState::Paused
-        } else if playing || synthesizing {
-            TtsPlaybackState::Speaking
-        } else {
-            TtsPlaybackState::Idle
-        };
+    fn set_voice_preference(&self, voice: Option<&str>) {
+        KokoroTtsBackend::set_voice_preference(self, voice);
+    }
 
-        TtsStatusSnapshot {
-            state,
-            active_chars,
-            last_error,
-            backend_label: self.backend_label(),
-            rate: self.rate.load(Ordering::Relaxed),
-            volume: self.state.volume_pct.load(Ordering::Relaxed),
-            muted: self.muted.load(Ordering::Relaxed),
-            has_last_spoken: false,
-        }
+    fn list_available_voices(&self) -> Vec<TtsVoiceInfo> {
+        self.paths
+            .voices_path
+            .parent()
+            .and_then(Path::parent)
+            .map(list_available_voices)
+            .unwrap_or_default()
+    }
+
+    fn active_engine_name(&self) -> &'static str {
+        "kokoro"
+    }
+
+    fn status(&self) -> TtsStatusSnapshot {
+        self.state.status_snapshot(
+            self.backend_label(),
+            self.rate.load(Ordering::Relaxed),
+            self.muted.load(Ordering::Relaxed),
+        )
     }
 }
 
@@ -1466,15 +1476,53 @@ mod tests {
     }
 
     #[test]
-    fn resample_linear_scales_24k_to_48k_cleanly() {
+    fn list_available_voices_discovers_zip_and_standalone_npy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let kokoro_dir = tmp.path().join(KOKORO_SUBDIR);
+        let voices_dir = kokoro_dir.join("voices");
+        std::fs::create_dir_all(&voices_dir).unwrap();
+        let zip_path = kokoro_dir.join(KOKORO_VOICES_BIN);
+
+        {
+            let file = File::create(&zip_path).unwrap();
+            let mut writer = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default();
+            writer.start_file("af_heart.npy", opts).unwrap();
+            writer.write_all(b"dummy").unwrap();
+            writer.start_file("bm_george.npy", opts).unwrap();
+            writer.write_all(b"dummy").unwrap();
+            writer.finish().unwrap();
+        }
+        std::fs::write(voices_dir.join("af_bella.npy"), b"dummy").unwrap();
+
+        let voices = list_available_voices(tmp.path());
+        assert!(
+            voices
+                .iter()
+                .any(|v| v.id == "af_heart" && v.language == "en-US")
+        );
+        assert!(
+            voices
+                .iter()
+                .any(|v| v.id == "bm_george" && v.language == "en-GB")
+        );
+        assert!(
+            voices
+                .iter()
+                .any(|v| v.id == "af_bella" && v.engine == "kokoro")
+        );
+    }
+
+    #[test]
+    fn resample_cubic_scales_24k_to_48k_cleanly() {
         let src: Vec<f32> = (0..240).map(|i| i as f32 / 240.0).collect();
-        let dst = resample_linear(&src, 24_000, 48_000);
+        let dst = resample_cubic(&src, 24_000, 48_000);
         assert_eq!(dst.len(), 480);
         assert!((dst[0] - src[0]).abs() < 1e-5);
         assert!((dst[1] - 0.5 * (src[0] + src[1])).abs() < 1e-4);
         assert!((dst[dst.len() - 1] - src[src.len() - 1]).abs() < 1e-3);
-        assert_eq!(resample_linear(&src, 24_000, 24_000), src);
-        assert!(resample_linear(&[], 24_000, 48_000).is_empty());
+        assert_eq!(resample_cubic(&src, 24_000, 24_000), src);
+        assert!(resample_cubic(&[], 24_000, 48_000).is_empty());
     }
 
     #[test]

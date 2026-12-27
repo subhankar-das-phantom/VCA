@@ -130,6 +130,15 @@ impl<P: PlatformAutomation, A: AudioCaptureBackend> VoicePipelineCoordinator<P, 
         self.active_capture.is_some()
     }
 
+    /// Returns the current smoothed microphone RMS level (`0.0..=1.0`) while capturing.
+    pub fn active_audio_level(&self) -> f32 {
+        self.active_capture
+            .as_ref()
+            .and_then(|c| c.handle.audio_level())
+            .unwrap_or(0.0)
+            .clamp(0.0, 1.0)
+    }
+
     /// Starts microphone capture on push-to-talk key down.
     pub fn on_ptt_pressed(&mut self) -> VoiceCycleResult {
         let t0 = Instant::now();

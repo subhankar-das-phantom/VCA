@@ -1577,7 +1577,7 @@ async fn start_shared_runtime<P: PlatformAutomation + 'static>(
     let (hk_tx, mut hk_rx) = tokio::sync::mpsc::unbounded_channel();
     let listener_hook: Option<Arc<WindowsHotkeyListener>> = match WindowsHotkeyListener::start(
         &config.hotkeys,
-        hk_tx,
+        hk_tx.clone(),
     ) {
         Ok(l) => Some(Arc::new(l)),
         Err(err) => {
@@ -1586,12 +1586,19 @@ async fn start_shared_runtime<P: PlatformAutomation + 'static>(
         }
     };
 
-    let dict_cb = listener_hook.as_ref().map(|l| {
-        let l_c = Arc::clone(l);
-        Arc::new(move |active: bool| {
-            l_c.set_dictation_active(active);
-        }) as Arc<dyn Fn(bool) + Send + Sync>
-    });
+    let active_listener: Arc<std::sync::Mutex<Option<std::sync::Weak<WindowsHotkeyListener>>>> =
+        Arc::new(std::sync::Mutex::new(
+            listener_hook.as_ref().map(Arc::downgrade),
+        ));
+    let dict_listener_ref = Arc::clone(&active_listener);
+    let dict_cb: Option<Arc<dyn Fn(bool) + Send + Sync>> = Some(Arc::new(move |active: bool| {
+        if let Ok(guard) = dict_listener_ref.lock()
+            && let Some(l) = guard.as_ref().and_then(std::sync::Weak::upgrade)
+        {
+            l.set_dictation_active(active);
+        }
+    })
+        as Arc<dyn Fn(bool) + Send + Sync>);
     let hk_guard: Option<Box<dyn std::any::Any + Send>> =
         listener_hook.map(|l| Box::new(l) as Box<dyn std::any::Any + Send>);
 
@@ -1607,6 +1614,22 @@ async fn start_shared_runtime<P: PlatformAutomation + 'static>(
         dict_cb,
         hk_guard,
     );
+
+    let hk_tx_reload = hk_tx.clone();
+    let active_listener_reload = Arc::clone(&active_listener);
+    running
+        .handle
+        .set_hotkey_reloader(Some(Arc::new(move |hotkeys| {
+            if let Ok(mut guard) = active_listener_reload.lock() {
+                *guard = None;
+            }
+            let new_listener =
+                Arc::new(WindowsHotkeyListener::start(hotkeys, hk_tx_reload.clone())?);
+            if let Ok(mut guard) = active_listener_reload.lock() {
+                *guard = Some(Arc::downgrade(&new_listener));
+            }
+            Ok(Box::new(new_listener) as Box<dyn std::any::Any + Send>)
+        })));
 
     let rt_for_hk = running.handle.clone();
     tokio::spawn(async move {

@@ -195,6 +195,8 @@ pub struct RuntimeSnapshot {
     pub seq: u64,
     pub phase: RuntimePhase,
     pub listening: bool,
+    #[serde(default)]
+    pub mic_level: f32,
     pub dictating: bool,
     pub hotkeys_summary: String,
     pub live_transcript: String,
@@ -225,6 +227,7 @@ impl RuntimeSnapshot {
             seq: 0,
             phase: RuntimePhase::Idle,
             listening: false,
+            mic_level: 0.0,
             dictating: false,
             hotkeys_summary: format_hotkey_summary(config),
             live_transcript: String::new(),
@@ -284,6 +287,12 @@ impl RuntimeSnapshot {
 }
 
 pub type UiWakeSlot = Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>;
+pub type MicLevelCallback = Arc<dyn Fn(f32) + Send + Sync>;
+pub type HotkeyReloader = Arc<
+    dyn Fn(&crate::config::HotkeyConfig) -> anyhow::Result<Box<dyn std::any::Any + Send>>
+        + Send
+        + Sync,
+>;
 
 /// Commands routed cleanly from Win32 UI / System Tray / Global Hotkeys / CLI to `VcaRuntime`.
 #[derive(Debug, Clone)]
@@ -301,6 +310,9 @@ pub enum RuntimeCommand {
     ClearConversation,
     FinishDictation,
     RefreshDiagnostics,
+    PreviewTts {
+        text: Option<String>,
+    },
     ActivateModel {
         kind: ManagedModelKind,
         id: String,
@@ -333,6 +345,8 @@ pub struct VcaRuntimeHandle {
     snapshot: Arc<Mutex<RuntimeSnapshot>>,
     accepting: Arc<AtomicBool>,
     wake_ui: UiWakeSlot,
+    mic_level_cb: Arc<Mutex<Option<MicLevelCallback>>>,
+    hotkey_reloader: Arc<Mutex<Option<HotkeyReloader>>>,
     shutdown_notify: Arc<tokio::sync::Notify>,
     cancellation: CancellationController,
     tts: Option<Arc<crate::speech::LocalTtsController>>,
@@ -348,6 +362,24 @@ impl VcaRuntimeHandle {
 
     pub fn set_wake_callback(&self, cb: Option<Arc<dyn Fn() + Send + Sync>>) {
         *self.wake_ui.lock().unwrap_or_else(|p| p.into_inner()) = cb;
+    }
+
+    pub fn set_mic_level_callback(&self, cb: Option<MicLevelCallback>) {
+        *self.mic_level_cb.lock().unwrap_or_else(|p| p.into_inner()) = cb;
+    }
+
+    pub fn set_hotkey_reloader(&self, reloader: Option<HotkeyReloader>) {
+        *self
+            .hotkey_reloader
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = reloader;
+    }
+
+    pub fn list_tts_voices(&self) -> Vec<crate::speech::TtsVoiceInfo> {
+        self.tts
+            .as_ref()
+            .map(|t| t.list_available_voices())
+            .unwrap_or_default()
     }
 
     /// Immediately invalidates the active `TaskToken` epoch without waiting for the runtime command queue.
@@ -824,6 +856,8 @@ where
     )));
     let accepting = Arc::new(AtomicBool::new(true));
     let wake_ui: UiWakeSlot = Arc::new(Mutex::new(None));
+    let mic_level_cb: Arc<Mutex<Option<MicLevelCallback>>> = Arc::new(Mutex::new(None));
+    let hotkey_reloader: Arc<Mutex<Option<HotkeyReloader>>> = Arc::new(Mutex::new(None));
     let shutdown_notify = Arc::new(tokio::sync::Notify::new());
 
     let mut session = VcaSession::new_with_browser(
@@ -859,6 +893,8 @@ where
         snapshot: Arc::clone(&snapshot),
         accepting: Arc::clone(&accepting),
         wake_ui: Arc::clone(&wake_ui),
+        mic_level_cb: Arc::clone(&mic_level_cb),
+        hotkey_reloader: Arc::clone(&hotkey_reloader),
         shutdown_notify: Arc::clone(&shutdown_notify),
         cancellation: cancellation.clone(),
         tts: Some(Arc::clone(&tts)),
@@ -867,8 +903,10 @@ where
     let snap_ref = Arc::clone(&snapshot);
     let accept_ref = Arc::clone(&accepting);
     let wake_ref = Arc::clone(&wake_ui);
+    let mic_cb_ref = Arc::clone(&mic_level_cb);
+    let hk_reloader_ref = Arc::clone(&hotkey_reloader);
     let shutdown_ref = Arc::clone(&shutdown_notify);
-    let registry_ref = registry.clone();
+    let registry_ref = Arc::new(Mutex::new(registry.clone()));
 
     let join_handle = tokio::spawn(async move {
         type SttJoinHandle = tokio::task::JoinHandle<Result<SpeechJobOutcome, SpeechError>>;
@@ -926,6 +964,8 @@ where
         }
 
         let mut active_cmd: Option<RuntimeCommand> = None;
+        let mut mic_level_interval = tokio::time::interval(Duration::from_millis(66));
+        mic_level_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         loop {
             if !accept_ref.load(Ordering::Acquire) {
@@ -950,6 +990,29 @@ where
                             break;
                         };
                         cmd
+                    }
+
+                    _ = mic_level_interval.tick(), if coord.as_ref().is_some_and(|c| c.is_capturing()) => {
+                        if let Some(ref c) = coord {
+                            let next = c.active_audio_level().clamp(0.0, 1.0);
+                            let mut changed = false;
+                            {
+                                let mut s = snap_ref.lock().unwrap_or_else(|p| p.into_inner());
+                                if (next - s.mic_level).abs() > 0.01 {
+                                    s.mic_level = next;
+                                    changed = true;
+                                }
+                            }
+                            if changed {
+                                let cb = mic_cb_ref.lock().unwrap_or_else(|p| p.into_inner()).clone();
+                                if let Some(f) = cb {
+                                    f(next);
+                                } else {
+                                    notify_ui(&wake_ref);
+                                }
+                            }
+                        }
+                        continue;
                     }
 
                     exec_res = async {
@@ -1018,6 +1081,7 @@ where
                                     );
                                     let mut s = snap_ref.lock().unwrap_or_else(|p| p.into_inner());
                                     s.listening = false;
+                                    s.mic_level = 0.0;
                                     s.pending_confirmation = None;
                                     s.push_error("runtime", &msg);
                                     s.push_activity(RuntimePhase::Failed, &msg);
@@ -1109,6 +1173,7 @@ where
                     let cancel_ms = t_cancel.elapsed().as_secs_f64() * 1000.0;
                     let mut s = snap_ref.lock().unwrap_or_else(|p| p.into_inner());
                     s.listening = false;
+                    s.mic_level = 0.0;
                     s.dictating = false;
                     s.live_transcript.clear();
                     s.interpreted_command.clear();
@@ -1118,6 +1183,8 @@ where
                     s.voice_telemetry.last_cancel_latency_ms = Some(cancel_ms);
                     s.current_step = format!("Cancelled ({reason})");
                     s.push_activity(RuntimePhase::Cancelled, format!("Cancelled: {reason}"));
+                    drop(s);
+                    notify_mic_level_reset(&mic_cb_ref);
                     emit_event(
                         &events_tx,
                         &wake_ref,
@@ -1150,6 +1217,7 @@ where
                         let mut s = snap_ref.lock().unwrap_or_else(|p| p.into_inner());
                         sync_session_metadata(&mut s, &c.session);
                         s.listening = false;
+                        s.mic_level = 0.0;
                         s.dictating = false;
                         s.live_transcript.clear();
                         s.interpreted_command.clear();
@@ -1162,6 +1230,8 @@ where
                             RuntimePhase::Idle,
                             "Cleared task & extracted context (saved preferences preserved)",
                         );
+                        drop(s);
+                        notify_mic_level_reset(&mic_cb_ref);
                         emit_event(
                             &events_tx,
                             &wake_ref,
@@ -1199,6 +1269,7 @@ where
                         let mut s = snap_ref.lock().unwrap_or_else(|p| p.into_inner());
                         sync_session_metadata(&mut s, &c.session);
                         s.listening = false;
+                        s.mic_level = 0.0;
                         s.dictating = false;
                         s.live_transcript.clear();
                         s.interpreted_command.clear();
@@ -1214,6 +1285,8 @@ where
                             RuntimePhase::Idle,
                             "Cleared conversation & task history (saved preferences preserved)",
                         );
+                        drop(s);
+                        notify_mic_level_reset(&mic_cb_ref);
                         emit_event(
                             &events_tx,
                             &wake_ref,
@@ -1242,9 +1315,13 @@ where
                                 .any(|m| m.kind == ManagedModelKind::Speech && m.is_loaded);
                         (cfg, prov, loaded)
                     };
+                    let reg_snapshot = registry_ref
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .clone();
                     let mut diag = collect_first_run_diagnostics(
                         &cfg_snapshot,
-                        &registry_ref,
+                        &reg_snapshot,
                         prov_snapshot,
                         true,
                     )
@@ -1263,6 +1340,74 @@ where
                     let phase = s.phase;
                     s.push_activity(phase, "Refreshed subsystem & model status");
                     emit_event(&events_tx, &wake_ref, RuntimeEvent::DiagnosticsUpdated);
+                }
+
+                RuntimeCommand::PreviewTts { text } => {
+                    const DEFAULT_PREVIEW: &str =
+                        "Voice control agent audio check. Your local voice engine is ready.";
+                    let sample = text
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|t| !t.is_empty())
+                        .unwrap_or(DEFAULT_PREVIEW)
+                        .to_string();
+                    let tts_preview = Arc::clone(&tts);
+                    let snap_preview = Arc::clone(&snap_ref);
+                    let events_preview = events_tx.clone();
+                    let wake_preview = Arc::clone(&wake_ref);
+                    tokio::spawn(async move {
+                        let tts_worker = Arc::clone(&tts_preview);
+                        let res =
+                            tokio::task::spawn_blocking(move || tts_worker.preview_voice(&sample))
+                                .await;
+                        match res {
+                            Ok(Ok(_)) => {
+                                let mut s = snap_preview.lock().unwrap_or_else(|p| p.into_inner());
+                                s.tts_status = tts_preview.status();
+                                let phase = s.phase;
+                                s.push_activity(phase, "Played local voice preview");
+                                drop(s);
+                                emit_event(
+                                    &events_preview,
+                                    &wake_preview,
+                                    RuntimeEvent::StateUpdated(phase),
+                                );
+                            }
+                            Ok(Err(err)) => {
+                                let mut s = snap_preview.lock().unwrap_or_else(|p| p.into_inner());
+                                s.tts_status = tts_preview.status();
+                                let phase = s.phase;
+                                s.push_error("tts", &err);
+                                s.push_activity(phase, format!("Voice preview failed: {err}"));
+                                drop(s);
+                                emit_event(
+                                    &events_preview,
+                                    &wake_preview,
+                                    RuntimeEvent::ErrorReported {
+                                        source: "tts".into(),
+                                        message: err,
+                                    },
+                                );
+                            }
+                            Err(join_err) => {
+                                let msg = format!("voice preview task failed: {join_err}");
+                                let mut s = snap_preview.lock().unwrap_or_else(|p| p.into_inner());
+                                s.tts_status = tts_preview.status();
+                                let phase = s.phase;
+                                s.push_error("tts", &msg);
+                                s.push_activity(phase, &msg);
+                                drop(s);
+                                emit_event(
+                                    &events_preview,
+                                    &wake_preview,
+                                    RuntimeEvent::ErrorReported {
+                                        source: "tts".into(),
+                                        message: msg,
+                                    },
+                                );
+                            }
+                        }
+                    });
                 }
 
                 other if coord.is_none() => {
@@ -1325,6 +1470,7 @@ where
                         VoiceCycleResult::RecoveredError { message } => {
                             let mut s = snap_ref.lock().unwrap_or_else(|p| p.into_inner());
                             s.listening = false;
+                            s.mic_level = 0.0;
                             s.live_transcript.clear();
                             s.voice_telemetry.press_count =
                                 s.voice_telemetry.press_count.saturating_add(1);
@@ -1336,6 +1482,8 @@ where
                                 RuntimePhase::Failed,
                                 format!("Audio error: {message}"),
                             );
+                            drop(s);
+                            notify_mic_level_reset(&mic_cb_ref);
                             emit_event(
                                 &events_tx,
                                 &wake_ref,
@@ -1358,11 +1506,13 @@ where
                             {
                                 let mut s = snap_ref.lock().unwrap_or_else(|p| p.into_inner());
                                 s.listening = false;
+                                s.mic_level = 0.0;
                                 s.live_transcript.clear();
                                 s.pipeline_stage = "Recognizing speech".to_string();
                                 s.current_step = "Running VAD & speech recognition".to_string();
                                 s.push_activity(RuntimePhase::Recognizing, "Recognizing speech...");
                             }
+                            notify_mic_level_reset(&mic_cb_ref);
                             emit_event(
                                 &events_tx,
                                 &wake_ref,
@@ -1381,6 +1531,11 @@ where
                             if let Some(cb) = &dictation_hook {
                                 cb(c.session.state_machine.is_dictating());
                             }
+                            {
+                                let mut s = snap_ref.lock().unwrap_or_else(|p| p.into_inner());
+                                s.mic_level = 0.0;
+                            }
+                            notify_mic_level_reset(&mic_cb_ref);
                             apply_voice_cycle_result(
                                 &snap_ref, &events_tx, &wake_ref, &c.session, res,
                             );
@@ -1719,22 +1874,73 @@ where
                         continue;
                     };
                     let new_cfg = *boxed_cfg;
-                    if let Some(prev) = active_load_cancel.take() {
-                        let _ = prev.cancel_active("configuration reloaded");
-                    }
-                    if let Some(old_provider) = c.session.reasoning_provider().cloned() {
-                        let _ = old_provider.shutdown().await;
-                    }
+                    let prev_reasoning = c.session.config.reasoning.clone();
+                    let prev_hotkeys = c.session.config.hotkeys.clone();
+                    let reasoning_changed =
+                        !reasoning_configs_equal(&new_cfg.reasoning, &prev_reasoning);
+                    let hotkeys_changed = !hotkey_configs_equal(&new_cfg.hotkeys, &prev_hotkeys);
+
                     c.session.config = new_cfg.clone();
-                    c.session.sync_runtime_preferences();
-                    if new_cfg.reasoning.enabled {
-                        let p = build_reasoning_provider(new_cfg.reasoning.clone());
-                        c.session.set_reasoning_provider(Some(Arc::clone(&p)));
-                        *latest_reasoning.lock().unwrap_or_else(|p| p.into_inner()) = Some(p);
-                    } else {
-                        c.session.set_reasoning_provider(None);
-                        *latest_reasoning.lock().unwrap_or_else(|p| p.into_inner()) = None;
+                    let _ = c.session.load_user_preferences(None);
+
+                    // Reload applications.toml while preserving dynamically discovered system apps.
+                    if let Ok(apps_cfg) = crate::config::load_applications_config(None) {
+                        let discovered: std::collections::BTreeMap<
+                            String,
+                            (std::path::PathBuf, String),
+                        > = c
+                            .session
+                            .registry
+                            .apps()
+                            .filter_map(|app| {
+                                let exe = app.executable.clone()?;
+                                let src = app.discovery_source.clone().filter(|s| s != "config")?;
+                                Some((app.id.clone(), (exe, src)))
+                            })
+                            .collect();
+                        let rebuilt = ApplicationRegistry::from_config(&apps_cfg, &discovered);
+                        *registry_ref.lock().unwrap_or_else(|p| p.into_inner()) = rebuilt.clone();
+                        c.session.registry = rebuilt;
                     }
+
+                    if reasoning_changed {
+                        if let Some(prev) = active_load_cancel.take() {
+                            let _ = prev.cancel_active("configuration reloaded");
+                        }
+                        if let Some(old_provider) = c.session.reasoning_provider().cloned() {
+                            let _ = old_provider.shutdown().await;
+                        }
+                        if new_cfg.reasoning.enabled {
+                            let p = build_reasoning_provider(new_cfg.reasoning.clone());
+                            c.session.set_reasoning_provider(Some(Arc::clone(&p)));
+                            *latest_reasoning.lock().unwrap_or_else(|p| p.into_inner()) = Some(p);
+                        } else {
+                            c.session.set_reasoning_provider(None);
+                            *latest_reasoning.lock().unwrap_or_else(|p| p.into_inner()) = None;
+                        }
+                    }
+
+                    let mut hotkey_err: Option<String> = None;
+                    if hotkeys_changed
+                        && let Some(reloader) = hk_reloader_ref
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .clone()
+                    {
+                        // Release the previous global hook first so re-binding overlapping combos cannot conflict.
+                        drop(_hotkey_guard.take());
+                        match reloader(&new_cfg.hotkeys) {
+                            Ok(new_guard) => {
+                                _hotkey_guard = Some(new_guard);
+                            }
+                            Err(err) => {
+                                let msg = format!("Failed to re-register global hotkeys: {err}");
+                                tracing::warn!(error = %err, "hotkey reload failed");
+                                hotkey_err = Some(msg);
+                            }
+                        }
+                    }
+
                     *latest_config.lock().unwrap_or_else(|p| p.into_inner()) = new_cfg.clone();
                     let mut diag = collect_first_run_diagnostics(
                         &c.session.config,
@@ -1746,16 +1952,43 @@ where
                     sync_speech_diagnostics_rows(&mut diag, c.worker.is_loaded());
                     {
                         let mut s = snap_ref.lock().unwrap_or_else(|p| p.into_inner());
+                        if !reasoning_changed
+                            && s.loading_model_label.is_some()
+                            && active_load_cancel.is_some()
+                        {
+                            mark_configured_reasoning_loading(&mut diag, &new_cfg.reasoning);
+                        } else if reasoning_changed {
+                            s.loading_model_label = None;
+                        }
                         s.hotkeys_summary = format_hotkey_summary(&new_cfg);
                         s.diagnostics = diag;
                         s.active_config = new_cfg.clone();
-                        s.loading_model_label = None;
-                        s.last_error = None;
-                        let phase = s.phase;
-                        s.push_activity(phase, "Settings saved & applied");
+                        if let Some(tts_ctrl) = c.session.engine.tts() {
+                            s.tts_status = tts_ctrl.status();
+                        }
+                        if let Some(ref msg) = hotkey_err {
+                            s.push_error("hotkeys", msg);
+                            let phase = s.phase;
+                            s.push_activity(phase, msg.clone());
+                        } else {
+                            s.last_error = None;
+                            let phase = s.phase;
+                            s.push_activity(phase, "Settings saved & applied");
+                        }
+                    }
+                    if let Some(msg) = hotkey_err {
+                        emit_event(
+                            &events_tx,
+                            &wake_ref,
+                            RuntimeEvent::ErrorReported {
+                                source: "hotkeys".into(),
+                                message: msg,
+                            },
+                        );
                     }
                     emit_event(&events_tx, &wake_ref, RuntimeEvent::ConfigReloaded);
-                    if let Some(p) = c.session.reasoning_provider().cloned()
+                    if reasoning_changed
+                        && let Some(p) = c.session.reasoning_provider().cloned()
                         && new_cfg.reasoning.warm_up
                     {
                         active_load_cancel = Some(spawn_reasoning_model_load(
@@ -1784,9 +2017,11 @@ where
             s.accepting_commands = false;
             s.shutting_down = true;
             s.listening = false;
+            s.mic_level = 0.0;
             s.pending_confirmation = None;
             s.push_activity(RuntimePhase::Cancelled, "Shutting down VCA runtime...");
         }
+        notify_mic_level_reset(&mic_cb_ref);
         emit_event(
             &events_tx,
             &wake_ref,
@@ -1860,6 +2095,42 @@ fn notify_ui(wake_ref: &UiWakeSlot) {
     if let Some(f) = cb {
         f();
     }
+}
+
+fn notify_mic_level_reset(mic_cb_ref: &Arc<Mutex<Option<MicLevelCallback>>>) {
+    let cb = mic_cb_ref.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    if let Some(f) = cb {
+        f(0.0);
+    }
+}
+
+fn hotkey_configs_equal(a: &crate::config::HotkeyConfig, b: &crate::config::HotkeyConfig) -> bool {
+    a.push_to_talk == b.push_to_talk
+        && a.cancel == b.cancel
+        && a.finish_dictation == b.finish_dictation
+}
+
+fn reasoning_configs_equal(
+    a: &crate::config::ReasoningConfig,
+    b: &crate::config::ReasoningConfig,
+) -> bool {
+    a.enabled == b.enabled
+        && a.backend == b.backend
+        && a.model_path == b.model_path
+        && a.llama_server_path == b.llama_server_path
+        && a.ollama_endpoint == b.ollama_endpoint
+        && a.ollama_model == b.ollama_model
+        && a.ollama_keep_alive == b.ollama_keep_alive
+        && a.auto_start_ollama == b.auto_start_ollama
+        && a.parallel_requests == b.parallel_requests
+        && a.n_threads == b.n_threads
+        && a.ctx_size == b.ctx_size
+        && a.max_tokens == b.max_tokens
+        && a.request_timeout_ms == b.request_timeout_ms
+        && a.startup_timeout_ms == b.startup_timeout_ms
+        && a.port == b.port
+        && a.warm_up == b.warm_up
+        && a.non_thinking_mode == b.non_thinking_mode
 }
 
 fn emit_event(tx: &mpsc::Sender<RuntimeEvent>, wake_ref: &UiWakeSlot, event: RuntimeEvent) {
@@ -2003,6 +2274,7 @@ fn apply_voice_cycle_result<P: PlatformAutomation>(
         VoiceCycleResult::NoSpeech { reason } => {
             let mut s = snap_ref.lock().unwrap_or_else(|p| p.into_inner());
             s.listening = false;
+            s.mic_level = 0.0;
             s.live_transcript.clear();
             if reason.contains("no active capture") {
                 s.voice_telemetry.missed_activation_count =
@@ -2024,6 +2296,7 @@ fn apply_voice_cycle_result<P: PlatformAutomation>(
         VoiceCycleResult::Cancelled { reason } => {
             let mut s = snap_ref.lock().unwrap_or_else(|p| p.into_inner());
             s.listening = false;
+            s.mic_level = 0.0;
             s.live_transcript.clear();
             s.voice_telemetry.cancelled_count = s.voice_telemetry.cancelled_count.saturating_add(1);
             sync_session_metadata(&mut s, session);
@@ -2039,6 +2312,7 @@ fn apply_voice_cycle_result<P: PlatformAutomation>(
         VoiceCycleResult::RecoveredError { message } => {
             let mut s = snap_ref.lock().unwrap_or_else(|p| p.into_inner());
             s.listening = false;
+            s.mic_level = 0.0;
             s.live_transcript.clear();
             s.voice_telemetry.recognition_error_count =
                 s.voice_telemetry.recognition_error_count.saturating_add(1);
@@ -2070,6 +2344,7 @@ fn apply_utterance_result<P: PlatformAutomation>(
 ) {
     let mut s = snap_ref.lock().unwrap_or_else(|p| p.into_inner());
     s.listening = false;
+    s.mic_level = 0.0;
     let prev_dict = s.dictating;
     sync_session_metadata(&mut s, session);
     s.live_transcript = if prev_dict && s.dictating {

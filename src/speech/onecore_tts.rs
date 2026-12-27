@@ -1,20 +1,20 @@
 //! Fast Windows 11 OneCore neural/modern TTS using `Windows.Media.SpeechSynthesis`
-//! paired with transient `cpal` playback that immediately releases the WASAPI output
-//! stream when idle so multipoint Bluetooth headphones never stay locked.
+//! paired with transient `cpal` playback over a lock-free SPSC ring buffer that
+//! immediately releases the WASAPI output stream when idle so multipoint Bluetooth
+//! headphones never stay locked.
 
 #[cfg(target_os = "windows")]
-use crate::speech::kokoro_tts::resample_linear;
-use crate::speech::tts::{TtsBackend, TtsPlaybackState, TtsStatusSnapshot};
+use crate::speech::audio_output::{
+    ActiveOutputStream, AudioPlaybackState, ONECORE_RING_CAPACITY_SAMPLES,
+    current_default_output_device_name, resample_cubic,
+};
+#[cfg(not(target_os = "windows"))]
+use crate::speech::tts::TtsPlaybackState;
+use crate::speech::tts::{TtsBackend, TtsStatusSnapshot, TtsVoiceInfo};
 use std::io::Cursor;
 
 #[cfg(target_os = "windows")]
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-#[cfg(target_os = "windows")]
-use cpal::{SampleFormat, Stream, StreamConfig};
-#[cfg(target_os = "windows")]
-use std::collections::VecDeque;
-#[cfg(target_os = "windows")]
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 #[cfg(target_os = "windows")]
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 #[cfg(target_os = "windows")]
@@ -24,8 +24,6 @@ use std::time::{Duration, Instant};
 const IDLE_STREAM_CLOSE_TIMEOUT: Duration = Duration::from_millis(150);
 #[cfg(target_os = "windows")]
 const WORKER_POLL_INTERVAL: Duration = Duration::from_millis(50);
-#[cfg(target_os = "windows")]
-const MAX_QUEUED_SAMPLES: usize = 480_000;
 const SILENCE_TRIM_THRESHOLD: f32 = 0.002;
 const SILENCE_PAD_MS: u32 = 15;
 const FADE_MS: u32 = 4;
@@ -270,8 +268,12 @@ mod imp {
         Ok(unsafe { IInspectable::from_raw(out) })
     }
 
-    fn select_best_voice(synth: &SpeechSynthesizer) -> String {
-        let requested = configured_voice_name();
+    fn select_best_voice(synth: &SpeechSynthesizer, requested_override: Option<&str>) -> String {
+        let env_voice = configured_voice_name();
+        let requested = requested_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(env_voice.as_deref());
         if let Ok(voices) = SpeechSynthesizer::AllVoices() {
             let count = voices.Size().unwrap_or(0);
             let mut best: Option<(
@@ -291,7 +293,7 @@ mod imp {
                     .Language()
                     .map(|h| h.to_string_lossy())
                     .unwrap_or_default();
-                let score = voice_preference_score(&name, &lang, requested.as_deref());
+                let score = voice_preference_score(&name, &lang, requested);
                 if best
                     .as_ref()
                     .is_none_or(|(best_score, _, _)| score > *best_score)
@@ -458,189 +460,51 @@ mod imp {
         Ok(buf)
     }
 
-    struct AudioPlaybackState {
-        samples: Mutex<VecDeque<f32>>,
-        generation: AtomicU64,
-        paused: AtomicBool,
-        volume_pct: AtomicU32,
-        playing: AtomicBool,
-        synthesizing: AtomicBool,
-        stream_errored: AtomicBool,
-        active_chars: AtomicUsize,
-        last_error: Mutex<Option<String>>,
-    }
-
-    impl AudioPlaybackState {
-        fn new() -> Self {
-            Self {
-                samples: Mutex::new(VecDeque::with_capacity(48_000)),
-                generation: AtomicU64::new(0),
-                paused: AtomicBool::new(false),
-                volume_pct: AtomicU32::new(100),
-                playing: AtomicBool::new(false),
-                synthesizing: AtomicBool::new(false),
-                stream_errored: AtomicBool::new(false),
-                active_chars: AtomicUsize::new(0),
-                last_error: Mutex::new(None),
-            }
-        }
-    }
-
-    fn current_default_output_device_name() -> Option<String> {
-        cpal::default_host()
-            .default_output_device()
-            .and_then(|d| d.description().ok().map(|desc| desc.name().to_string()))
-    }
-
-    struct ActiveOutputStream {
-        stream: Stream,
-        sample_rate: u32,
-        device_name: String,
-    }
-
-    impl ActiveOutputStream {
-        fn open(state: Arc<AudioPlaybackState>) -> Result<Self, String> {
-            let host = cpal::default_host();
-            let device = host
-                .default_output_device()
-                .ok_or_else(|| "no default audio output device available".to_string())?;
-            let device_name = device
-                .description()
-                .ok()
-                .map(|d| d.name().to_string())
-                .unwrap_or_else(|| "default".to_string());
-            let supported = device
-                .default_output_config()
-                .map_err(|e| format!("failed to query default audio output config: {e}"))?;
-            let sample_format = supported.sample_format();
-            let config: StreamConfig = supported.config();
-            let sample_rate = config.sample_rate;
-            let channels = config.channels.max(1) as usize;
-
-            let err_state = Arc::clone(&state);
-            let err_cb = move |err: cpal::Error| {
-                tracing::warn!(error = %err, "OneCore CPAL output stream error (will reopen on next speak)");
-                err_state.stream_errored.store(true, Ordering::Release);
-                *err_state.last_error.lock().unwrap() = Some(format!("audio stream error: {err}"));
-            };
-
-            let stream = match sample_format {
-                SampleFormat::F32 => {
-                    let cb_state = Arc::clone(&state);
-                    device.build_output_stream(
-                        config,
-                        move |out: &mut [f32], _| {
-                            fill_output_buffer(&cb_state, out, channels, |s| s);
-                        },
-                        err_cb,
-                        None,
-                    )
+    /// Queries installed Windows OneCore speech voices cleanly for UI voice pickers.
+    pub fn list_voices() -> Vec<TtsVoiceInfo> {
+        let ro_hr = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
+        let ro_init = ro_hr.is_ok();
+        let mut out = Vec::new();
+        if let Ok(voices) = SpeechSynthesizer::AllVoices() {
+            let count = voices.Size().unwrap_or(0);
+            for i in 0..count {
+                let Ok(voice) = voices.GetAt(i) else {
+                    continue;
+                };
+                let name = voice
+                    .DisplayName()
+                    .map(|h| h.to_string_lossy().trim().to_string())
+                    .unwrap_or_default();
+                if name.is_empty() {
+                    continue;
                 }
-                SampleFormat::I16 => {
-                    let cb_state = Arc::clone(&state);
-                    device.build_output_stream(
-                        config,
-                        move |out: &mut [i16], _| {
-                            fill_output_buffer(&cb_state, out, channels, |s| {
-                                (s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16
-                            });
-                        },
-                        err_cb,
-                        None,
-                    )
-                }
-                SampleFormat::U16 => {
-                    let cb_state = Arc::clone(&state);
-                    device.build_output_stream(
-                        config,
-                        move |out: &mut [u16], _| {
-                            fill_output_buffer(&cb_state, out, channels, |s| {
-                                ((s.clamp(-1.0, 1.0) * 0.5 + 0.5) * u16::MAX as f32) as u16
-                            });
-                        },
-                        err_cb,
-                        None,
-                    )
-                }
-                other => {
-                    return Err(format!("unsupported audio output sample format: {other:?}"));
-                }
-            }
-            .map_err(|e| format!("failed to build CPAL output stream: {e}"))?;
-
-            stream
-                .play()
-                .map_err(|e| format!("failed to start CPAL output stream: {e}"))?;
-
-            Ok(Self {
-                stream,
-                sample_rate,
-                device_name,
-            })
-        }
-    }
-
-    fn fill_output_buffer<T: Copy>(
-        state: &AudioPlaybackState,
-        out: &mut [T],
-        channels: usize,
-        convert: impl Fn(f32) -> T,
-    ) {
-        let silence = convert(0.0);
-        if state.paused.load(Ordering::Acquire) {
-            out.fill(silence);
-            return;
-        }
-
-        let gain = state.volume_pct.load(Ordering::Relaxed) as f32 / 100.0;
-        let mut queue = match state.samples.lock() {
-            Ok(q) => q,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        let mut wrote_audio = false;
-        for frame in out.chunks_mut(channels.max(1)) {
-            if let Some(raw) = queue.pop_front() {
-                wrote_audio = true;
-                frame.fill(convert(raw * gain));
-            } else {
-                frame.fill(silence);
+                let language = voice
+                    .Language()
+                    .map(|h| h.to_string_lossy().trim().to_string())
+                    .unwrap_or_default();
+                let label = if language.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{name} ({language})")
+                };
+                out.push(TtsVoiceInfo {
+                    engine: "onecore".to_string(),
+                    id: name,
+                    label,
+                    language,
+                });
             }
         }
-        let still_has_samples = !queue.is_empty();
-        drop(queue);
-
-        state
-            .playing
-            .store(wrote_audio || still_has_samples, Ordering::Release);
-    }
-
-    fn enqueue_audio(
-        state: &AudioPlaybackState,
-        generation: u64,
-        samples: &[f32],
-        shutdown_flag: &AtomicBool,
-    ) -> bool {
-        let mut offset = 0usize;
-        while offset < samples.len() {
-            if shutdown_flag.load(Ordering::Acquire)
-                || state.generation.load(Ordering::Acquire) != generation
-            {
-                return false;
-            }
-            let mut queue = state.samples.lock().unwrap();
-            let avail = MAX_QUEUED_SAMPLES.saturating_sub(queue.len());
-            if avail > 0 {
-                let take = avail.min(samples.len() - offset);
-                queue.extend(samples[offset..offset + take].iter().copied());
-                offset += take;
-                state.playing.store(true, Ordering::Release);
-                drop(queue);
-            } else {
-                drop(queue);
-                std::thread::sleep(Duration::from_millis(15));
-            }
+        if ro_init {
+            unsafe { RoUninitialize() };
         }
-        true
+        out.sort_by(|a, b| {
+            a.label
+                .to_ascii_lowercase()
+                .cmp(&b.label.to_ascii_lowercase())
+        });
+        out.dedup_by(|a, b| a.id.eq_ignore_ascii_case(&b.id));
+        out
     }
 
     enum OneCoreCmd {
@@ -649,14 +513,18 @@ mod imp {
             generation: u64,
             rate: i32,
         },
+        SelectVoice {
+            requested: Option<String>,
+        },
         Stop,
         Shutdown,
     }
 
     /// Windows 11 OneCore TTS backend (`Windows.Media.SpeechSynthesis`) with transient `cpal`
-    /// playback that closes the audio stream immediately when idle or stopped.
+    /// playback over a lock-free SPSC ring buffer that closes immediately when idle or stopped.
     pub struct WindowsOneCoreBackend {
-        voice_name: Mutex<String>,
+        voice_name: Arc<Mutex<String>>,
+        requested_voice: Mutex<Option<String>>,
         state: Arc<AudioPlaybackState>,
         rate: AtomicI32,
         muted: AtomicBool,
@@ -674,7 +542,8 @@ mod imp {
     impl WindowsOneCoreBackend {
         pub fn new() -> Self {
             Self {
-                voice_name: Mutex::new("Default".to_string()),
+                voice_name: Arc::new(Mutex::new("Default".to_string())),
+                requested_voice: Mutex::new(None),
                 state: Arc::new(AudioPlaybackState::new()),
                 rate: AtomicI32::new(0),
                 muted: AtomicBool::new(false),
@@ -685,35 +554,68 @@ mod imp {
         }
 
         pub fn backend_label(&self) -> String {
-            format!("Windows OneCore ({})", self.voice_name.lock().unwrap())
+            let voice = self.voice_name.lock().unwrap_or_else(|e| e.into_inner());
+            format!("Windows OneCore ({voice})")
+        }
+
+        pub fn set_voice_preference(&self, voice: Option<&str>) {
+            let normalized = voice
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            {
+                let mut guard = self
+                    .requested_voice
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if *guard == normalized {
+                    return;
+                }
+                *guard = normalized.clone();
+            }
+            if let Some(Ok(tx)) = self.worker_tx.get() {
+                let _ = tx.send(OneCoreCmd::SelectVoice {
+                    requested: normalized,
+                });
+            }
         }
 
         fn ensure_worker(&self) -> Result<&mpsc::Sender<OneCoreCmd>, String> {
             let res = self.worker_tx.get_or_init(|| {
                 let state = Arc::clone(&self.state);
                 let shutdown = Arc::clone(&self.shutdown);
+                let voice_name_ref = Arc::clone(&self.voice_name);
+                let initial_requested = self
+                    .requested_voice
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
                 let (cmd_tx, cmd_rx) = mpsc::channel::<OneCoreCmd>();
                 let (init_tx, init_rx) = mpsc::channel::<Result<String, String>>();
 
                 let handle = std::thread::Builder::new()
                     .name("vca-tts-onecore".to_string())
                     .spawn(move || {
+                        state.set_worker_thread(std::thread::current());
                         let ro_hr = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
                         let ro_init = ro_hr.is_ok();
 
                         let synth = match SpeechSynthesizer::new() {
                             Ok(s) => s,
                             Err(err) => {
-                                let msg = format!("Windows OneCore SpeechSynthesizer init failed: {err}");
-                                *state.last_error.lock().unwrap() = Some(msg.clone());
+                                let msg =
+                                    format!("Windows OneCore SpeechSynthesizer init failed: {err}");
+                                state.set_last_error(msg.clone());
                                 let _ = init_tx.send(Err(msg));
+                                state.clear_worker_thread();
                                 if ro_init {
                                     unsafe { RoUninitialize() };
                                 }
                                 return;
                             }
                         };
-                        let resolved_voice = select_best_voice(&synth);
+                        let resolved_voice =
+                            select_best_voice(&synth, initial_requested.as_deref());
                         let _ = init_tx.send(Ok(resolved_voice));
 
                         let mut output_stream: Option<ActiveOutputStream> = None;
@@ -734,8 +636,17 @@ mod imp {
                                 | Err(mpsc::RecvTimeoutError::Disconnected) => break,
                                 Ok(OneCoreCmd::Stop) => {
                                     // Release the output device immediately on explicit stop.
-                                    output_stream = None;
+                                    if let Some(active) = output_stream.take() {
+                                        active.close();
+                                    }
                                     idle_since = None;
+                                    continue;
+                                }
+                                Ok(OneCoreCmd::SelectVoice { requested }) => {
+                                    let resolved =
+                                        select_best_voice(&synth, requested.as_deref());
+                                    *voice_name_ref.lock().unwrap_or_else(|e| e.into_inner()) =
+                                        resolved;
                                     continue;
                                 }
                                 Ok(OneCoreCmd::Speak {
@@ -759,7 +670,7 @@ mod imp {
                                                 == generation
                                             {
                                                 tracing::warn!(error = %err, "OneCore TTS synthesis failed");
-                                                *state.last_error.lock().unwrap() = Some(err);
+                                                state.set_last_error(err);
                                                 state.synthesizing.store(false, Ordering::Release);
                                                 state.playing.store(false, Ordering::Release);
                                                 state.active_chars.store(0, Ordering::Release);
@@ -776,7 +687,7 @@ mod imp {
                                         Ok(pair) => pair,
                                         Err(err) => {
                                             tracing::warn!(error = %err, "OneCore WAV decode failed");
-                                            *state.last_error.lock().unwrap() = Some(err);
+                                            state.set_last_error(err);
                                             state.synthesizing.store(false, Ordering::Release);
                                             state.playing.store(false, Ordering::Release);
                                             state.active_chars.store(0, Ordering::Release);
@@ -794,23 +705,31 @@ mod imp {
                                     }
 
                                     let active_out_name = current_default_output_device_name();
-                                    let needs_reopen = output_stream.is_none()
-                                        || state.stream_errored.swap(false, Ordering::AcqRel)
-                                        || match (output_stream.as_ref(), active_out_name.as_deref())
-                                        {
-                                            (Some(cur), Some(live)) => cur.device_name != live,
-                                            _ => false,
-                                        };
+                                    let needs_reopen = output_stream.as_ref().is_none_or(|cur| {
+                                        cur.generation() != generation
+                                            || state.stream_errored.load(Ordering::Acquire)
+                                            || active_out_name
+                                                .as_deref()
+                                                .is_some_and(|live| cur.device_name() != live)
+                                    });
                                     if needs_reopen {
-                                        output_stream = None;
-                                        match ActiveOutputStream::open(Arc::clone(&state)) {
+                                        state.stream_errored.store(false, Ordering::Release);
+                                        if let Some(old) = output_stream.take() {
+                                            old.close();
+                                        }
+                                        match ActiveOutputStream::open(
+                                            Arc::clone(&state),
+                                            generation,
+                                            ONECORE_RING_CAPACITY_SAMPLES,
+                                            "OneCore",
+                                        ) {
                                             Ok(s) => {
-                                                *state.last_error.lock().unwrap() = None;
+                                                state.clear_last_error();
                                                 output_stream = Some(s);
                                             }
                                             Err(err) => {
                                                 tracing::warn!(error = %err, "OneCore audio output open failed");
-                                                *state.last_error.lock().unwrap() = Some(err);
+                                                state.set_last_error(err);
                                                 state.synthesizing.store(false, Ordering::Release);
                                                 state.playing.store(false, Ordering::Release);
                                                 state.active_chars.store(0, Ordering::Release);
@@ -822,11 +741,17 @@ mod imp {
                                     last_stream_generation = generation;
                                     idle_since = None;
 
-                                    let dst_rate = output_stream
-                                        .as_ref()
-                                        .map_or(src_rate, |s| s.sample_rate);
-                                    let resampled = resample_linear(&cleaned, src_rate, dst_rate);
-                                    let _ = enqueue_audio(&state, generation, &resampled, &shutdown);
+                                    if let Some(ref mut stream) = output_stream {
+                                        let dst_rate = stream.sample_rate();
+                                        let resampled =
+                                            resample_cubic(&cleaned, src_rate, dst_rate);
+                                        let _ = stream.enqueue_samples(
+                                            &state,
+                                            generation,
+                                            &resampled,
+                                            &shutdown,
+                                        );
+                                    }
 
                                     if state.generation.load(Ordering::Acquire) == generation {
                                         state.synthesizing.store(false, Ordering::Release);
@@ -835,21 +760,27 @@ mod imp {
                                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                             }
 
-                            if output_stream.is_some() {
+                            if let Some(ref active) = output_stream {
                                 let cur_gen = state.generation.load(Ordering::Acquire);
                                 let synthesizing = state.synthesizing.load(Ordering::Acquire);
                                 let playing = state.playing.load(Ordering::Acquire);
                                 let paused = state.paused.load(Ordering::Acquire);
-                                let queue_empty = state.samples.lock().unwrap().is_empty();
+                                let queue_empty = active.is_queue_empty();
 
-                                if cur_gen != last_stream_generation && queue_empty && !synthesizing
+                                if cur_gen != last_stream_generation
+                                    && queue_empty
+                                    && !synthesizing
                                 {
-                                    output_stream = None;
+                                    if let Some(old) = output_stream.take() {
+                                        old.close();
+                                    }
                                     idle_since = None;
                                 } else if !playing && !synthesizing && !paused && queue_empty {
                                     let start = *idle_since.get_or_insert_with(Instant::now);
                                     if start.elapsed() >= IDLE_STREAM_CLOSE_TIMEOUT {
-                                        output_stream = None;
+                                        if let Some(old) = output_stream.take() {
+                                            old.close();
+                                        }
                                         idle_since = None;
                                     }
                                 } else {
@@ -859,8 +790,9 @@ mod imp {
                         }
 
                         if let Some(active) = output_stream.take() {
-                            drop(active.stream);
+                            active.close();
                         }
+                        state.clear_worker_thread();
                         drop(synth);
                         if ro_init {
                             unsafe { RoUninitialize() };
@@ -868,20 +800,30 @@ mod imp {
                     })
                     .map_err(|e| format!("failed to spawn OneCore TTS worker thread: {e}"))?;
 
-                *self.worker_handle.lock().unwrap() = Some(handle);
+                *self.worker_handle.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
                 match init_rx.recv() {
                     Ok(Ok(resolved_voice)) => {
-                        *self.voice_name.lock().unwrap() = resolved_voice;
+                        *self.voice_name.lock().unwrap_or_else(|e| e.into_inner()) = resolved_voice;
                         Ok(cmd_tx)
                     }
                     Ok(Err(err)) => {
-                        if let Some(h) = self.worker_handle.lock().unwrap().take() {
+                        if let Some(h) = self
+                            .worker_handle
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .take()
+                        {
                             let _ = h.join();
                         }
                         Err(err)
                     }
                     Err(_) => {
-                        if let Some(h) = self.worker_handle.lock().unwrap().take() {
+                        if let Some(h) = self
+                            .worker_handle
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .take()
+                        {
                             let _ = h.join();
                         }
                         Err("OneCore TTS worker exited during initialization".to_string())
@@ -896,11 +838,16 @@ mod imp {
     impl Drop for WindowsOneCoreBackend {
         fn drop(&mut self) {
             self.shutdown.store(true, Ordering::Release);
-            self.state.generation.fetch_add(1, Ordering::AcqRel);
+            self.state.request_stop();
             if let Some(Ok(tx)) = self.worker_tx.get() {
                 let _ = tx.send(OneCoreCmd::Shutdown);
             }
-            if let Some(handle) = self.worker_handle.lock().unwrap().take() {
+            if let Some(handle) = self
+                .worker_handle
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            {
                 let _ = handle.join();
             }
         }
@@ -913,19 +860,7 @@ mod imp {
 
         fn speak(&self, text: &str) -> Result<(), String> {
             let tx = self.ensure_worker()?;
-            let generation = self.state.generation.fetch_add(1, Ordering::AcqRel) + 1;
-            {
-                let mut queue = self.state.samples.lock().unwrap();
-                queue.clear();
-            }
-            self.state.paused.store(false, Ordering::Release);
-            self.state.playing.store(false, Ordering::Release);
-            self.state.synthesizing.store(true, Ordering::Release);
-            self.state
-                .active_chars
-                .store(text.chars().count(), Ordering::Release);
-            *self.state.last_error.lock().unwrap() = None;
-
+            let generation = self.state.begin_speak(text.chars().count());
             let rate = self.rate.load(Ordering::Relaxed);
             tx.send(OneCoreCmd::Speak {
                 text: text.to_string(),
@@ -936,15 +871,7 @@ mod imp {
         }
 
         fn stop(&self) -> Result<(), String> {
-            self.state.generation.fetch_add(1, Ordering::AcqRel);
-            {
-                let mut queue = self.state.samples.lock().unwrap();
-                queue.clear();
-            }
-            self.state.paused.store(false, Ordering::Release);
-            self.state.playing.store(false, Ordering::Release);
-            self.state.synthesizing.store(false, Ordering::Release);
-            self.state.active_chars.store(0, Ordering::Release);
+            self.state.request_stop();
             if let Some(Ok(tx)) = self.worker_tx.get() {
                 let _ = tx.send(OneCoreCmd::Stop);
             }
@@ -985,36 +912,24 @@ mod imp {
             self.muted.store(muted, Ordering::Relaxed);
         }
 
-        fn status(&self) -> TtsStatusSnapshot {
-            let paused = self.state.paused.load(Ordering::Acquire);
-            let playing = self.state.playing.load(Ordering::Acquire);
-            let synthesizing = self.state.synthesizing.load(Ordering::Acquire);
-            let last_error = self.state.last_error.lock().unwrap().clone();
-            let active_chars = if paused || playing || synthesizing {
-                self.state.active_chars.load(Ordering::Relaxed)
-            } else {
-                0
-            };
-            let state = if last_error.is_some() && !playing && !synthesizing {
-                TtsPlaybackState::Unavailable
-            } else if paused {
-                TtsPlaybackState::Paused
-            } else if playing || synthesizing {
-                TtsPlaybackState::Speaking
-            } else {
-                TtsPlaybackState::Idle
-            };
+        fn set_voice_preference(&self, voice: Option<&str>) {
+            WindowsOneCoreBackend::set_voice_preference(self, voice);
+        }
 
-            TtsStatusSnapshot {
-                state,
-                active_chars,
-                last_error,
-                backend_label: self.backend_label(),
-                rate: self.rate.load(Ordering::Relaxed),
-                volume: self.state.volume_pct.load(Ordering::Relaxed),
-                muted: self.muted.load(Ordering::Relaxed),
-                has_last_spoken: false,
-            }
+        fn list_available_voices(&self) -> Vec<TtsVoiceInfo> {
+            list_voices()
+        }
+
+        fn active_engine_name(&self) -> &'static str {
+            "onecore"
+        }
+
+        fn status(&self) -> TtsStatusSnapshot {
+            self.state.status_snapshot(
+                self.backend_label(),
+                self.rate.load(Ordering::Relaxed),
+                self.muted.load(Ordering::Relaxed),
+            )
         }
     }
 
@@ -1027,7 +942,7 @@ mod imp {
         let res = (|| {
             let synth = SpeechSynthesizer::new()
                 .map_err(|e| format!("SpeechSynthesizer::new failed: {e}"))?;
-            let voice_name = select_best_voice(&synth);
+            let voice_name = select_best_voice(&synth, None);
             let t0 = Instant::now();
             let wav = synthesize_text_to_wav(&synth, text, 0, || false)?;
             let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -1045,6 +960,10 @@ mod imp {
 mod imp {
     use super::*;
     use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+
+    pub fn list_voices() -> Vec<TtsVoiceInfo> {
+        Vec::new()
+    }
 
     pub struct WindowsOneCoreBackend {
         rate: AtomicI32,
@@ -1070,6 +989,8 @@ mod imp {
         pub fn backend_label(&self) -> String {
             "Windows OneCore (unavailable)".to_string()
         }
+
+        pub fn set_voice_preference(&self, _voice: Option<&str>) {}
     }
 
     impl TtsBackend for WindowsOneCoreBackend {
@@ -1103,6 +1024,16 @@ mod imp {
             self.muted.store(muted, Ordering::Relaxed);
         }
 
+        fn set_voice_preference(&self, _voice: Option<&str>) {}
+
+        fn list_available_voices(&self) -> Vec<TtsVoiceInfo> {
+            Vec::new()
+        }
+
+        fn active_engine_name(&self) -> &'static str {
+            "onecore"
+        }
+
         fn status(&self) -> TtsStatusSnapshot {
             TtsStatusSnapshot {
                 state: TtsPlaybackState::Unavailable,
@@ -1120,7 +1051,7 @@ mod imp {
     }
 }
 
-pub use imp::WindowsOneCoreBackend;
+pub use imp::{WindowsOneCoreBackend, list_voices};
 
 #[cfg(test)]
 mod tests {

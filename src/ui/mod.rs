@@ -1,3 +1,4 @@
+pub mod diagnostics;
 pub mod ipc;
 pub mod settings;
 #[cfg(target_os = "windows")]
@@ -21,10 +22,14 @@ pub fn run_desktop_gui(
     initial_config: crate::config::VcaConfig,
     options: UiLaunchOptions,
 ) -> anyhow::Result<()> {
-    let force_gdi = std::env::var("VCA_UI_BACKEND")
-        .ok()
+    let backend_env = std::env::var("VCA_UI_BACKEND").ok();
+    let force_gdi = backend_env
+        .as_deref()
         .is_some_and(|v| v.eq_ignore_ascii_case("gdi"));
-    if options.headless_smoke_ms.is_some() || force_gdi {
+    let force_webview2 = backend_env
+        .as_deref()
+        .is_some_and(|v| v.eq_ignore_ascii_case("webview2"));
+    if force_gdi || (options.headless_smoke_ms.is_some() && !force_webview2) {
         return win32_gui::run_desktop_gui(handle, initial_config, options);
     }
     match webview_gui::run_webview_gui(handle.clone(), initial_config.clone(), options.clone()) {

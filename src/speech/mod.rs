@@ -1,3 +1,4 @@
+pub mod audio_output;
 pub mod engine;
 pub mod kokoro_tts;
 pub mod model_manager;
@@ -12,7 +13,7 @@ pub use engine::{
 pub use model_manager::{
     ModelPaths, ModelStatus, download_default_models, inspect_models, resolve_ort_dll_path,
 };
-pub use tts::{LocalTtsController, TtsBackend, TtsPlaybackState, TtsStatusSnapshot};
+pub use tts::{LocalTtsController, TtsBackend, TtsPlaybackState, TtsStatusSnapshot, TtsVoiceInfo};
 pub use vad::{
     EnergyVad, SileroVadBackend, SpeechVad, VadTrimConfig, VadTrimResult, trim_with_vad,
 };
