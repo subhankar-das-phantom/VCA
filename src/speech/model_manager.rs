@@ -1,5 +1,6 @@
 use crate::config::SpeechConfig;
 use crate::speech::SpeechError;
+use flate2::read::GzDecoder;
 use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use tokio::io::AsyncWriteExt;
@@ -23,6 +24,14 @@ pub const PARAKEET_V3_PREPROCESSOR_URL: &str =
     "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/main/nemo128.onnx";
 pub const PARAKEET_V3_VOCAB_URL: &str =
     "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/main/vocab.txt";
+pub const PARAKEET_ULTRA_ENCODER_INT8_URL: &str = "https://huggingface.co/Masterx/parakeet-tdt-0.6b-ultra-onnx/resolve/main/encoder-model.int8.onnx";
+pub const PARAKEET_ULTRA_DECODER_INT8_URL: &str = "https://huggingface.co/Masterx/parakeet-tdt-0.6b-ultra-onnx/resolve/main/decoder_joint-model.int8.onnx";
+pub const PARAKEET_ULTRA_VOCAB_URL: &str =
+    "https://huggingface.co/Masterx/parakeet-tdt-0.6b-ultra-onnx/resolve/main/vocab.txt";
+pub const TINYASR_EN_MODEL_GZ_URL: &str =
+    "https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/en.tzf.gz";
+pub const TINYASR_SILERO_VAD_GZ_URL: &str =
+    "https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/silero_vad.onnx.gz";
 
 /// Resolved local paths for ONNX Runtime DLL, Silero VAD v4, and local STT ONNX assets.
 #[derive(Debug, Clone)]
@@ -40,6 +49,8 @@ pub struct ModelPaths {
 #[derive(Debug, Clone)]
 pub struct ModelStatus {
     pub paths: ModelPaths,
+    pub ort_required: bool,
+    pub is_tinyasr: bool,
     pub ort_dll_present: bool,
     pub ort_dll_bytes: u64,
     pub vad_present: bool,
@@ -55,13 +66,31 @@ pub struct ModelStatus {
 }
 
 impl ModelStatus {
+    pub fn weights_present(&self) -> bool {
+        if self.is_tinyasr {
+            self.encoder_present
+        } else {
+            self.encoder_present
+                && self.decoder_present
+                && self.tokenizer_present
+                && (self.paths.preprocessor_path.is_none() || self.preprocessor_present)
+        }
+    }
+
+    pub fn total_weight_bytes(&self) -> u64 {
+        if self.is_tinyasr {
+            self.vad_bytes + self.encoder_bytes
+        } else {
+            self.vad_bytes
+                + self.encoder_bytes
+                + self.decoder_bytes
+                + self.tokenizer_bytes
+                + self.preprocessor_bytes
+        }
+    }
+
     pub fn all_ready(&self) -> bool {
-        self.ort_dll_present
-            && self.vad_present
-            && self.encoder_present
-            && self.decoder_present
-            && self.tokenizer_present
-            && (self.paths.preprocessor_path.is_none() || self.preprocessor_present)
+        (!self.ort_required || self.ort_dll_present) && self.vad_present && self.weights_present()
     }
 }
 
@@ -98,6 +127,47 @@ pub fn inspect_models(cfg: &SpeechConfig) -> ModelStatus {
     };
 
     let ort_dll_path = resolve_ort_dll_path(base).unwrap_or_else(|| base.join("onnxruntime.dll"));
+    let (ort_dll_present, ort_dll_bytes) = file_status(&ort_dll_path);
+
+    if cfg.is_tinyasr() {
+        let vad_shared = base.join("silero_vad_v5.onnx");
+        let vad_local = model_dir.join("silero_vad.onnx");
+        let vad_path = if vad_shared.is_file() || !vad_local.is_file() {
+            vad_shared
+        } else {
+            vad_local
+        };
+        let model_path = model_dir.join("en.tzf");
+        let (vad_present, vad_bytes) = file_status(&vad_path);
+        let (encoder_present, encoder_bytes) = file_status(&model_path);
+
+        return ModelStatus {
+            paths: ModelPaths {
+                ort_dll_path,
+                vad_path,
+                moonshine_dir: model_dir,
+                encoder_path: model_path.clone(),
+                decoder_path: model_path.clone(),
+                tokenizer_path: model_path,
+                preprocessor_path: None,
+            },
+            ort_required: false,
+            is_tinyasr: true,
+            ort_dll_present,
+            ort_dll_bytes,
+            vad_present,
+            vad_bytes,
+            encoder_present,
+            encoder_bytes,
+            decoder_present: encoder_present,
+            decoder_bytes: 0,
+            tokenizer_present: encoder_present,
+            tokenizer_bytes: 0,
+            preprocessor_present: true,
+            preprocessor_bytes: 0,
+        };
+    }
+
     let vad_path = base.join("silero_vad_v4.onnx");
     let (encoder_path, decoder_path, tokenizer_path, preprocessor_path) = if cfg.is_parakeet() {
         (
@@ -115,7 +185,6 @@ pub fn inspect_models(cfg: &SpeechConfig) -> ModelStatus {
         )
     };
 
-    let (ort_dll_present, ort_dll_bytes) = file_status(&ort_dll_path);
     let (vad_present, vad_bytes) = file_status(&vad_path);
     let (encoder_present, encoder_bytes) = file_status(&encoder_path);
     let (decoder_present, decoder_bytes) = file_status(&decoder_path);
@@ -135,6 +204,8 @@ pub fn inspect_models(cfg: &SpeechConfig) -> ModelStatus {
             tokenizer_path,
             preprocessor_path,
         },
+        ort_required: true,
+        is_tinyasr: false,
         ort_dll_present,
         ort_dll_bytes,
         vad_present,
@@ -166,7 +237,31 @@ pub struct ModelVerification {
 pub fn verify_model_files(cfg: &SpeechConfig) -> Result<ModelVerification, SpeechError> {
     let status = inspect_models(cfg);
     let paths = &status.paths;
-    let model_kind = if cfg.is_parakeet() {
+
+    if cfg.is_tinyasr() {
+        validate_onnx_file(&paths.vad_path, "Silero VAD v5/v6")?;
+        validate_tzf_file(&paths.encoder_path, "TinyASR English")?;
+
+        let vad_sha256 = sha256_file(&paths.vad_path)?;
+        let model_sha256 = sha256_file(&paths.encoder_path)?;
+        tracing::info!(
+            vad_sha256 = %vad_sha256,
+            model_sha256 = %model_sha256,
+            "verified local pure-Rust TinyASR & Silero VAD v5/v6 files"
+        );
+        return Ok(ModelVerification {
+            status,
+            ort_dll_sha256: String::new(),
+            vad_sha256,
+            encoder_sha256: model_sha256.clone(),
+            decoder_sha256: model_sha256.clone(),
+            tokenizer_sha256: model_sha256,
+        });
+    }
+
+    let model_kind = if cfg.is_parakeet_ultra() {
+        "Parakeet Ultra"
+    } else if cfg.is_parakeet() {
         "Parakeet"
     } else {
         "Moonshine"
@@ -217,8 +312,8 @@ pub fn verify_model_files(cfg: &SpeechConfig) -> Result<ModelVerification, Speec
     })
 }
 
-/// Explicitly downloads optional Microsoft ONNX Runtime (`MIT`, `1.28.0`), Silero VAD v4 (`MIT`),
-/// and Moonshine Tiny INT8 ONNX (`MIT`) when requested by the user via `vca models download`.
+/// Explicitly downloads optional local speech models (TinyASR Apache-2.0, Parakeet Ultra/v3 CC-BY-4.0,
+/// or Moonshine INT8 MIT + ONNX Runtime / Silero VAD) when requested by the user via `vca models download`.
 /// Never called automatically during normal application startup.
 pub async fn download_default_models(cfg: &SpeechConfig) -> Result<ModelStatus, SpeechError> {
     let status = inspect_models(cfg);
@@ -233,6 +328,42 @@ pub async fn download_default_models(cfg: &SpeechConfig) -> Result<ModelStatus, 
         .user_agent("vca-model-manager/0.1")
         .build()
         .map_err(|e| SpeechError::Download(e.to_string()))?;
+
+    if cfg.is_tinyasr() {
+        let gz_assets = [
+            (
+                TINYASR_SILERO_VAD_GZ_URL,
+                &status.paths.vad_path,
+                "Silero VAD v5/v6 (MIT, pure-Rust TinyASR)",
+            ),
+            (
+                TINYASR_EN_MODEL_GZ_URL,
+                &status.paths.encoder_path,
+                "Telegram TinyASR English v11 INT4 (Apache-2.0)",
+            ),
+        ];
+
+        for (url, dest, label) in gz_assets {
+            if file_status(dest).0 {
+                let digest = sha256_file(dest)?;
+                println!(
+                    "  [skip] {label} already present at {} (sha256={digest})",
+                    dest.display()
+                );
+                continue;
+            }
+            println!("  [fetch] {label} -> {}", dest.display());
+            let (bytes, digest) = download_gzipped_file_atomic(&client, url, dest).await?;
+            println!("  [ok]    {label} ({bytes} unpacked bytes, sha256={digest})");
+            tracing::info!(label = %label, bytes, sha256 = %digest, "downloaded and unpacked gzipped asset");
+        }
+
+        let cfg_clone = cfg.clone();
+        let verified = tokio::task::spawn_blocking(move || verify_model_files(&cfg_clone))
+            .await
+            .map_err(|e| SpeechError::Download(e.to_string()))??;
+        return Ok(verified.status);
+    }
 
     if !status.ort_dll_present {
         println!(
@@ -273,7 +404,34 @@ pub async fn download_default_models(cfg: &SpeechConfig) -> Result<ModelStatus, 
         Some(SILERO_VAD_V4_SHA256),
     ));
 
-    if cfg.is_parakeet() {
+    if cfg.is_parakeet_ultra() {
+        downloads.push((
+            PARAKEET_ULTRA_ENCODER_INT8_URL,
+            &status.paths.encoder_path,
+            "Moondream Parakeet Ultra 0.6B INT8 Encoder (CC-BY-4.0)".to_string(),
+            None,
+        ));
+        downloads.push((
+            PARAKEET_ULTRA_DECODER_INT8_URL,
+            &status.paths.decoder_path,
+            "Moondream Parakeet Ultra 0.6B INT8 Decoder (CC-BY-4.0)".to_string(),
+            None,
+        ));
+        downloads.push((
+            PARAKEET_ULTRA_VOCAB_URL,
+            &status.paths.tokenizer_path,
+            "Moondream Parakeet Ultra 0.6B Vocab (CC-BY-4.0)".to_string(),
+            None,
+        ));
+        if let Some(ref pre) = status.paths.preprocessor_path {
+            downloads.push((
+                PARAKEET_V3_PREPROCESSOR_URL,
+                pre,
+                "Parakeet NeMo128 Preprocessor (CC-BY-4.0)".to_string(),
+                None,
+            ));
+        }
+    } else if cfg.is_parakeet() {
         downloads.push((
             PARAKEET_V3_ENCODER_INT8_URL,
             &status.paths.encoder_path,
@@ -321,7 +479,7 @@ pub async fn download_default_models(cfg: &SpeechConfig) -> Result<ModelStatus, 
             ),
             other => {
                 return Err(SpeechError::ModelInit(format!(
-                    "unsupported speech variant '{other}' for download (expected 'parakeet-v3', 'base', or 'tiny')"
+                    "unsupported speech variant '{other}' for download (expected 'parakeet-ultra', 'parakeet-v3', 'tinyasr-en', 'base', or 'tiny')"
                 )));
             }
         };
@@ -496,6 +654,72 @@ async fn download_file_atomic(
     Ok((total_bytes, digest))
 }
 
+async fn download_gzipped_file_atomic(
+    client: &reqwest::Client,
+    url: &str,
+    dest: &Path,
+) -> Result<(u64, String), SpeechError> {
+    let gz_tmp = dest.with_extension("gz.part");
+    let _ = download_file_atomic(client, url, &gz_tmp, None).await?;
+    let gz_clone = gz_tmp.clone();
+    let dest_owned = dest.to_path_buf();
+    let unpacked = tokio::task::spawn_blocking(move || gunzip_file_atomic(&gz_clone, &dest_owned))
+        .await
+        .map_err(|e| SpeechError::Download(e.to_string()))?;
+    let _ = tokio::fs::remove_file(&gz_tmp).await;
+    unpacked
+}
+
+fn gunzip_file_atomic(gz_path: &Path, dest: &Path) -> Result<(u64, String), SpeechError> {
+    let gz_file = std::fs::File::open(gz_path)
+        .map_err(|e| SpeechError::Download(format!("open gzip archive failed: {e}")))?;
+    let mut decoder = GzDecoder::new(BufReader::new(gz_file));
+    let out_tmp = dest.with_extension("unpack.part");
+    let mut out_file = std::fs::File::create(&out_tmp)
+        .map_err(|e| SpeechError::Download(format!("create unpacked file failed: {e}")))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total_bytes: u64 = 0;
+
+    loop {
+        let n = decoder.read(&mut buf).map_err(|e| {
+            let _ = std::fs::remove_file(&out_tmp);
+            SpeechError::Download(format!("gzip decompression failed: {e}"))
+        })?;
+        if n == 0 {
+            break;
+        }
+        total_bytes = total_bytes
+            .checked_add(n as u64)
+            .ok_or_else(|| SpeechError::Download("unpacked file size overflow".to_string()))?;
+        hasher.update(&buf[..n]);
+        out_file.write_all(&buf[..n]).map_err(|e| {
+            let _ = std::fs::remove_file(&out_tmp);
+            SpeechError::Download(format!("write unpacked file failed: {e}"))
+        })?;
+    }
+    out_file.flush().map_err(|e| {
+        let _ = std::fs::remove_file(&out_tmp);
+        SpeechError::Download(e.to_string())
+    })?;
+    drop(out_file);
+
+    if total_bytes == 0 {
+        let _ = std::fs::remove_file(&out_tmp);
+        return Err(SpeechError::Download(format!(
+            "unpacked 0 bytes from {}",
+            gz_path.display()
+        )));
+    }
+
+    let digest = hasher.finalize_hex();
+    std::fs::rename(&out_tmp, dest).map_err(|e| {
+        let _ = std::fs::remove_file(&out_tmp);
+        SpeechError::Download(e.to_string())
+    })?;
+    Ok((total_bytes, digest))
+}
+
 fn ensure_non_empty_file(path: &Path, label: &str) -> Result<u64, SpeechError> {
     let meta = std::fs::metadata(path).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
@@ -582,6 +806,33 @@ pub(crate) fn validate_tokenizer_json(path: &Path) -> Result<(), SpeechError> {
     if !val.is_object() {
         return Err(SpeechError::ModelInit(format!(
             "corrupt tokenizer.json at {}: expected top-level JSON object",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Validates that a TinyASR `.tzf` model file exists, is non-empty, and starts with a `TZF1`..`TZF8` header.
+pub(crate) fn validate_tzf_file(path: &Path, label: &str) -> Result<(), SpeechError> {
+    let file_len = ensure_non_empty_file(path, label)?;
+    if file_len < 4 {
+        return Err(SpeechError::ModelInit(format!(
+            "corrupt {label} TZF file at {}: too short ({file_len} bytes)",
+            path.display()
+        )));
+    }
+    let mut file = std::fs::File::open(path)
+        .map_err(|e| SpeechError::ModelInit(format!("failed to open {label}: {e}")))?;
+    let mut magic = [0u8; 4];
+    file.read_exact(&mut magic)
+        .map_err(|e| SpeechError::ModelInit(format!("failed to read {label} header: {e}")))?;
+    let valid = matches!(
+        &magic,
+        b"TZF1" | b"TZF2" | b"TZF3" | b"TZF4" | b"TZF5" | b"TZF6" | b"TZF7" | b"TZF8"
+    );
+    if !valid {
+        return Err(SpeechError::ModelInit(format!(
+            "corrupt {label} TZF file at {}: expected TZF1..TZF8 magic header",
             path.display()
         )));
     }
@@ -940,5 +1191,61 @@ mod tests {
             matches!(err_vocab, SpeechError::ModelInit(ref msg) if msg.contains("missing <blk>")),
             "expected missing <blk> error, got {err_vocab:?}"
         );
+    }
+
+    #[test]
+    fn parakeet_ultra_and_tinyasr_en_inspect_and_verify() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // 1. Parakeet Ultra resolves to its dedicated directory and shares Parakeet validation.
+        let ultra_cfg = SpeechConfig {
+            models_dir: tmp.path().to_path_buf(),
+            moonshine_variant: "parakeet-ultra".to_string(),
+            quantization: "int8".to_string(),
+            ..Default::default()
+        };
+        assert!(ultra_cfg.is_parakeet());
+        assert!(ultra_cfg.is_parakeet_ultra());
+        assert!(!ultra_cfg.is_tinyasr());
+        let ultra_status = inspect_models(&ultra_cfg);
+        assert_eq!(
+            ultra_status.paths.moonshine_dir,
+            tmp.path().join("parakeet-tdt-0.6b-v3-ultra-int8")
+        );
+        assert!(ultra_status.ort_required);
+        assert!(!ultra_status.all_ready());
+
+        // 2. TinyASR English does NOT require onnxruntime.dll and checks TZF header + Silero VAD v5/v6.
+        let tiny_cfg = SpeechConfig {
+            models_dir: tmp.path().to_path_buf(),
+            moonshine_variant: "tinyasr-en".to_string(),
+            ..Default::default()
+        };
+        assert!(tiny_cfg.is_tinyasr());
+        assert!(!tiny_cfg.is_parakeet());
+        assert!(!tiny_cfg.requires_ort());
+        let tiny_status = inspect_models(&tiny_cfg);
+        assert!(!tiny_status.ort_required);
+        assert!(!tiny_status.all_ready());
+
+        std::fs::create_dir_all(&tiny_status.paths.moonshine_dir).unwrap();
+        std::fs::write(
+            &tiny_status.paths.vad_path,
+            [0x08, 0x08, 0x12, 0x02, 0x08, 0x01],
+        )
+        .unwrap();
+        std::fs::write(&tiny_status.paths.encoder_path, b"not-a-tzf-file").unwrap();
+        assert!(inspect_models(&tiny_cfg).all_ready());
+
+        let err_bad_magic = verify_model_files(&tiny_cfg).unwrap_err();
+        assert!(
+            matches!(err_bad_magic, SpeechError::ModelInit(ref msg) if msg.contains("TZF1..TZF8")),
+            "expected TZF magic error, got {err_bad_magic:?}"
+        );
+
+        std::fs::write(&tiny_status.paths.encoder_path, b"TZF8dummy-payload").unwrap();
+        let verified = verify_model_files(&tiny_cfg).unwrap();
+        assert!(verified.status.all_ready());
+        assert_eq!(verified.ort_dll_sha256, "");
     }
 }

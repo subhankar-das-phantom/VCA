@@ -46,7 +46,7 @@ min_speech_ms = 120
 [speech]
 enabled = true
 models_dir = "models"
-moonshine_variant = "base"
+moonshine_variant = "tinyasr-en"
 quantization = "int8"
 vad_threshold = 0.3
 vad_pre_pad_ms = 300

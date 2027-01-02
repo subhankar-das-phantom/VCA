@@ -43,7 +43,10 @@ pub fn load_vca_config(explicit_path: Option<&Path>) -> Result<VcaConfig> {
 }
 
 fn dir_contains_speech_runtime(dir: &Path) -> bool {
-    dir.join("onnxruntime.dll").is_file() || dir.join("silero_vad_v4.onnx").is_file()
+    dir.join("onnxruntime.dll").is_file()
+        || dir.join("silero_vad_v4.onnx").is_file()
+        || dir.join("silero_vad_v5.onnx").is_file()
+        || dir.join("tinyasr-en").join("en.tzf").is_file()
 }
 
 /// Resolves relative `speech.models_dir` (default `"models"`) across CWD, executable directory,

@@ -9,8 +9,10 @@ const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 const SPEECH_MODEL_DIRS: &[&str] = &[
     "moonshine-base",
     "moonshine-tiny",
+    "parakeet-tdt-0.6b-v3-ultra-int8",
     "parakeet-tdt-0.6b-v3-int8",
     "parakeet-tdt-0.6b-v3",
+    "tinyasr-en",
 ];
 
 #[derive(Debug, Parser)]
@@ -346,6 +348,7 @@ fn install_payload_files(
         r"docs\LICENSES.md",
         r"models\onnxruntime.dll",
         r"models\silero_vad_v4.onnx",
+        r"models\silero_vad_v5.onnx",
         r"models\README.md",
     ] {
         let src = source_root.join(rel);
@@ -526,6 +529,7 @@ fn remove_installed_files(
         r"docs\LICENSES.md",
         r"models\onnxruntime.dll",
         r"models\silero_vad_v4.onnx",
+        r"models\silero_vad_v5.onnx",
         r"models\README.md",
     ] {
         let target = install_dir.join(rel);

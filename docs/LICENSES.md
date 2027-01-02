@@ -45,6 +45,7 @@ Verified on `2026-11-29` against `Cargo.lock` (`x86_64-pc-windows-msvc`, `rustc 
 | CDP / HTTP (Phase 5) | `tokio-tungstenite`, `reqwest` (`default-features = false, features = ["native-tls"]`) | `MIT` / `MIT OR Apache-2.0` | Uses Windows Schannel (`schannel 0.1.30`, `MIT`) — zero `aws-lc-rs`, zero NASM/CMake |
 | WebView2 GUI (`fb82aa1`) | `wry` (`0.58.2`), `webview2-com` (`0.39.1`), `raw-window-handle` (`0.6.2`) | `Apache-2.0 OR MIT` / `MIT` / `MIT OR Apache-2.0 OR Zlib` | Uses system Edge WebView2 runtime on Windows 11 (zero Node/Electron bundled) |
 | Neural TTS G2P (`58b2d9d`) | `misaki-rs` (`0.12.0`, `default-features = false, features = ["silver", "gb"]`) | `MIT` | Pure-Rust English G2P — zero `espeak-ng` / C++ / GPL dependencies |
+| Pure-Rust On-Device STT (`tinyasr`) | `tinyasr` (`0.1.0`, vendored from `dkaraush/tinyasr@8fe38eb`) | `Apache-2.0` | Zero external crate dependencies; pure-Rust INT4 Zipformer/Zapformer + Silero VAD v5/v6 + AVX2/FMA kernels |
 | Optional LLM (Phase 6) | `llama-server` sidecar / Ollama HTTP loopback | `MIT` (upstream `llama.cpp`) | External optional runtime; never statically linked into `vca.exe` |
 
 ---
@@ -57,7 +58,10 @@ Model weights and inference runtimes are **audited independently** from Rust cra
 |---|---|---|---|
 | **ONNX Runtime (`onnxruntime.dll`)** | Local CPU inference engine (`ort`) | **MIT** (Microsoft ONNX Runtime) | Prebuilt binary fetched/cached by `ort` (`download-binaries` or `load-dynamic` pointing to `onnxruntime.dll` placed alongside `vca.exe`). Ship Microsoft ONNX Runtime MIT `LICENSE` / `ThirdPartyNotices.txt` in release packages. Zero CUDA DLLs required. |
 | **Silero VAD v4 ONNX** (`~2.2 MB`) | Local voice activity detection | **MIT** | Downloaded once into `models/` (or verified via SHA-256); permissive for commercial and non-commercial use. |
-| **Moonshine Tiny / Base INT8 ONNX** (`~40–130 MB`) | Default fast local English STT | **MIT** (Useful Sensors) | Downloaded once into `models/`; fully permissive MIT weights. |
+| **Telegram TinyASR English v11 INT4** (`models/tinyasr-en/en.tzf`, `~38 MiB` unpacked) | Default fast pure-Rust local English STT (zero ORT DLL) | **Apache-2.0** (`TelegramMessenger/TinyASR`) | Downloaded via `vca models download --model tinyasr-en` or bundled in release installer; permissive Apache-2.0 weights. |
+| **Silero VAD v5/v6 ONNX** (`models/silero_vad_v5.onnx`, `~2.1 MiB` unpacked) | Pure-Rust VAD paired with TinyASR | **MIT** (Silero Team) | Evaluated directly by `tinyasr::Vad` in pure Rust without `onnxruntime.dll`. |
+| **Moondream Parakeet Ultra 0.6B INT8** (`models/parakeet-tdt-0.6b-v3-ultra-int8/`, `~641 MB`) | Optional maximum-accuracy local STT | **CC-BY-4.0** (Moondream / NVIDIA) | Optional user download via `vca models download --model parakeet-ultra`; requires attribution if redistributed. |
+| **Moonshine Tiny / Base INT8 ONNX** (`~40–130 MB`) | Optional legacy ONNX English STT | **MIT** (Useful Sensors) | Downloaded once into `models/`; fully permissive MIT weights. |
 | **Parakeet-TDT 0.6B v2** (`~600–670 MB` INT8) | Optional high-accuracy English STT | **CC-BY-4.0** (NVIDIA) | Optional user download; requires attribution (`CC-BY-4.0`) if redistributed, kept separate from VCA binary. |
 | **Parakeet-TDT 0.6B v3** (`~670 MB` INT8) | Optional multilingual STT | **NVIDIA Open Model License** | Optional user download; review upstream NVIDIA Open Model terms before bundling; not bundled in repo. |
 | **Whisper GGML** (`tiny.en`/`base.en`) | Optional fallback baseline | **MIT** (OpenAI) | Not bundled in repo; downloaded once if configured. |

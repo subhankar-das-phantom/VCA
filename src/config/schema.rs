@@ -361,33 +361,88 @@ pub struct SpeechConfig {
     pub language: String,
 }
 
+/// Supported local speech-to-text model families.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpeechModelKind {
+    ParakeetUltra,
+    ParakeetV3,
+    TinyAsrEn,
+    Moonshine,
+}
+
 impl SpeechConfig {
-    /// Returns true when the configured local speech engine targets NVIDIA Parakeet TDT ONNX.
+    /// Classifies `moonshine_variant` into its concrete local speech engine family.
+    pub fn model_kind(&self) -> SpeechModelKind {
+        match self.moonshine_variant.trim().to_ascii_lowercase().as_str() {
+            "parakeet-ultra"
+            | "parakeet-v3-ultra"
+            | "parakeet-tdt-0.6b-v3-ultra"
+            | "parakeet-tdt-0.6b-ultra" => SpeechModelKind::ParakeetUltra,
+            "parakeet" | "parakeet-v3" | "parakeet-tdt-0.6b-v3" => SpeechModelKind::ParakeetV3,
+            "tinyasr" | "tinyasr-en" | "tinyasr-en-us" | "tinyasr-en-gb" | "tinyasr-en-ca"
+            | "tinyasr-en-au" => SpeechModelKind::TinyAsrEn,
+            _ => SpeechModelKind::Moonshine,
+        }
+    }
+
+    /// Returns true when the configured local speech engine targets NVIDIA Parakeet TDT ONNX
+    /// (either standard `parakeet-v3` or post-trained `parakeet-ultra`).
     pub fn is_parakeet(&self) -> bool {
         matches!(
-            self.moonshine_variant.trim().to_ascii_lowercase().as_str(),
-            "parakeet" | "parakeet-v3" | "parakeet-tdt-0.6b-v3"
+            self.model_kind(),
+            SpeechModelKind::ParakeetV3 | SpeechModelKind::ParakeetUltra
         )
+    }
+
+    /// Returns true when the configured local speech engine targets Moondream Parakeet Ultra ONNX.
+    pub fn is_parakeet_ultra(&self) -> bool {
+        self.model_kind() == SpeechModelKind::ParakeetUltra
+    }
+
+    /// Returns true when the configured local speech engine targets pure-Rust Telegram TinyASR.
+    pub fn is_tinyasr(&self) -> bool {
+        self.model_kind() == SpeechModelKind::TinyAsrEn
+    }
+
+    /// Returns true when the selected STT engine requires `onnxruntime.dll`.
+    pub fn requires_ort(&self) -> bool {
+        !self.is_tinyasr()
+    }
+
+    /// Canonical identifier used across model discovery, CLI flags, and UI activation.
+    pub fn canonical_variant_id(&self) -> String {
+        match self.model_kind() {
+            SpeechModelKind::ParakeetUltra => "parakeet-ultra".to_string(),
+            SpeechModelKind::ParakeetV3 => "parakeet-v3".to_string(),
+            SpeechModelKind::TinyAsrEn => "tinyasr-en".to_string(),
+            SpeechModelKind::Moonshine => self.moonshine_variant.trim().to_ascii_lowercase(),
+        }
     }
 
     /// Directory name under `models_dir` for the selected speech model weights.
     pub fn speech_model_dir_name(&self) -> String {
-        if self.is_parakeet() {
-            "parakeet-tdt-0.6b-v3-int8".to_string()
-        } else {
-            format!("moonshine-{}", self.moonshine_variant)
+        match self.model_kind() {
+            SpeechModelKind::ParakeetUltra => "parakeet-tdt-0.6b-v3-ultra-int8".to_string(),
+            SpeechModelKind::ParakeetV3 => "parakeet-tdt-0.6b-v3-int8".to_string(),
+            SpeechModelKind::TinyAsrEn => "tinyasr-en".to_string(),
+            SpeechModelKind::Moonshine => format!("moonshine-{}", self.moonshine_variant),
         }
     }
 
     /// Human-readable speech model label shown in diagnostics and the desktop UI.
     pub fn model_display_name(&self) -> String {
-        if self.is_parakeet() {
-            format!("Parakeet TDT 0.6B v3 ({})", self.quantization)
-        } else {
-            format!(
+        match self.model_kind() {
+            SpeechModelKind::ParakeetUltra => {
+                format!("Parakeet Ultra 0.6B ({})", self.quantization)
+            }
+            SpeechModelKind::ParakeetV3 => {
+                format!("Parakeet TDT 0.6B v3 ({})", self.quantization)
+            }
+            SpeechModelKind::TinyAsrEn => "TinyASR English (int4)".to_string(),
+            SpeechModelKind::Moonshine => format!(
                 "Moonshine {} ({})",
                 self.moonshine_variant, self.quantization
-            )
+            ),
         }
     }
 }

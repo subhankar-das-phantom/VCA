@@ -755,7 +755,14 @@ fn select_display_models(all: &[DiscoveredModelInfo]) -> Vec<DiscoveredModelInfo
                 (true, true, _) => 0,
                 (true, false, _) => 1,
                 (false, true, _) => 2,
-                (false, false, ManagedModelKind::Speech) if m.id == "parakeet-v3" => 3,
+                (false, false, ManagedModelKind::Speech)
+                    if matches!(
+                        m.id.as_str(),
+                        "parakeet-ultra" | "parakeet-v3" | "tinyasr-en"
+                    ) =>
+                {
+                    3
+                }
                 (false, false, ManagedModelKind::Ollama) => 3,
                 (false, false, ManagedModelKind::Gguf) => 4,
                 (false, false, ManagedModelKind::Speech) => 5,

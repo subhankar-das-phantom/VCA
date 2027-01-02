@@ -92,7 +92,7 @@ enum Commands {
         #[arg(long)]
         execute: bool,
     },
-    /// Benchmark resampling, ring buffer, Silero VAD v4, and configured local ONNX STT (Parakeet / Moonshine) latency/memory.
+    /// Benchmark resampling, ring buffer, Silero VAD, and configured local STT (Parakeet Ultra/v3, TinyASR, Moonshine) latency/memory.
     SpeechBench {
         #[arg(long)]
         short_wav: Option<PathBuf>,
@@ -206,10 +206,18 @@ enum PreferencesCommands {
 
 #[derive(Debug, Subcommand)]
 enum ModelCommands {
-    /// Show presence and sizes of local optional model weights.
-    Status,
-    /// Explicitly download Silero VAD v4 (MIT) and Moonshine Tiny INT8 ONNX (MIT).
-    Download,
+    /// Show presence and sizes of local optional speech model weights.
+    Status {
+        /// Optional speech variant override (`parakeet-ultra`, `parakeet-v3`, `tinyasr-en`, `base`, `tiny`).
+        #[arg(long)]
+        model: Option<String>,
+    },
+    /// Explicitly download optional local speech weights (`parakeet-ultra`, `parakeet-v3`, `tinyasr-en`, `base`, `tiny`).
+    Download {
+        /// Optional speech variant override (defaults to active config `speech.moonshine_variant`).
+        #[arg(long)]
+        model: Option<String>,
+    },
 }
 
 #[cfg(target_os = "windows")]
@@ -542,44 +550,87 @@ async fn main() -> Result<()> {
         }
 
         Commands::Models { action } => match action {
-            ModelCommands::Status => {
-                let st = vca::speech::inspect_models(&config.speech);
-                println!("Models dir: {}", config.speech.models_dir.display());
+            ModelCommands::Status { model } => {
+                let mut speech_cfg = config.speech.clone();
+                if let Some(m) = model
+                    && !m.trim().is_empty()
+                {
+                    speech_cfg.moonshine_variant = m.trim().to_string();
+                }
+                let st = vca::speech::inspect_models(&speech_cfg);
                 println!(
-                    "  ONNX Runtime DLL: {} ({} bytes) [{}]",
-                    st.ort_dll_present,
-                    st.ort_dll_bytes,
-                    st.paths.ort_dll_path.display()
+                    "Speech model: {} | Models dir: {}",
+                    speech_cfg.model_display_name(),
+                    speech_cfg.models_dir.display()
                 );
-                println!(
-                    "  Silero VAD v4: {} ({} bytes) [{}]",
-                    st.vad_present,
-                    st.vad_bytes,
-                    st.paths.vad_path.display()
-                );
-                println!(
-                    "  Moonshine Encoder: {} ({} bytes) [{}]",
-                    st.encoder_present,
-                    st.encoder_bytes,
-                    st.paths.encoder_path.display()
-                );
-                println!(
-                    "  Moonshine Decoder: {} ({} bytes) [{}]",
-                    st.decoder_present,
-                    st.decoder_bytes,
-                    st.paths.decoder_path.display()
-                );
-                println!(
-                    "  Tokenizer: {} ({} bytes) [{}]",
-                    st.tokenizer_present,
-                    st.tokenizer_bytes,
-                    st.paths.tokenizer_path.display()
-                );
+                if st.is_tinyasr {
+                    println!("  ONNX Runtime DLL: not required (pure-Rust TinyASR)");
+                    println!(
+                        "  Silero VAD v5/v6: {} ({} bytes) [{}]",
+                        st.vad_present,
+                        st.vad_bytes,
+                        st.paths.vad_path.display()
+                    );
+                    println!(
+                        "  TinyASR Model   : {} ({} bytes) [{}]",
+                        st.encoder_present,
+                        st.encoder_bytes,
+                        st.paths.encoder_path.display()
+                    );
+                } else {
+                    println!(
+                        "  ONNX Runtime DLL: {} ({} bytes) [{}]",
+                        st.ort_dll_present,
+                        st.ort_dll_bytes,
+                        st.paths.ort_dll_path.display()
+                    );
+                    println!(
+                        "  Silero VAD v4   : {} ({} bytes) [{}]",
+                        st.vad_present,
+                        st.vad_bytes,
+                        st.paths.vad_path.display()
+                    );
+                    println!(
+                        "  Encoder         : {} ({} bytes) [{}]",
+                        st.encoder_present,
+                        st.encoder_bytes,
+                        st.paths.encoder_path.display()
+                    );
+                    println!(
+                        "  Decoder         : {} ({} bytes) [{}]",
+                        st.decoder_present,
+                        st.decoder_bytes,
+                        st.paths.decoder_path.display()
+                    );
+                    println!(
+                        "  Tokenizer/Vocab : {} ({} bytes) [{}]",
+                        st.tokenizer_present,
+                        st.tokenizer_bytes,
+                        st.paths.tokenizer_path.display()
+                    );
+                    if let Some(ref pre) = st.paths.preprocessor_path {
+                        println!(
+                            "  Preprocessor    : {} ({} bytes) [{}]",
+                            st.preprocessor_present,
+                            st.preprocessor_bytes,
+                            pre.display()
+                        );
+                    }
+                }
                 println!("All models ready: {}", st.all_ready());
             }
-            ModelCommands::Download => {
-                println!("Downloading optional MIT speech models...");
-                let st = vca::speech::download_default_models(&config.speech).await?;
+            ModelCommands::Download { model } => {
+                let mut speech_cfg = config.speech.clone();
+                if let Some(m) = model
+                    && !m.trim().is_empty()
+                {
+                    speech_cfg.moonshine_variant = m.trim().to_string();
+                }
+                println!(
+                    "Downloading optional local speech model '{}'...",
+                    speech_cfg.model_display_name()
+                );
+                let st = vca::speech::download_default_models(&speech_cfg).await?;
                 println!("Download complete. All models ready: {}", st.all_ready());
             }
         },
@@ -1366,7 +1417,8 @@ async fn run_speech_benchmark(
     use vca::audio::resampler::{AudioFormatSpec, MonoResampler};
     use vca::audio::ring_buffer::BoundedAudioRing;
     use vca::speech::{
-        SileroVadBackend, TranscriptionEngine, VadTrimConfig, inspect_models, trim_with_vad,
+        SileroVadBackend, SpeechVad, TinyAsrEngine, TinyAsrSileroVad, TranscriptionEngine,
+        VadTrimConfig, inspect_models, trim_with_vad,
     };
 
     // 1. Ring-buffer & callback microbenchmark (48kHz stereo 10ms block)
@@ -1419,8 +1471,9 @@ async fn run_speech_benchmark(
     let status = inspect_models(&speech_cfg);
     if !status.all_ready() {
         println!(
-            "Speech model '{}' not installed yet (run `vca models download` to benchmark ONNX).",
-            speech_cfg.model_display_name()
+            "Speech model '{}' not installed yet (run `vca models download --model {}` to benchmark).",
+            speech_cfg.model_display_name(),
+            speech_cfg.canonical_variant_id()
         );
         return Ok(());
     }
@@ -1428,15 +1481,28 @@ async fn run_speech_benchmark(
     let mem_before = sample_process_memory();
     let cpu_before = sample_process_cpu();
     let t_vad_load = std::time::Instant::now();
-    let mut vad = SileroVadBackend::load_with_threads(
-        &status.paths.vad_path,
-        speech_cfg.vad_threshold,
-        speech_cfg.ort_intra_threads,
-    )?;
+    let mut vad: Box<dyn SpeechVad> = if speech_cfg.is_tinyasr() {
+        Box::new(TinyAsrSileroVad::load(
+            &status.paths.vad_path,
+            speech_cfg.vad_threshold,
+        )?)
+    } else {
+        Box::new(SileroVadBackend::load_with_threads(
+            &status.paths.vad_path,
+            speech_cfg.vad_threshold,
+            speech_cfg.ort_intra_threads,
+        )?)
+    };
     let vad_load_ms = t_vad_load.elapsed().as_secs_f64() * 1000.0;
 
     let t_stt_load = std::time::Instant::now();
-    let mut engine: Box<dyn TranscriptionEngine> = if speech_cfg.is_parakeet() {
+    let mut engine: Box<dyn TranscriptionEngine> = if speech_cfg.is_tinyasr() {
+        Box::new(TinyAsrEngine::load(
+            &status.paths.moonshine_dir,
+            &status.paths.vad_path,
+            &speech_cfg,
+        )?)
+    } else if speech_cfg.is_parakeet() {
         Box::new(vca::speech::ParakeetOnnxEngine::load(
             &status.paths.moonshine_dir,
             &speech_cfg,
@@ -1448,8 +1514,13 @@ async fn run_speech_benchmark(
         )?)
     };
     let stt_load_ms = t_stt_load.elapsed().as_secs_f64() * 1000.0;
+    let vad_label = if speech_cfg.is_tinyasr() {
+        "SileroVadV5(TinyASR)"
+    } else {
+        "SileroVadV4(ORT)"
+    };
     println!(
-        "Model cold load: SileroVad={vad_load_ms:.2} ms, {}={stt_load_ms:.2} ms (ort_intra_threads={})",
+        "Model cold load: {vad_label}={vad_load_ms:.2} ms, {}={stt_load_ms:.2} ms (threads={})",
         speech_cfg.model_display_name(),
         speech_cfg.ort_intra_threads
     );
@@ -1498,7 +1569,7 @@ async fn run_speech_benchmark(
         let mut last_rtf = 0.0;
 
         for _ in 0..iterations {
-            let trimmed = match trim_with_vad(&mut vad, &mono_16k, &trim_cfg)? {
+            let trimmed = match trim_with_vad(vad.as_mut(), &mono_16k, &trim_cfg)? {
                 vca::speech::VadTrimResult::Speech {
                     samples, vad_ms, ..
                 } => {

@@ -3,11 +3,13 @@ use crate::config::{AudioConfig, SpeechConfig};
 use crate::execution::cancellation::TaskToken;
 use crate::speech::SpeechError;
 use crate::speech::engine::{
-    MoonshineOnnxEngine, ParakeetOnnxEngine, TranscriptionEngine, TranscriptionOutcome,
+    MoonshineOnnxEngine, ParakeetOnnxEngine, TinyAsrEngine, TranscriptionEngine,
+    TranscriptionOutcome,
 };
 use crate::speech::model_manager::verify_model_files;
 use crate::speech::vad::{
-    SileroVadBackend, SpeechVad, TARGET_SAMPLE_RATE_HZ, VadTrimConfig, VadTrimResult, trim_with_vad,
+    SileroVadBackend, SpeechVad, TARGET_SAMPLE_RATE_HZ, TinyAsrSileroVad, VadTrimConfig,
+    VadTrimResult, trim_with_vad,
 };
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
@@ -422,20 +424,28 @@ fn load_and_warm_models(speech_cfg: &SpeechConfig) -> Result<ModelLoadResult, Sp
     let verification = verify_model_files(speech_cfg)?;
     let paths = &verification.status.paths;
     let t_load = Instant::now();
-    let vad = SileroVadBackend::load_with_threads(
-        &paths.vad_path,
-        speech_cfg.vad_threshold,
-        speech_cfg.ort_intra_threads,
-    )?;
-    let mut engine: Box<dyn TranscriptionEngine> = if speech_cfg.is_parakeet() {
-        Box::new(ParakeetOnnxEngine::load(&paths.moonshine_dir, speech_cfg)?)
-    } else {
-        Box::new(MoonshineOnnxEngine::load(&paths.moonshine_dir, speech_cfg)?)
-    };
+    let (vad, mut engine): (Box<dyn SpeechVad>, Box<dyn TranscriptionEngine>) =
+        if speech_cfg.is_tinyasr() {
+            let vad = TinyAsrSileroVad::load(&paths.vad_path, speech_cfg.vad_threshold)?;
+            let engine = TinyAsrEngine::load(&paths.moonshine_dir, &paths.vad_path, speech_cfg)?;
+            (Box::new(vad), Box::new(engine))
+        } else {
+            let vad = SileroVadBackend::load_with_threads(
+                &paths.vad_path,
+                speech_cfg.vad_threshold,
+                speech_cfg.ort_intra_threads,
+            )?;
+            let engine: Box<dyn TranscriptionEngine> = if speech_cfg.is_parakeet() {
+                Box::new(ParakeetOnnxEngine::load(&paths.moonshine_dir, speech_cfg)?)
+            } else {
+                Box::new(MoonshineOnnxEngine::load(&paths.moonshine_dir, speech_cfg)?)
+            };
+            (Box::new(vad), engine)
+        };
     let model_load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
     let warmup_ms = engine.warm_up()?;
     Ok(ModelLoadResult {
-        backends: (Box::new(vad), engine),
+        backends: (vad, engine),
         model_load_ms,
         warmup_ms,
     })

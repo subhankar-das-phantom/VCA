@@ -616,28 +616,25 @@ async fn discover_available_models(
 ) -> (bool, Vec<DiscoveredModelInfo>) {
     let mut models = Vec::new();
 
-    // 1. Local Speech ONNX variants (`parakeet-v3`, `moonshine-base`, `moonshine-tiny`)
-    for variant in ["parakeet-v3", "base", "tiny"] {
+    // 1. Local Speech variants (`parakeet-ultra`, `parakeet-v3`, `tinyasr-en`, `moonshine-base`, `moonshine-tiny`)
+    let active_speech_id = config.speech.canonical_variant_id();
+    for variant in [
+        "parakeet-ultra",
+        "parakeet-v3",
+        "tinyasr-en",
+        "base",
+        "tiny",
+    ] {
         let mut probe_cfg = config.speech.clone();
         probe_cfg.moonshine_variant = variant.to_string();
         let status = inspect_models(&probe_cfg);
-        let weights_present = status.encoder_present
-            && status.decoder_present
-            && status.tokenizer_present
-            && (status.paths.preprocessor_path.is_none() || status.preprocessor_present);
-        if weights_present {
-            let total_bytes = status.vad_bytes
-                + status.encoder_bytes
-                + status.decoder_bytes
-                + status.tokenizer_bytes
-                + status.preprocessor_bytes;
-            let is_configured = config.speech.enabled
-                && ((probe_cfg.is_parakeet() && config.speech.is_parakeet())
-                    || config
-                        .speech
-                        .moonshine_variant
-                        .eq_ignore_ascii_case(variant));
+        if status.weights_present() {
+            let total_bytes = status.total_weight_bytes();
+            let is_configured =
+                config.speech.enabled && probe_cfg.canonical_variant_id() == active_speech_id;
             let is_loaded = is_configured && speech_loaded_hint;
+            let missing_runtime =
+                (status.ort_required && !status.ort_dll_present) || !status.vad_present;
             models.push(DiscoveredModelInfo {
                 id: variant.to_string(),
                 display_name: probe_cfg.model_display_name(),
@@ -646,8 +643,12 @@ async fn discover_available_models(
                 is_configured,
                 is_loaded,
                 is_loading: false,
-                detail: if !status.ort_dll_present || !status.vad_present {
-                    "Missing ORT/VAD".to_string()
+                detail: if missing_runtime {
+                    if status.ort_required {
+                        "Missing ORT/VAD".to_string()
+                    } else {
+                        "Missing Silero VAD v5".to_string()
+                    }
                 } else if is_loaded {
                     "Active in RAM".to_string()
                 } else if is_configured {

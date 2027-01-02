@@ -8,14 +8,16 @@ pub mod vad;
 pub mod worker;
 
 pub use engine::{
-    MoonshineOnnxEngine, ParakeetOnnxEngine, TranscriptionEngine, TranscriptionOutcome,
+    MoonshineOnnxEngine, ParakeetOnnxEngine, TinyAsrEngine, TranscriptionEngine,
+    TranscriptionOutcome,
 };
 pub use model_manager::{
     ModelPaths, ModelStatus, download_default_models, inspect_models, resolve_ort_dll_path,
 };
 pub use tts::{LocalTtsController, TtsBackend, TtsPlaybackState, TtsStatusSnapshot, TtsVoiceInfo};
 pub use vad::{
-    EnergyVad, SileroVadBackend, SpeechVad, VadTrimConfig, VadTrimResult, trim_with_vad,
+    EnergyVad, SileroVadBackend, SpeechVad, TinyAsrSileroVad, VadTrimConfig, VadTrimResult,
+    trim_with_vad,
 };
 pub use worker::{SpeechJobOutcome, SpeechPipelineWorker};
 

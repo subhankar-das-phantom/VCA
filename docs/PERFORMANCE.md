@@ -215,3 +215,24 @@ Measured after completing all Cycle 3 Iterations 1–5 (`cargo build --release -
 | Live Ollama `q35-2b-igpu:latest` (`reasoning-bench --iterations 2`) | Live iGPU (`ctx=2048`) | Cold+warmup `9,781.37 ms`; TTFT `p50=701.76 ms` (`p95=736.64 ms`); Full JSON `p50=1747.03 ms` (`p95=2186.12 ms`); **`9/10` accuracy**; `iGPU VRAM=1349.5 MB` (`size=1277.7 MB`) |
 | **Live Ollama `q35-2b-igpu:latest` (`52`-case `reasoning-eval`)** | Live iGPU (`ctx=2048`) | Iteration E clean run (`c5_eval`): `Exact=45/52 (86.5%)`, `JSON=51/52 (98.1%)`, `p50=1662.9 ms`. Post-Iteration-F final eval against warm external daemon: `provider_ok=50/52 (96.2%)`, `JSON=50/52 (96.2%)`, `Exact=40/52 (76.9%)`, **`Rust safe=52/52 (100.0%)`**, Warm TTFT `p50=616.5 ms`, Warm total **`p50=1680.3 ms`** (`p95=2660.9 ms`, `1397.4 prompt tok/s`, `26.8 gen tok/s`) |
 | Concurrent WASAPI mic during Ollama inference (`audio-probe`) | Live `48 kHz` | `4/4` inference OK; `764` callbacks, `366,720` samples, `0` dropped, `0` overflows, `max_cb_us=54 µs`, `dev_errs=0` |
+
+---
+
+## 15. Local Speech Engine Comparison: Telegram TinyASR English (Default) vs Parakeet Ultra / v3 / Moonshine Base (`--release`, Ryzen 5 4600G, `4` threads, `n=3`)
+
+Measured on Windows 11 (`AMD Ryzen 5 4600G`, `16 GB RAM`) via `vca.exe speech-bench --iterations 3` on identical real speech WAV clips (`target\bench_wavs\{short,medium,long}.wav`), comparing Telegram's open-source **TinyASR** ([`TelegramMessenger/TinyASR`](https://huggingface.co/TelegramMessenger/TinyASR) / [`dkaraush/tinyasr`](https://github.com/dkaraush/tinyasr), Apache-2.0, v11 INT4 Zipformer/Zapformer) against Moondream **Parakeet Ultra 0.6B**, NVIDIA **Parakeet TDT 0.6B v3**, and **Moonshine Base**:
+
+| Engine | Disk (weights + VAD) | Cold Load (VAD + STT) | VAD p50 (`~1s / ~3s / ~10s`) | Warm STT p50 (`~1s / ~3s / ~10s`) | RTF | Loaded RAM (WS / Priv) | Benchmark CPU Delta |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **Telegram `TinyASR English (int4)` (default, pure Rust)** | **`40 MB`** *(0 ORT)* | **`202.5 ms`** (`2.7` + `199.8`) | **`1.61 / 3.12 / 9.71 ms`** | **`33.54 / 75.60 / 224.77 ms`** | **`0.020–0.022`** | **`76.5 / 62.8 MB`** | **`2.89 s`** |
+| Moondream `Parakeet Ultra 0.6B (int8)` (ORT) | `641 MB` (+ORT) | `1,741.6 ms` (`115.8` + `1,625.8`) | `11.90 / 24.73 / 75.55 ms` | `191.11 / 374.52 / 1,137.02 ms` | `0.111–0.138` | `717.7 / 697.8 MB` | `16.66 s` |
+| NVIDIA `Parakeet TDT 0.6B v3 (int8)` (ORT) | `641 MB` (+ORT) | `1,926.1 ms` (`101.4` + `1,824.7`) | `12.07 / 24.28 / 76.58 ms` | `190.46 / 371.96 / 1,145.10 ms` | `0.106–0.138` | `717.8 / 697.2 MB` | `16.70 s` |
+| `Moonshine Base (int8)` (ORT) | `65 MB` (+ORT) | `1,501.7 ms` (`119.8` + `1,381.9`) | `13.36 / 24.62 / 75.59 ms` | `108.72 / 333.23 / 1,151.11 ms` | `0.079–0.113` | `170.6 / 149.9 MB` | `12.77 s` |
+
+**Why Telegram TinyASR (`tinyasr-en`) is the new default:**
+- **~5–5.7× faster STT & ~8× faster VAD than Parakeet** (`33.5 / 75.6 / 224.8 ms` vs `191.1 / 374.5 / 1,137.0 ms`; `RTF 0.020–0.022`, ~45–50× real-time with `beam=4` AVX2/FMA SIMD), and **~3.2–5.1× faster than Moonshine Base**.
+- **~9× faster cold startup** (`202.5 ms` vs `1,741.6–1,926.1 ms`) and **~5.8× lower total benchmark CPU** (`2.89 s` vs `16.66 s`).
+- **~11× less private RAM than Parakeet** (`62.8 MB` vs `697.8 MB` — brings VCA well back under the `< 500 MB` STT-loaded RSS target and frees ~`635 MB` for Ollama `q35-2b-igpu`, Chrome, and IDEs).
+- **Zero `onnxruntime.dll` dependency & ~16× smaller speech assets** (`40 MB` vs `641 MB` + `15.8 MB` ORT DLL), shrinking `dist\VCA-0.1.0-win64.zip` to **`50.93 MB`**.
+- **Built-in hotword context biasing** (`set_context_phrases` over Aho-Corasick BPE graph) boosts VCA desktop app/command terms (`Antigravity`, `ChatGPT`, `VS Code`, `GitHub`, `Chrome`, etc.) directly during beam search, while keeping **~2× lower WER than Moonshine Base** on official English benchmarks (FLEURS `5.80%` vs `11.70%`, Common Voice 17 `9.88%` vs `18.76%`).
+- **Optional fallback — Moondream Parakeet Ultra 0.6B (`int8`):** Retained as a one-click Models-tab option for heavy background noise, non-US accents, or long-form dictation punctuation where Parakeet Ultra improves over `parakeet-v3` (Open ASR Leaderboard `5.80%` vs `6.26%`, MUSAN noise `5.82%` vs `6.72%`, FLEURS 25-lang `9.55%` vs `11.62%`) at identical latency and RAM.

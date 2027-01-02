@@ -7,12 +7,71 @@ use transcribe_rs::vad::{SileroVad, Vad};
 
 pub const TARGET_SAMPLE_RATE_HZ: u32 = 16_000;
 pub const SILERO_FRAME_SAMPLES: usize = 480; // 30 ms @ 16 kHz
+pub const TINYASR_SILERO_FRAME_SAMPLES: usize = 512; // 32 ms @ 16 kHz (Silero VAD v5/v6)
 
 /// Abstract Voice Activity Detector interface for local speech segmentation.
 pub trait SpeechVad: Send {
     fn frame_size(&self) -> usize;
     fn is_speech(&mut self, frame: &[f32]) -> Result<bool, SpeechError>;
     fn reset(&mut self);
+}
+
+/// Pure-Rust Silero VAD v5/v6 voice activity detector powered by `tinyasr::Vad`
+/// (zero `onnxruntime.dll` dependency).
+pub struct TinyAsrSileroVad {
+    inner: tinyasr::Vad,
+    state: tinyasr::VadState,
+    threshold: f32,
+}
+
+impl TinyAsrSileroVad {
+    pub fn load(model_path: &Path, threshold: f32) -> Result<Self, SpeechError> {
+        if !model_path.is_file() {
+            return Err(SpeechError::ModelsMissing(format!(
+                "Silero VAD v5/v6 model not found at {} (run `vca models download --model tinyasr-en`)",
+                model_path.display()
+            )));
+        }
+        let bytes = std::fs::read(model_path).map_err(|e| {
+            SpeechError::ModelInit(format!(
+                "failed to read Silero VAD v5/v6 at {}: {e}",
+                model_path.display()
+            ))
+        })?;
+        let inner = tinyasr::Vad::from_onnx(&bytes).map_err(|e| {
+            SpeechError::ModelInit(format!(
+                "TinyASR Silero VAD load failed for {}: {e}",
+                model_path.display()
+            ))
+        })?;
+        Ok(Self {
+            inner,
+            state: tinyasr::VadState::new(),
+            threshold: threshold.clamp(0.05, 0.95),
+        })
+    }
+}
+
+impl SpeechVad for TinyAsrSileroVad {
+    fn frame_size(&self) -> usize {
+        TINYASR_SILERO_FRAME_SAMPLES
+    }
+
+    fn is_speech(&mut self, frame: &[f32]) -> Result<bool, SpeechError> {
+        if frame.len() != TINYASR_SILERO_FRAME_SAMPLES {
+            return Err(SpeechError::VadFailure(format!(
+                "expected {} samples for Silero VAD v5/v6, got {}",
+                TINYASR_SILERO_FRAME_SAMPLES,
+                frame.len()
+            )));
+        }
+        let prob = self.inner.chunk(&mut self.state, frame);
+        Ok(prob >= self.threshold)
+    }
+
+    fn reset(&mut self) {
+        self.state = tinyasr::VadState::new();
+    }
 }
 
 /// Silero VAD v4 neural ONNX voice activity detector (`MIT`).

@@ -33,18 +33,21 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 # Windows registry discovery (MIT)
 winreg = "0.56"
 
-# Phase 2: Audio capture, lock-free ring buffer, resampling & local ONNX STT/VAD
+# Phase 2: Audio capture, lock-free ring buffer, resampling & local STT/VAD
 cpal = "0.18"
 ringbuf = "0.6"
 rubato = "5.1"
 hound = "3.5"
 ort = { version = "2.0.0-rc.13", default-features = false, features = ["load-dynamic"] }
 transcribe-rs = { version = "0.3.12", features = ["onnx", "vad-silero"] }
+# Pure-Rust zero-dependency on-device INT4 Zipformer/Zapformer ASR + Silero VAD v5/v6 (Apache-2.0, vendored from dkaraush/tinyasr@8fe38eb)
+tinyasr = { path = "third_party/tinyasr" }
 # Pure-Rust POS-aware English G2P for local Kokoro-82M ONNX neural TTS (zero espeak/C++; MIT)
 misaki-rs = { version = "0.12", default-features = false, features = ["silver", "gb"] }
 # Explicit user-triggered model & ORT DLL downloader using Windows Schannel (avoids aws-lc-rs/NASM)
 reqwest = { version = "0.13", default-features = false, features = ["native-tls"] }
 zip = { version = "9", default-features = false, features = ["deflate"] }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 # Direct Win32 & COM bindings — zero C++/CMake/LLVM overhead (MIT OR Apache-2.0)
